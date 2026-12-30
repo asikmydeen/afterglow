@@ -2,7 +2,7 @@
 
 Afterglow is a local macOS music player built with Krait 0.4.0. Your library starts empty. Import an audio file or an album folder, choose a track, and press Play. You can browse another collection while the current track plays.
 
-[Open the built application](dist/Afterglow.app)
+[Open the built application](dist/Afterglow.app) · [Turntable](docs/player.jpg) · [Spectrum](docs/spectrum.jpg)
 
 ## Your library
 
