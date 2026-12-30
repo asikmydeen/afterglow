@@ -3,12 +3,14 @@ mod catalog;
 mod store;
 mod wire;
 mod audio;
+mod import_picker;
 mod client;
 mod backend;
 mod desktop;
 mod player;
 mod stage;
 mod checks;
+mod formats_test;
 
 use client::Endpoint;
 use std::http::Server;

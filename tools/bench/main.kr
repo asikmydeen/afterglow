@@ -5,6 +5,7 @@ mod catalog;
 mod store;
 mod wire;
 mod audio;
+mod import_picker;
 mod client;
 mod backend;
 mod desktop;

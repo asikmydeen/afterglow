@@ -1,0 +1,92 @@
+// Import the original 550 Hz fixtures through HTTP, then play each database path on the real transport.
+use std::result::Result;
+use std::vec::Vec;
+
+fn codec_test_tools_present() -> bool {
+    let mut paths = str_from("/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:");
+    str_push(paths, env("PATH"));
+    let mut encoder = false;
+    let mut probe = false;
+    for directory in paths.split(":") {
+        if directory.starts_with("/") {
+            if desktop::access(cstr_from(std::path::join(directory, "ffmpeg")), 1) == 0 { encoder = true; }
+            if desktop::access(cstr_from(std::path::join(directory, "ffprobe")), 1) == 0 { probe = true; }
+        }
+    }
+    encoder && probe
+}
+
+fn exercise_codec_set(e: &client::Endpoint, directory: str, names: &[str; 5], codecs: &[str; 5], artwork: str) -> Result<(),String> {
+    let path = desktop::absolute(directory)?;
+    let report = client::import_folder(e, path)?;
+    if report.imported != 5 || report.skipped != 0 { return Result::Err(format("Incomplete codec import in {}", [path])); }
+    let mut imported: Vec<catalog::Track> = Vec::new();
+    for album in client::albums(e)? {
+        for song in client::tracks(e, "album", album.id)? {
+            if song.title.starts_with("Tone in ") && album.title != "Format studies" {
+                return Result::Err(format("Missing album tag for {}", [song.title.clone()]));
+            }
+            imported.push(song);
+        }
+    }
+    for i in 0..5 {
+        let file = std::path::join(path, names[i]);
+        let mut found = false;
+        for item in &imported {
+            if item.path != file { continue; }
+            found = true;
+            let label = codecs[i];
+            if label == "ADTS" {
+                if item.title != "04" { return Result::Err(str_from("Raw ADTS without tags uses the filename")); }
+            } else {
+                let title = format("Tone in {}", [str_from(label)]);
+                if item.title != title || item.artist != "Afterglow test" {
+                    return Result::Err(format("Incorrect {} tags: {} / {}", [str_from(label), item.title.clone(), item.artist.clone()]));
+                }
+            }
+            if label == "FLAC" {
+                if audio::tags(file).album_artist != "Afterglow test" { return Result::Err(str_from("Missing FLAC album artist")); }
+                if !item.cover.starts_with(artwork) || !file_exists(item.cover) {
+                    return Result::Err(str_from("The FLAC picture block did not yield a local cover"));
+                }
+            }
+            let opened = audio::await_test_request(audio::start_track(item.path, 0))?;
+            if item.duration < 650 || item.duration > 1500 || opened < 650 || opened > 1500 {
+                return Result::Err(format("Incorrect duration for {}", [str_from(label)]));
+            }
+            let until = monotonic_ms() + 3000;
+            while audio::position() < 30 && audio::playing() && monotonic_ms() < until { sleep_ms(10); }
+            if audio::position() < 30 || !audio::playing() { return Result::Err(format("{} playback did not advance", [str_from(label)])); }
+            audio::pause();
+        }
+        if !found { return Result::Err(format("Missing imported recording {}", [file])); }
+    }
+    Result::Ok(())
+}
+
+fn test_import_and_play_audio_formats() {
+    let template = "/tmp/afterglow-formats-test-XXXXXX";
+    let bytes: Buffer<u8> = buffer_filled(template.len() + 1, 0);
+    for i in 0..template.len() { buffer_set(bytes, i, template.byte(i)); }
+    let created = audio::mkdtemp(buffer_ptr(bytes));
+    assert(!ptr_is_null(created), "private artwork cache");
+    let directory = str_from(ptr_read_str(created));
+    let key = "AFTERGLOW_ARTWORK_DIR";
+    let original = env(key);
+    assert(client::setenv(cstr_from(key), cstr_from(directory), 1) == 0, "use the temporary cache");
+    let cache = directory.clone();
+    let result = with_database(":memory:", |e: &client::Endpoint| -> Result<(),String> {
+        exercise_codec_set(e, "tests/formats/native", &["01.mp3", "02.m4a", "03.m4a", "04.aac", "05.flac"],
+            &["MP3", "AAC", "ALAC", "ADTS", "FLAC"], cache)?;
+        if codec_test_tools_present() {
+            exercise_codec_set(e, "tests/formats/extended", &["06.ogg", "07.opus", "08.wma", "09.wv", "10.ape"],
+                &["Vorbis", "Opus", "WMA", "WavPack", "APE"], cache)?;
+        }
+        Result::Ok(())
+    });
+    audio::unload();
+    if original == "" { client::unsetenv(cstr_from(key)); } else { client::setenv(cstr_from(key), cstr_from(original), 1); }
+    for name in list_dir(directory).lines() { remove_file(std::path::join(directory, name)); }
+    assert(audio::rmdir(cstr_from(directory)) == 0, "remove temporary artwork");
+    result.unwrap();
+}

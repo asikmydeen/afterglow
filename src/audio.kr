@@ -1,6 +1,14 @@
 // One local audio player, shared by the transport controls.
 use std::result::Result;
 
+// One allowlist for the native picker and the recursive library scanner.
+fn extensions() -> str { "mp3,m4a,m4b,mp4,aac,adts,flac,wav,wave,aif,aiff,aifc,caf,ogg,oga,opus,wma,wv,ape,mp2,ac3,au,snd" }
+
+fn supported_extension(extension: str) -> bool {
+    for item in extensions().split(",") { if item == extension { return true; } }
+    false
+}
+
 extern fn afterglow_audio_duration(path: CStr, error: Ptr, capacity: i64) -> i64;
 extern fn afterglow_audio_tags(path: CStr, receive: fn(Ptr, Ptr, Ptr, Ptr));
 extern fn afterglow_audio_cover(path: CStr, embedded: bool, directory: CStr, receive: fn(Ptr, Ptr));

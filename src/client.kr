@@ -5,21 +5,29 @@ use std::vec::Vec;
 struct Endpoint { url: String, token: String }
 struct FolderImport { album: i64, imported: i64, existing: i64, skipped: i64 }
 
-fn call(endpoint: &Endpoint, method: str, path: str, body: str) -> Result<String, String> {
+fn request(endpoint: &Endpoint, method: str, path: str, body: str) -> Result<std::http::Reply, String> {
     let url = format("{}{}", [endpoint.url.clone(), str_from(path)]);
     let mut request = std::http::request(method, url)
         .with_header("Authorization", format("Bearer {}", [endpoint.token.clone()]))
-        .timeout(if path == "/import-folder" { 1_800_000 } else { 30_000 }).follow(0);
+        .timeout(if path == "/import-folder" || path == "/import?report=1" { 1_800_000 } else { 30_000 }).follow(0);
     if method == "POST" {
         request = request.with_header("Content-Type", "application/x-www-form-urlencoded").with_body(body);
     }
-    let reply = request.send()?;
+    request.send()
+}
+
+fn response_text(reply: &std::http::Reply) -> Result<String, String> {
     let text = reply.body();
     if !reply.is_ok() {
         if text == "" { return Result::Err(format("The library returned HTTP {}.", [int_to_str(reply.status())])); }
         return Result::Err(text);
     }
     Result::Ok(text)
+}
+
+fn call(endpoint: &Endpoint, method: str, path: str, body: str) -> Result<String, String> {
+    let reply = request(endpoint, method, path, body)?;
+    response_text(&reply)
 }
 
 fn albums(e: &Endpoint) -> Result<Vec<Album>, String> { wire::albums(call(e, "GET", "/albums", "")?) }
@@ -77,10 +85,39 @@ fn import_track(e: &Endpoint, path: str) -> Result<i64, String> {
 
 fn import_folder(e: &Endpoint, absolute_path: str) -> Result<FolderImport,String> {
     let body = format("path={}", [std::http::encode(absolute_path)]);
-    let fields = call(e, "POST", "/import-folder", body)?.split("\t");
+    import_report(call(e, "POST", "/import-folder", body)?)
+}
+
+fn import_report(body: str) -> Result<FolderImport,String> {
+    let fields = body.split("\t");
     if fields.len() != 4 { return Result::Err(str_from("Invalid folder import report")); }
     Result::Ok(FolderImport { album: wire::number(fields[0])?, imported: wire::number(fields[1])?,
         existing: wire::number(fields[2])?, skipped: wire::number(fields[3])? })
+}
+
+// A bad selection does not prevent importing valid siblings. A service or database
+// failure still reaches the window, and previously committed tracks survive a retry.
+fn import_selection(e: &Endpoint, paths: &Vec<String>) -> Result<FolderImport,String> {
+    let mut total = FolderImport { album: 0, imported: 0, existing: 0, skipped: 0 };
+    let mut first_error = str_new();
+    for path in paths {
+        let body = format("path={}", [std::http::encode(path)]);
+        let reply = request(e, "POST", "/import?report=1", body)?;
+        if reply.status() == 422 {
+            total.skipped += 1;
+            if first_error == "" { first_error = reply.body(); }
+            continue;
+        }
+        let report = import_report(response_text(&reply)?)?;
+        if total.album == 0 { total.album = report.album; }
+        total.imported += report.imported;
+        total.existing += report.existing;
+        total.skipped += report.skipped;
+    }
+    if total.album == 0 {
+        return Result::Err(if first_error == "" { str_from("No playable music found in this selection") } else { first_error });
+    }
+    Result::Ok(total)
 }
 
 fn test_empty_library_and_removed_routes() {
@@ -224,6 +261,10 @@ fn test_import_folder_mixed_files_and_repeat() {
         file_write(std::path::join(library, keys[6]), "hidden"), "add cover, notes, corrupt audio, and a hidden file");
     let deeper = std::path::join(nested, "03 child.wav");
     assert(file_write(deeper, wav) && symlink(cstr_from(deeper), cstr_from(std::path::join(library, keys[5]))) == 0, "add a nested song and a symlink");
+    let child_cover = std::path::join(nested, "cover.jpg");
+    assert(file_write(child_cover, file_read("tests/audio/oriented.jpg")), "add cover art beside the child track");
+    let loop_link = std::path::join(nested, "back");
+    assert(symlink(cstr_from(library), cstr_from(loop_link)) == 0, "link to an ancestor");
     let key = "AFTERGLOW_ARTWORK_DIR";
     let original = env(key);
     setenv(cstr_from(key), cstr_from(cache), 1);
@@ -235,10 +276,11 @@ fn test_import_folder_mixed_files_and_repeat() {
         assert(import_folder(e, "https://example.invalid/album").is_err() && import_folder(e, "//remotehost/album").is_err() &&
             import_folder(e, keys[1]).is_err(), "folder import accepts a local absolute path");
         let report = import_folder(e, format("{}/", [album_folder.clone()]))?;
-        assert(report.imported == 2 && report.existing == 0 && report.skipped == 5, "count each visible child once and omit hidden entries");
+        assert(report.imported == 3 && report.existing == 0 && report.skipped == 6, "visit subfolders once, skip symlink cycles and omit hidden entries");
         let shelf = albums(e)?;
         assert(shelf[0].id == report.album && shelf[0].title == "Ripped & Ready" && shelf[0].artist == "Local files" && shelf[0].count == 2, "untagged songs use the folder name");
         assert(shelf[0].cover.starts_with(art_cache) && file_exists(shelf[0].cover), "a sibling front JPEG becomes the album sleeve");
+        assert(shelf.len() == 2 && shelf[1].title == "Disc 2" && shelf[1].count == 1 && file_exists(shelf[1].cover), "nested music and artwork use their own containing folder");
         let songs = tracks(e, "album", report.album)?;
         assert(songs[0].title == "01 opening\nline" && songs[1].title == "02 ending" && songs[1].cover == shelf[0].cover, "sort by filename and preserve newlines and custom art");
         let manual = std::path::join(art_cache, "selected.ppm");
@@ -246,13 +288,21 @@ fn test_import_folder_mixed_files_and_repeat() {
         set_cover(e, report.album, manual)?;
         let chosen = albums(e)?[0].cover.clone();
         let again = import_folder(e, album_folder)?;
-        assert(again.album == report.album && again.imported == 0 && again.existing == 2 && again.skipped == 5 &&
+        assert(again.album == report.album && again.imported == 0 && again.existing == 3 && again.skipped == 6 &&
             albums(e)?[0].cover == chosen, "repeat preserves IDs, chosen artwork and membership and reports existing paths");
+        let mut mixed: Vec<String> = Vec::new();
+        mixed.push(std::path::join(album_folder, "broken.flac"));
+        mixed.push(std::path::join(album_folder, "Disc 2"));
+        mixed.push(songs[1].path.clone());
+        let picked = import_selection(e, &mixed)?;
+        assert(picked.album == shelf[1].id && picked.imported == 0 && picked.existing == 2 && picked.skipped == 3, "one selection accepts a mixture of audio and folders and continues past an unreadable song");
+        assert(import_selection(&denied, &mixed).is_err(), "authentication failures are not reported as skipped music");
         assert(import_track(e, songs[0].path)? == report.album && tracks(e, "album", report.album)?.len() == 2, "file and folder imports reuse the same paths");
         assert(import_folder(e, std::path::join(album_folder, keys[0])).is_err(), "a file cannot be imported as a folder");
         Result::Ok(())
     });
     let did_remove_child = remove_file(deeper);
+    assert(remove_file(loop_link) && remove_file(child_cover), "remove the nested cover and symlink");
     assert(did_remove_child, "remove nested fixture");
     let empty_folder = nested.clone();
     let empty = with_database(":memory:", |e: &Endpoint| -> Result<(),String> {

@@ -1,4 +1,5 @@
 #import <AVFoundation/AVFoundation.h>
+#import <AudioToolbox/AudioFile.h>
 #import <ImageIO/ImageIO.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <complex.h>
@@ -9,6 +10,7 @@
 #include <string.h>
 #include <pthread.h>
 #import <dispatch/dispatch.h>
+#import "codec_fallback.inc"
 
 static int64_t milliseconds(NSTimeInterval seconds) {
     return (int64_t)llround(seconds * 1000);
@@ -27,9 +29,11 @@ static AVAudioPlayer *openFile(NSString *name, NSError **error) {
 int64_t afterglow_audio_duration(const char *path, char *error, int64_t capacity) {
     @autoreleasepool {
         NSError *why = nil;
-        AVAudioPlayer *probe = openFile([NSString stringWithUTF8String:path], &why);
+        NSString *file = [NSString stringWithUTF8String:path];
+        AVAudioPlayer *probe = openFile(file, &why);
         int64_t ms = isfinite(probe.duration) ? milliseconds(probe.duration) : 0;
         [probe release];
+        if (ms <= 0 && inputDemuxer(file)) ms = milliseconds(codecSeconds(probeCodec(file, &why)));
         return ms > 0 ? ms : fail(error, capacity, why.localizedDescription ?: @"This file has no playable audio.");
     }
 }
@@ -99,6 +103,27 @@ static NSData *coverJPEG(CGImageSourceRef source) {
     return ok ? jpeg : nil;
 }
 
+// Core Audio exposes the tag dictionary and embedded cover for containers that
+// AVURLAsset does not fully describe, including FLAC.
+static id audioFileProperty(NSURL *url, AudioFilePropertyID property) {
+    AudioFileID file = NULL;
+    if (AudioFileOpenURL((CFURLRef)url, kAudioFileReadPermission, 0, &file) != noErr) return nil;
+    CFTypeRef value = NULL;
+    UInt32 size = sizeof(value);
+    OSStatus status = AudioFileGetProperty(file, property, &size, &value);
+    AudioFileClose(file);
+    return status == noErr ? [(id)value autorelease] : nil;
+}
+
+static NSData *artworkFromData(NSData *data) {
+    if (![data isKindOfClass:NSData.class] || !data.length) return nil;
+    CGImageSourceRef source = CGImageSourceCreateWithData((CFDataRef)data, NULL);
+    if (!source) return nil;
+    NSData *jpeg = coverJPEG(source);
+    CFRelease(source);
+    return jpeg;
+}
+
 static NSData *embeddedJPEG(NSURL *url) {
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:@{AVURLAssetReferenceRestrictionsKey: @(AVAssetReferenceRestrictionForbidAll)}];
     NSArray *identifiers = @[AVMetadataCommonIdentifierArtwork, AVMetadataIdentifierID3MetadataAttachedPicture,
@@ -108,15 +133,11 @@ static NSData *embeddedJPEG(NSURL *url) {
         for (AVMetadataItem *item in [AVMetadataItem metadataItemsFromArray:metadata filteredByIdentifier:key]) {
             NSData *bytes = item.dataValue;
             if (!bytes && [item.value isKindOfClass:[NSDictionary class]]) bytes = ((NSDictionary *)item.value)[@"data"];
-            if (![bytes isKindOfClass:[NSData class]] || !bytes.length) continue;
-            CGImageSourceRef source = CGImageSourceCreateWithData((CFDataRef)bytes, NULL);
-            if (!source) continue;
-            NSData *jpeg = coverJPEG(source);
-            CFRelease(source);
+            NSData *jpeg = artworkFromData(bytes);
             if (jpeg) return jpeg;
         }
     }
-    return nil;
+    return artworkFromData(audioFileProperty(url, kAudioFilePropertyAlbumArtwork));
 }
 
 // Called on the import worker. Neither the selected file nor embedded metadata is touched by playback.
@@ -127,6 +148,9 @@ void afterglow_audio_cover(const char *path, bool embedded, const char *director
         NSData *jpeg = nil;
         if (url && embedded) {
             jpeg = embeddedJPEG(url);
+            if (!jpeg && inputDemuxer(filename)) {
+                jpeg = artworkFromData(codecPicture(filename, probeCodec(filename, NULL)));
+            }
         } else if (url) {
             CGImageSourceRef source = CGImageSourceCreateWithURL((CFURLRef)url, NULL);
             if (source) { jpeg = coverJPEG(source); CFRelease(source); }
@@ -179,12 +203,17 @@ static NSDictionary *waveTags(NSURL *file) {
     return tags;
 }
 
+static NSString *infoTag(NSDictionary *info, NSString *key) {
+    id value = info[key];
+    return [value isKindOfClass:NSString.class] ? [value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : nil;
+}
+
 // Krait copies the four UTF-8 views inside this synchronous callback.
 void afterglow_audio_tags(const char *path, void (*receive)(const char *, const char *, const char *, const char *)) {
     @autoreleasepool {
         NSString *filename = [NSString stringWithUTF8String:path];
         NSURL *file = [NSURL fileURLWithPath:filename];
-        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:file options:nil];
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:file options:@{AVURLAssetReferenceRestrictionsKey: @(AVAssetReferenceRestrictionForbidAll)}];
         NSArray<AVMetadataItem *> *common = asset.commonMetadata;
         NSString *title = tagValue(common, AVMetadataCommonIdentifierTitle);
         NSString *artist = tagValue(common, AVMetadataCommonIdentifierArtist);
@@ -192,12 +221,32 @@ void afterglow_audio_tags(const char *path, void (*receive)(const char *, const 
         NSArray<AVMetadataItem *> *all = asset.metadata;
         NSString *albumArtist = tagValue(all, AVMetadataIdentifieriTunesMetadataAlbumArtist);
         if (!albumArtist.length) albumArtist = tagValue(all, AVMetadataIdentifierID3MetadataBand);
+        // Core Audio normalizes Vorbis artist and album, but omits album artist.
+        if (!albumArtist.length && [asset.availableMetadataFormats containsObject:@"org.xiph.vorbis-comment"]) {
+            NSArray *comments = [asset metadataForFormat:@"org.xiph.vorbis-comment"];
+            albumArtist = tagValue(comments, @"vorb/ALBUMARTIST");
+            if (!albumArtist.length) albumArtist = tagValue(comments, @"vorb/ALBUM_ARTIST");
+        }
         NSString *ext = filename.pathExtension.lowercaseString;
         if ([ext isEqualToString:@"wav"] || [ext isEqualToString:@"wave"]) {
             NSDictionary *info = waveTags(file);
             if (!title.length) title = info[@"title"];
             if (!artist.length) artist = info[@"artist"];
             if (!album.length) album = info[@"album"];
+        }
+        if (!title.length || !artist.length || !album.length || !albumArtist.length) {
+            NSDictionary *info = audioFileProperty(file, kAudioFilePropertyInfoDictionary);
+            if (!title.length) title = infoTag(info, @"title");
+            if (!artist.length) artist = infoTag(info, @"artist");
+            if (!album.length) album = infoTag(info, @"album");
+            if (!albumArtist.length) albumArtist = infoTag(info, @"album artist") ?: infoTag(info, @"albumartist") ?: infoTag(info, @"album_artist");
+        }
+        if (inputDemuxer(filename) && (!title.length || !artist.length || !album.length || !albumArtist.length)) {
+            NSDictionary *info = codecTags(probeCodec(filename, NULL));
+            if (!title.length) title = info[@"title"];
+            if (!artist.length) artist = info[@"artist"];
+            if (!album.length) album = info[@"album"];
+            if (!albumArtist.length) albumArtist = info[@"album_artist"];
         }
         receive(title.UTF8String ?: "", artist.UTF8String ?: "", album.UTF8String ?: "", albumArtist.UTF8String ?: "");
     }
@@ -217,6 +266,7 @@ static int64_t generation, status, duration, position, seekVersion;
 static bool playing;
 static int64_t volume = 75;
 static NSString *selected;
+static NSString *spectrumSource; // Read or replaced under lock; the queued spectrum block retains its own path.
 static char reason[1024];
 
 enum { bands = 12, fftSize = 2048 };
@@ -323,7 +373,7 @@ void afterglow_audio_spectrum(int64_t result[bands]) {
         if (matches && age >= 0 && age <= 200) memcpy(result, latestSpectrum, sizeof latestSpectrum);
         if (!spectrumBusy && (!matches || age < 0 || age >= 50)) {
             spectrumBusy = true;
-            NSString *path = selected;
+            NSString *path = spectrumSource;
             dispatch_async(spectrumQueue(), ^{
                 @autoreleasepool {
                     int64_t values[bands] = {0};
@@ -349,6 +399,8 @@ void afterglow_audio_spectrum(int64_t result[bands]) {
 
 // Only the queue accesses these two values.
 static AVAudioPlayer *player;
+static NSString *playerOriginal;
+static NSString *playerScratch;
 static int64_t appliedSeek;
 
 static bool current(int64_t id) {
@@ -362,6 +414,9 @@ static void closePlayer(void) {
     [player stop];
     [player release];
     player = nil;
+    [playerOriginal release]; playerOriginal = nil;
+    removeCodecScratch(playerScratch);
+    [playerScratch release]; playerScratch = nil;
 }
 
 static void reportError(int64_t id, NSString *message) {
@@ -413,19 +468,29 @@ static void applyVolume(int64_t id) {
 static void beginPlayback(int64_t id, NSString *path, bool resume) {
     @autoreleasepool {
         if (!current(id)) return;
-        if (!resume || ![player.url.path isEqualToString:path]) {
+        if (!resume || ![playerOriginal isEqualToString:path]) {
             closePlayer();
             NSError *error = nil;
             player = openFile(path, &error);
-            if (!player) { reportError(id, error.localizedDescription ?: @"Choose a playable audio file."); return; }
+            BOOL prepared = player && isfinite(player.duration) && player.duration > 0 && [player prepareToPlay];
+            if (!prepared && inputDemuxer(path)) {
+                [player release]; player = nil;
+                playerScratch = [codecScratch() copy];
+                NSString *decoded = decodedFile(path, playerScratch, ^BOOL{ return !current(id); }, &error);
+                if (decoded && current(id)) player = openFile(decoded, &error);
+                prepared = player && isfinite(player.duration) && player.duration > 0 && [player prepareToPlay];
+            }
+            if (!prepared) {
+                closePlayer();
+                reportError(id, error.localizedDescription ?: @"This audio file could not be prepared for playback.");
+                return;
+            }
+            playerOriginal = [path copy];
         } else {
             [player stop];
+            if (![player prepareToPlay]) { reportError(id, @"The audio file could not resume."); return; }
         }
-        int64_t ms = isfinite(player.duration) ? milliseconds(player.duration) : 0;
-        if (ms <= 0 || ![player prepareToPlay]) {
-            reportError(id, @"This audio file could not be prepared for playback.");
-            return;
-        }
+        int64_t ms = milliseconds(player.duration);
         pthread_mutex_lock(&lock);
         bool active = id == generation;
         int64_t from = MIN(position, ms);
@@ -443,6 +508,7 @@ static void beginPlayback(int64_t id, NSString *path, bool resume) {
         active = generation == id;
         if (active) {
             duration = status = ms;
+            [spectrumSource release]; spectrumSource = [player.url.path copy];
             playing = true;
             if (appliedSeek == seekVersion) position = from;
         }
@@ -503,6 +569,7 @@ static void cancel(bool unload) {
         dispatch_async(spectrumQueue(), ^{ closeDecoder(); });
         [selected release];
         selected = nil;
+        [spectrumSource release]; spectrumSource = nil;
         duration = position = 0;
     }
     dispatch_async(audioQueue(), ^{
@@ -559,3 +626,5 @@ bool afterglow_audio_playing(void) {
     pthread_mutex_lock(&lock); bool active = playing; pthread_mutex_unlock(&lock);
     return active;
 }
+
+#import "import_picker.inc"

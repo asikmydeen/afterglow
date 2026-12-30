@@ -10,7 +10,7 @@ trap 'exit 1' HUP INT TERM
 
 bundle="$stage/Afterglow.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
-krait build src/main.kr --cc-flags "macos/playback.m -framework AVFoundation -framework Foundation -framework ImageIO -framework CoreGraphics" -o "$bundle/Contents/MacOS/Afterglow"
+krait build src/main.kr --cc-flags "macos/playback.m -framework AVFoundation -framework AudioToolbox -framework Foundation -framework ImageIO -framework CoreGraphics" -o "$bundle/Contents/MacOS/Afterglow"
 cp macos/Info.plist "$bundle/Contents/Info.plist"
 cp macos/Afterglow.icns "$bundle/Contents/Resources/Afterglow.icns"
 /usr/bin/plutil -lint "$bundle/Contents/Info.plist" >/dev/null

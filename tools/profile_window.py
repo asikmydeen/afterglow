@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BENCH = ROOT / "tools/bench"
 APP = ROOT / "dist/Afterglow.app/Contents/MacOS/Afterglow"
-LINK = "macos/playback.m -framework AVFoundation -framework Foundation -framework ImageIO -framework CoreGraphics"
+LINK = "macos/playback.m -framework AVFoundation -framework AudioToolbox -framework Foundation -framework ImageIO -framework CoreGraphics"
 
 
 def create_fixture(directory, count):

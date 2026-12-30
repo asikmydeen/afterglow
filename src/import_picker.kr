@@ -1,0 +1,26 @@
+// One asynchronous macOS sheet can select a mixture of local audio files and album folders.
+use std::result::Result;
+use std::vec::Vec;
+
+extern type Selection { drop: afterglow_import_drop }
+extern fn afterglow_import_begin(extensions: CStr) -> Selection;
+extern fn afterglow_import_poll(selection: &Selection, path: fn(Ptr), error: fn(Ptr)) -> i64;
+
+fn choose() -> Result<Vec<String>,String> {
+    let selection = afterglow_import_begin(cstr_from(audio::extensions()));
+    if ptr_is_null(selection as Ptr) { return Result::Err(str_from("Could not open the import picker")); }
+    let mut paths: Vec<String> = Vec::new();
+    let mut error = str_new();
+    loop {
+        let status = {
+            let items = &mut paths;
+            let why = &mut error;
+            afterglow_import_poll(&selection, |path: Ptr| { items.push(str_from(ptr_read_str(path))); },
+                |message: Ptr| { why = str_from(ptr_read_str(message)); })
+        };
+        if status >= 0 { break; }
+        sleep_ms(40);
+    }
+    if error != "" { return Result::Err(error); }
+    Result::Ok(paths)
+}

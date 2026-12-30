@@ -37,6 +37,7 @@ const SCHEMA: str = "PRAGMA foreign_keys=ON;
 BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS library_migrations(name TEXT PRIMARY KEY NOT NULL);
 CREATE TABLE IF NOT EXISTS albums(id INTEGER PRIMARY KEY, title TEXT NOT NULL, artist TEXT NOT NULL, art INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS folder_albums(directory TEXT PRIMARY KEY NOT NULL, album INTEGER NOT NULL UNIQUE REFERENCES albums(id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS album_covers(album INTEGER PRIMARY KEY REFERENCES albums(id) ON DELETE CASCADE, path TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tracks(id INTEGER PRIMARY KEY, album INTEGER NOT NULL REFERENCES albums(id), title TEXT NOT NULL, artist TEXT NOT NULL, path TEXT NOT NULL, duration INTEGER NOT NULL CHECK(duration >= 0));
 CREATE INDEX IF NOT EXISTS tracks_in_album ON tracks(album,id);
@@ -327,11 +328,41 @@ fn album_in_folder(db: Ptr, album: i64, directory: str) -> Result<bool,String> {
 }
 
 fn find_album(db: Ptr, title: str, artist: str) -> Result<i64, String> {
-    let q = prepare(db, "SELECT id FROM albums WHERE title=? AND artist=? ORDER BY id LIMIT 1")?;
+    let q = prepare(db, "SELECT id FROM albums WHERE title=? AND artist=? AND NOT EXISTS(SELECT 1 FROM folder_albums f WHERE f.album=albums.id) ORDER BY id LIMIT 1")?;
     bind_text(db, &q, 1, title)?;
     bind_text(db, &q, 2, artist)?;
     if next_row(db, &q)? { return Result::Ok(sqlite3_column_int64(&q, 0)); }
     Result::Ok(0)
+}
+
+/// Untagged albums belong to one physical folder, even when two folders share a name.
+/// Called inside the track's write transaction, including when adopting an older folder import.
+fn folder_album(db: Ptr, directory: str, title: str, artist: str) -> Result<i64, String> {
+    {
+        let q = prepare(db, "SELECT album FROM folder_albums WHERE directory=?1")?;
+        bind_text(db, &q, 1, directory)?;
+        if next_row(db, &q)? { return Result::Ok(sqlite3_column_int64(&q, 0)); }
+    }
+    let mut id = 0;
+    {
+        let q = prepare(db, "SELECT a.id FROM albums a WHERE a.title=?1 AND a.artist=?2
+            AND NOT EXISTS(SELECT 1 FROM folder_albums f WHERE f.album=a.id)
+            AND EXISTS(SELECT 1 FROM tracks t WHERE t.album=a.id AND substr(t.path,1,length(?3))=?3 AND instr(substr(t.path,length(?3)+1),'/')=0)
+            ORDER BY a.id")?;
+        bind_text(db, &q, 1, title)?;
+        bind_text(db, &q, 2, artist)?;
+        bind_text(db, &q, 3, std::path::join(directory, ""))?;
+        while next_row(db, &q)? {
+            let prior = sqlite3_column_int64(&q, 0);
+            if album_in_folder(db, prior, directory)? { id = prior; break; }
+        }
+    }
+    if id == 0 { id = add_album(db, title, artist, -1)?; }
+    let add = prepare(db, "INSERT INTO folder_albums(directory,album) VALUES(?1,?2)")?;
+    bind_text(db, &add, 1, directory)?;
+    bind_int(db, &add, 2, id)?;
+    finish(db, &add)?;
+    Result::Ok(id)
 }
 
 fn add_album(db: Ptr, title: str, artist: str, art: i64) -> Result<i64, String> {

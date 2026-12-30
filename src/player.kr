@@ -9,10 +9,11 @@ struct Library {
     kind: String, id: i64,
 }
 
-struct FolderPage { library: Library, summary: String }
+struct ImportPage { library: Library, summary: String }
 
 struct Model {
     library: Library, endpoint: Endpoint,
+    choose_import: fn() -> Result<Vec<String>, String>, choosing: bool,
     queue: Vec<Track>, at: i64, elapsed: i64, duration: i64, volume: i64, previous_volume: i64, loaded: bool, playing: bool, pending: i64, generation: i64,
     busy: bool, error: String, notice: String, editor: String, name: String, add_track: i64, destination: i64,
     spectrum: bool, bands: [i64; 12], repeat: Repeat,
@@ -22,12 +23,12 @@ struct Model {
 enum Repeat { Off, All, One }
 
 enum Msg {
-    Browse(String, i64), Ready(Result<Library, String>), Import, Imported(Maybe<String>),
+    Browse(String, i64), Ready(Result<Library, String>), Import, PickedImport(Result<Vec<String>, String>),
     Choose(i64), Toggle, Skip(i64), Seek(i64), Volume(i64), Mute, PlaybackReady(i64, Result<i64, String>), Tick(i64),
     NewPlaylist, AddTo(i64), Name(String), Destination(i64), Commit, Dismiss, Remove(i64), ConfirmRemove(i64), Nothing,
     StageMode(bool), CycleRepeat, ShowQueue, Shuffle, Query(String), SearchNow(i64), Found(i64, Result<Vec<Track>, String>),
     ChooseCover, PickedCover(i64, Maybe<String>), RenamePlaylist, DeletePlaylist, ConfirmDelete(i64),
-    ImportFolder, PickedFolder(Maybe<String>), FolderReady(Result<FolderPage, String>), ClearNotice,
+    ImportReady(Result<ImportPage, String>), ClearNotice,
 }
 
 fn start(endpoint: &Endpoint, albums: Vec<Album>, playlists: Vec<Playlist>) -> Model {
@@ -35,7 +36,8 @@ fn start(endpoint: &Endpoint, albums: Vec<Album>, playlists: Vec<Playlist>) -> M
     Model {
         library: Library { albums: albums, playlists: playlists, tracks: Vec::new(),
                            kind: str_from("album"), id: id },
-        endpoint: endpoint.clone(), queue: Vec::new(), at: -1, elapsed: 0, duration: 0,
+        endpoint: endpoint.clone(), choose_import: import_picker::choose, choosing: false,
+        queue: Vec::new(), at: -1, elapsed: 0, duration: 0,
         volume: 65, previous_volume: 65, loaded: false, playing: false, pending: 0, generation: 0, busy: false, error: str_from(""), notice: str_from(""),
         editor: str_from(""), name: str_from(""), add_track: 0, destination: 0,
         spectrum: false, bands: [0; 12], repeat: Repeat::Off,
@@ -54,15 +56,10 @@ fn page(endpoint: &Endpoint, kind: str, id: i64) -> Result<Library, String> {
                          kind: str_from(kind), id: first })
 }
 
-fn imported_page(endpoint: &Endpoint, path: str) -> Result<Library, String> {
-    let album = client::import_track(endpoint, path)?;
-    page(endpoint, "album", album)
-}
-
-fn folder_page(endpoint: &Endpoint, path: str) -> Result<FolderPage, String> {
-    let result = client::import_folder(endpoint, path)?;
+fn import_page(endpoint: &Endpoint, paths: &Vec<String>) -> Result<ImportPage, String> {
+    let result = client::import_selection(endpoint, paths)?;
     let summary = format("{} imported · {} already in library · {} skipped", [int_to_str(result.imported), int_to_str(result.existing), int_to_str(result.skipped)]);
-    Result::Ok(FolderPage { library: page(endpoint, "album", result.album)?, summary: summary })
+    Result::Ok(ImportPage { library: page(endpoint, "album", result.album)?, summary: summary })
 }
 
 fn playlist_page(endpoint: &Endpoint, title: str, destination: i64, track: i64) -> Result<Library, String> {
@@ -292,22 +289,28 @@ fn update(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
         }
         Msg::Import => {
             if !m.busy && m.editor == "" {
-                inbox.open_file("Import an audio file", "wav, mp3, m4a, aac, aiff, aif, flac, caf", |path: Maybe<String>| -> Msg { Msg::Imported(path) });
+                m.busy = true;
+                m.choosing = true;
+                let choose = m.choose_import;
+                inbox.send_later(async { Msg::PickedImport(choose()) });
             }
         }
-        Msg::ImportFolder => {
-            if !m.busy && m.editor == "" {
-                inbox.open_folder("Import an album folder", |path: Maybe<String>| -> Msg { Msg::PickedFolder(path) });
+        Msg::PickedImport(result) => {
+            if !m.choosing { return; }
+            m.choosing = false;
+            m.busy = false;
+            match result {
+                Result::Err(why) => { m.error = why; m.notice = str_new(); }
+                Result::Ok(paths) => {
+                    if !paths.is_empty() {
+                        begin(m, "Importing music…");
+                        let endpoint = m.endpoint.clone();
+                        inbox.send_later(async { Msg::ImportReady(import_page(&endpoint, &paths)) });
+                    }
+                }
             }
         }
-        Msg::PickedFolder(choice) => {
-            if let Maybe::Yes(path) = choice {
-                begin(m, "Importing album folder…");
-                let endpoint = m.endpoint.clone();
-                inbox.send_later(async { Msg::FolderReady(folder_page(&endpoint, path)) });
-            }
-        }
-        Msg::FolderReady(result) => {
+        Msg::ImportReady(result) => {
             m.busy = false;
             m.notice = str_new();
             match result {
@@ -316,13 +319,6 @@ fn update(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
             }
         }
         Msg::ClearNotice => { if !m.busy { m.notice = str_new(); } }
-        Msg::Imported(choice) => {
-            if let Maybe::Yes(path) = choice {
-                begin(m, "Importing audio…");
-                let endpoint = m.endpoint.clone();
-                inbox.send_later(async { Msg::Ready(imported_page(&endpoint, path)) });
-            }
-        }
         Msg::Choose(i) => {
             let rows = tracks_in_view(m);
             if i >= 0 && i < rows.len() {
@@ -457,8 +453,7 @@ fn view(m: &Model) -> Ui<Msg> {
     let state = if !active && rows.is_empty() { "No track selected" } else if m.pending > 0 { "Starting…" } else if m.playing { "Now playing" } else if active && m.elapsed < m.duration { "Paused" } else { "On deck" };
     ui {
         menu("File") {
-            item("Import Audio", shortcut = "cmd+o", disabled = blocked, on_click = Msg::Import)
-            item("Import Album Folder", shortcut = "cmd+shift+o", disabled = blocked, on_click = Msg::ImportFolder)
+            item("Import", shortcut = "cmd+o", disabled = blocked, on_click = Msg::Import)
             item("New Playlist", shortcut = "cmd+n", disabled = blocked, on_click = Msg::NewPlaylist)
             item("Refresh", shortcut = "cmd+r", disabled = blocked, on_click = Msg::Browse(m.library.kind.clone(), m.library.id))
         }
@@ -493,15 +488,12 @@ fn view(m: &Model) -> Ui<Msg> {
                     input(label = "Search library", placeholder = "Search songs, artists, albums", class = "search-input", value = m.query, on_input = Msg::Query, disabled = blocked)
                     if m.query != "" { button(label = "Clear search", class = "clear-search", on_click = Msg::Query(str_new())) { icon("x") } }
                 }
-                button(label = "Import folder", on_click = Msg::ImportFolder, disabled = blocked, class = "quiet-button") {
-                    row(class = "inline") { icon("folder") text("Import folder") }
-                }
-                button(label = "Import audio", on_click = Msg::Import, disabled = blocked, class = "primary") {
-                    row(class = "inline") { icon("plus") text("Import audio") }
+                button(label = "Import", on_click = Msg::Import, disabled = blocked, class = "primary") {
+                    row(class = "inline") { icon("plus") text("Import") }
                 }
             }
-            if m.busy && m.editor == "" { text(m.notice, class = "status") }
-            if !m.busy && m.notice != "" { row(class = "status") {
+            if m.busy && !m.choosing && m.editor == "" { text(m.notice, class = "status") }
+            if (!m.busy || m.choosing) && m.notice != "" { row(class = "status") {
                 text(m.notice, class = "notice-text")
                 button(label = "Dismiss import summary", class = "clear-search", on_click = Msg::ClearNotice) { icon("x") }
             } }
@@ -614,7 +606,7 @@ fn track_browser(m: &Model, rows: &Vec<Track>) -> Ui<Msg> {
                          else if m.library.kind == "album" { str_from("No tracks yet") } else { str_from("No tracks on this playlist") }, class = "empty-title")
                     if !m.searching && m.search_error == "" {
                         text(if search { "Try another song, artist or album." } else if queue { "Play a track to start a queue." }
-                             else if m.library.kind == "album" { "Import an audio file or an album folder to get started." } else { "Use the + beside a track to add it." }, class = "muted")
+                             else if m.library.kind == "album" { "Choose Import to add music files and folders." } else { "Use the + beside a track to add it." }, class = "muted")
                     }
                 }
             }
@@ -747,11 +739,14 @@ fn test_virtual_track_library() {
 }
 
 fn test_picker_and_volume() {
-    let mut w = std::ui::test::open_with(fixture(2), Inbox::new<Msg>(), update, view);
-    w.click("Import audio");
-    assert(w.question() == "Import an audio file", "native picker opens");
-    w.answer(false);
-    assert(!w.model.busy && w.model.library.tracks.len() == 2, "cancel is harmless");
+    let mut m = fixture(2);
+    m.notice = str_from("1 imported · 0 already in library · 0 skipped");
+    m.choose_import = || -> Result<Vec<String>, String> { Result::Ok(Vec::new()) };
+    let mut w = std::ui::test::open_with(m, Inbox::new<Msg>(), update, view);
+    w.click("Import");
+    while w.model.busy { w.wait(); }
+    assert(!w.model.choosing && w.model.library.tracks.len() == 2 && w.model.error == "" &&
+        w.has_text("1 imported · 0 already in library · 0 skipped"), "cancel preserves the collection and its previous import summary");
     w.choose_menu("File/New Playlist");
     w.type_into("Playlist name", "After dark");
     w.click("Cancel");

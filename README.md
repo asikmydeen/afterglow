@@ -1,14 +1,18 @@
 # Afterglow
 
-Afterglow is a local macOS music player built with Krait 0.4.0. Your library starts empty. Import an audio file or an album folder, choose a track, and press Play. You can browse another collection while the current track plays.
+Afterglow is a local macOS music player built with Krait 0.4.0. Your library starts empty. Choose **Import** to add your music, then select a track and press Play. You can browse another collection while the current track plays.
 
 [Open the built application](dist/Afterglow.app) · [Turntable](docs/player.jpg) · [Spectrum](docs/spectrum.jpg)
 
 ## Your library
 
-**Import audio** opens the native file picker. **Import folder** (⌘⇧O) imports supported files directly inside a folder. Afterglow references the original audio files, so leave them in place. Tagged tracks are grouped by album title and album artist. Untagged individual files go into Imports. Untagged album-folder imports use the folder name. Importing the same path again preserves its existing recording.
+Choose **Import** (⌘O), then select files, folders, or a mix of both. Afterglow searches every selected folder and its subfolders for music. It skips hidden entries, symlinks encountered inside folders, and unreadable recordings. The import summary shows how many recordings were added, already in the library, or skipped. Afterglow references the original files, so leave them in place. Re-importing a folder picks up new recordings without duplicating existing ones.
 
-Embedded album art appears on the shelf and the turntable sleeve. For a folder containing one album, Afterglow can also pick up a sibling cover image. The image button beside the album picker lets you choose a different cover. Afterglow saves a local thumbnail and keeps a manual choice when you re-import the music.
+MP3, AAC, M4A (AAC or Apple Lossless), M4B, audio MP4, WAV, AIFF, FLAC, CAF, Ogg Vorbis and Opus are supported. Afterglow uses the Mac’s native decoder where available. For WMA, WavPack, Monkey’s Audio (APE), and Ogg files the native decoder cannot play, it can use a local installation of FFmpeg with ffprobe. Homebrew’s `ffmpeg` package supplies both. These formats are decoded to temporary audio for playback.
+
+Album and album-artist tags determine how tracks are grouped. Untagged tracks use their containing folder as the album. Two untagged folders with the same name stay separate.
+
+Embedded album art appears on the shelf and the turntable sleeve. For a folder containing one album, Afterglow also looks for a cover, front, or folder image beside its tracks. The image button beside the album picker lets you choose a different cover. Afterglow saves a local thumbnail and keeps a manual choice when you re-import the music.
 
 Choose **Playlists** or **New playlist** (⌘N). The **+** on a track adds it to a new or existing playlist. The pencil renames the selected playlist. The trash button deletes it after confirmation. The **−** on a playlist track removes just that membership. Playlists take their cover from their first track.
 
@@ -26,10 +30,10 @@ Library metadata and playlist membership live in `~/Library/Application Support/
 
 ## Build and test
 
-Use macOS, Krait 0.4.0 and the Xcode command line tools. SQLite, AVFoundation, ImageIO and CoreGraphics come with macOS. The app reads recordings from the locations you import.
+Use macOS, Krait 0.4.0 and the Xcode command line tools. SQLite, AVFoundation, AudioToolbox, ImageIO and CoreGraphics come with macOS. The app reads recordings from the locations you import.
 
 ```sh
-krait test src/main.kr --cc-flags "macos/playback.m -framework AVFoundation -framework Foundation -framework ImageIO -framework CoreGraphics"
+krait test src/main.kr --cc-flags "macos/playback.m -framework AVFoundation -framework AudioToolbox -framework Foundation -framework ImageIO -framework CoreGraphics"
 ./build-app.sh
 /usr/bin/open dist/Afterglow.app
 ```
@@ -37,7 +41,7 @@ krait test src/main.kr --cc-flags "macos/playback.m -framework AVFoundation -fra
 The build script invokes `krait build`, packages the executable and icon, and ad-hoc signs the application. To run the source directly, use the same native audio flags.
 
 ```sh
-krait run src/main.kr --cc-flags "macos/playback.m -framework AVFoundation -framework Foundation -framework ImageIO -framework CoreGraphics"
+krait run src/main.kr --cc-flags "macos/playback.m -framework AVFoundation -framework AudioToolbox -framework Foundation -framework ImageIO -framework CoreGraphics"
 ```
 
 ### Performance profiling
