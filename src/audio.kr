@@ -1,0 +1,202 @@
+// One local audio player, shared by the transport controls.
+use std::result::Result;
+
+extern fn afterglow_audio_duration(path: CStr, error: Ptr, capacity: i64) -> i64;
+extern fn afterglow_audio_tags(path: CStr, receive: fn(Ptr, Ptr, Ptr, Ptr));
+extern fn afterglow_audio_cover(path: CStr, embedded: bool, directory: CStr, receive: fn(Ptr, Ptr));
+extern fn afterglow_audio_start(path: CStr, percent: i64) -> i64;
+extern fn afterglow_audio_resume() -> i64;
+extern fn afterglow_audio_ready(id: i64, error: Ptr, capacity: i64) -> i64;
+extern fn afterglow_audio_pause();
+extern fn afterglow_audio_seek(ms: i64);
+extern fn afterglow_audio_position() -> i64;
+extern fn afterglow_audio_playing() -> bool;
+extern fn afterglow_audio_spectrum(levels: Ptr);
+extern fn afterglow_audio_volume(percent: i64);
+extern fn afterglow_audio_unload();
+
+fn duration(path: str) -> Result<i64, String> {
+    let error: Buffer<u8> = buffer_filled(1024, 0);
+    let ms = afterglow_audio_duration(cstr_from(path), buffer_ptr(error), buffer_len(error));
+    if ms < 0 { return Result::Err(str_from(ptr_read_str(buffer_ptr(error)))); }
+    Result::Ok(ms)
+}
+
+struct Tags { title: String, artist: String, album: String, album_artist: String }
+
+fn tags(path: str) -> Tags {
+    let mut tags = Tags { title: str_new(), artist: str_new(), album: str_new(), album_artist: str_new() };
+    {
+        let result = &mut tags;
+        afterglow_audio_tags(cstr_from(path), |title: Ptr, artist: Ptr, album: Ptr, album_artist: Ptr| {
+            result.title = str_from(ptr_read_str(title));
+            result.artist = str_from(ptr_read_str(artist));
+            result.album = str_from(ptr_read_str(album));
+            result.album_artist = str_from(ptr_read_str(album_artist));
+        });
+    }
+    tags
+}
+
+fn cache_cover(path: str, embedded: bool, directory: str) -> Result<String, String> {
+    let mut saved = str_new();
+    let mut error = str_new();
+    {
+        let out = &mut saved;
+        let why = &mut error;
+        afterglow_audio_cover(cstr_from(path), embedded, cstr_from(directory), |file: Ptr, message: Ptr| {
+            out = str_from(ptr_read_str(file));
+            why = str_from(ptr_read_str(message));
+        });
+    }
+    if error != "" { return Result::Err(error); }
+    Result::Ok(saved)
+}
+
+/// Returns an empty path when the track has no readable embedded cover.
+fn artwork(path: str) -> String { cache_cover(path, true, env("AFTERGLOW_ARTWORK_DIR")).unwrap_or(str_new()) }
+fn image_cover(path: str) -> Result<String, String> { cache_cover(path, false, env("AFTERGLOW_ARTWORK_DIR")) }
+
+fn start_track(path: str, percent: i64) -> i64 { afterglow_audio_start(cstr_from(path), percent) }
+fn resume_track() -> i64 { afterglow_audio_resume() }
+
+/// Zero while the native queue prepares output, then the duration in milliseconds.
+fn ready(id: i64) -> Result<i64, String> {
+    let error: Buffer<u8> = buffer_filled(1024, 0);
+    let ms = afterglow_audio_ready(id, buffer_ptr(error), buffer_len(error));
+    if ms < 0 { return Result::Err(str_from(ptr_read_str(buffer_ptr(error)))); }
+    Result::Ok(ms)
+}
+fn pause() { afterglow_audio_pause(); }
+fn seek(ms: i64) { afterglow_audio_seek(ms); }
+fn position() -> i64 { afterglow_audio_position() }
+fn playing() -> bool { afterglow_audio_playing() }
+/// Playhead band levels from bass to treble. −60 to 0 dBFS maps to 0–100.
+fn spectrum() -> [i64; 12] {
+    let values: Buffer<i64> = buffer_filled(12, 0);
+    afterglow_audio_spectrum(buffer_ptr(values));
+    let mut levels = [0; 12];
+    for i in 0..12 { levels[i] = buffer_get(values, i); }
+    levels
+}
+fn volume(percent: i64) { afterglow_audio_volume(percent); }
+fn unload() { afterglow_audio_unload(); }
+
+fn await_test_request(id: i64) -> Result<i64, String> {
+    let deadline = monotonic_ms() + 10_000;
+    while monotonic_ms() < deadline {
+        let ms = ready(id)?;
+        if ms > 0 { return Result::Ok(ms); }
+        sleep_ms(10);
+    }
+    Result::Err(str_from("Playback request timed out"))
+}
+
+fn test_audio_plays_pauses_seeks_and_replays() {
+    let path = "tests/audio/transport.wav";
+    let length = duration(path).unwrap();
+    let play_id = start_track(path, 0);
+    assert(length > 1000 && await_test_request(play_id).unwrap() == length, "native startup reports the recording's duration");
+    let deadline = monotonic_ms() + 3000;
+    while position() < 30 && monotonic_ms() < deadline { sleep_ms(20); }
+    pause();
+    let stopped = position();
+    sleep_ms(50);
+    assert(stopped >= 30 && position() == stopped, "pause freezes the advancing playhead");
+    seek(length / 2);
+    assert(!playing() && abs(position() - length / 2) < 3, "seek while paused");
+    let info = tags(path);
+    assert(info.title == "" && duration(path).unwrap() == length && position() == length / 2, "probing preserves the paused track");
+    let resuming = resume_track();
+    seek(length - 180);
+    assert(position() == length - 180, "seek is visible before resume completes");
+    assert(await_test_request(resuming).unwrap() == length, "resume starts");
+    let end = monotonic_ms() + 3000;
+    while playing() && monotonic_ms() < end { sleep_ms(25); }
+    assert(!playing() && position() == length, "natural completion after the pending seek");
+    assert(await_test_request(resume_track()).unwrap() == length && playing() && position() < length / 2, "replay after completion");
+    unload();
+    assert(!playing() && await_test_request(resume_track()).is_err() && position() == 0, "unloaded transport cannot resume");
+}
+
+fn test_audio_canceled_and_failed_requests() {
+    let path = "tests/audio/transport.wav";
+    let paused = start_track(path, 0);
+    pause();
+    assert(ready(paused).is_err() && !playing(), "pause invalidates a pending start");
+    let first = start_track(path, 0);
+    let second = start_track("/afterglow-missing-test-file", 100);
+    assert(ready(first).is_err() && await_test_request(second).is_err() && !playing(), "a stale request cannot resurrect after a failed switch");
+    let removed = start_track(path, 0);
+    unload();
+    assert(ready(removed).is_err() && await_test_request(resume_track()).is_err() && position() == 0, "unload invalidates the request and selection");
+    let good = start_track(path, 0);
+    assert(await_test_request(good).unwrap() > 1000, "a valid track still starts after a failure");
+    pause();
+    seek(1000);
+    let canceled_resume = resume_track();
+    pause();
+    assert(ready(canceled_resume).is_err() && position() == 1000 && !playing(), "canceling a resume retains the paused selection");
+    assert(await_test_request(resume_track()).unwrap() > 1000 && position() >= 1000, "the next resume retains the playhead");
+    unload();
+}
+
+fn await_test_band(band: i64) -> bool {
+    let deadline = monotonic_ms() + 1500;
+    while monotonic_ms() < deadline && playing() {
+        let levels = spectrum();
+        let mut isolated = levels[band] >= 70;
+        for i in 0..12 { if i != band && levels[i] > 20 { isolated = false; } }
+        if isolated { return true; }
+        sleep_ms(10);
+    }
+    false
+}
+
+fn test_audio_spectrum_tones_seek_and_silence() {
+    // Each channel contains a second of 256 Hz, a second of silence, then a
+    // second of 3072 Hz. Opposite channel phases would cancel in a mono mix.
+    let length = await_test_request(start_track("tests/audio/spectrum.wav", 0)).unwrap();
+    assert(length == 3000 && await_test_band(3), "muted low tone occupies its frequency band");
+    seek(2200);
+    assert(spectrum() == [0; 12], "a seek immediately invalidates the old spectrum");
+    assert(await_test_band(8), "the high tone at the new playhead occupies a different band");
+    seek(1300);
+    let limit = monotonic_ms() + 220;
+    while monotonic_ms() < limit {
+        assert(spectrum() == [0; 12] && playing(), "digital silence has no spectral energy");
+        sleep_ms(10);
+    }
+    seek(1820);
+    assert(await_test_band(8) && position() >= 2000, "the advancing analysis window reaches the next tone");
+    seek(200);
+    assert(await_test_band(3), "seeking back restores the low tone");
+    pause();
+    assert(spectrum() == [0; 12], "a paused track has silent bands");
+    let missing = start_track("/afterglow-missing-spectrum-test-file", 0);
+    assert(spectrum() == [0; 12] && await_test_request(missing).is_err(), "switching tracks clears the previous spectrum");
+    unload();
+    assert(spectrum() == [0; 12], "an unloaded track has silent bands");
+}
+
+extern fn mkdtemp(template: Ptr) -> Ptr;
+extern fn rmdir(path: CStr) -> i32;
+
+fn test_audio_embedded_art_and_image_cover() {
+    // The MP3 contains the same EXIF-rotated test JPEG as the selected file.
+    // Isolate a successful import from the user's artwork library.
+    let template = "/tmp/afterglow-cover-test-XXXXXX";
+    let bytes: Buffer<u8> = buffer_filled(template.len() + 1, 0);
+    for i in 0..template.len() { buffer_set(bytes, i, template.byte(i)); }
+    let created = mkdtemp(buffer_ptr(bytes));
+    assert(!ptr_is_null(created), "private temporary artwork directory");
+    let directory = str_from(ptr_read_str(created));
+    assert(image_cover("tests/audio/spectrum.wav").is_err(), "audio is not a selectable image");
+    assert(artwork("tests/audio/spectrum.wav") == "", "untagged audio has no embedded cover");
+    let selected = cache_cover("tests/audio/oriented.jpg", false, directory).unwrap();
+    let embedded = cache_cover("tests/audio/embedded-cover.mp3", true, directory).unwrap();
+    assert(selected == embedded && file_exists(selected), "embedded and chosen copies reuse the cached cover");
+    assert(selected.starts_with(directory) && selected.ends_with(".jpg"), "cover stored in the configured directory");
+    assert(cache_cover("tests/audio/oriented.jpg", false, directory).unwrap() == selected, "reselecting an image preserves its stable path");
+    assert(remove_file(selected) && rmdir(cstr_from(directory)) == 0, "remove test artwork");
+}

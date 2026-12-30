@@ -1,0 +1,579 @@
+//! Local music library. Prepared statements release their SQLite handle when their Krait scope ends.
+use catalog::{Album, Playlist, Track};
+use std::result::Result;
+use std::vec::Vec;
+
+extern type Statement { drop: sqlite3_finalize }
+
+// SQLite's built-in NOCASE folds ASCII only. Core Foundation handles Unicode in imported tags.
+extern type SearchText { drop: CFRelease }
+extern struct SearchRange { location: i64, length: i64 }
+extern fn CFStringCreateWithBytes(allocator: Ptr, bytes: Ptr, size: i64, encoding: u32, external: bool) -> SearchText;
+extern fn CFStringFind(text: &SearchText, part: &SearchText, options: u64) -> SearchRange;
+const UTF8: u32 = 0x08000100;
+const SEARCH_OPTIONS: u64 = 145; // case-insensitive (1), canonical equivalence (16), diacritic-insensitive (128)
+const SEARCH_LIMIT: i64 = 100;
+const SEARCH_ROWS_PER_TURN: i64 = 256;
+
+extern fn sqlite3_open(path: CStr, db: &mut Ptr) -> i32;
+extern fn sqlite3_close_v2(db: Ptr) -> i32;
+extern fn sqlite3_busy_timeout(db: Ptr, milliseconds: i32) -> i32;
+extern fn sqlite3_errmsg(db: Ptr) -> Ptr;
+extern fn sqlite3_exec(db: Ptr, sql: CStr, callback: Ptr, context: Ptr, error: Ptr) -> i32;
+extern fn sqlite3_prepare_v2(db: Ptr, sql: CStr, length: i32, statement: &mut Statement, tail: Ptr) -> i32;
+extern fn sqlite3_step(statement: &Statement) -> i32;
+extern fn sqlite3_bind_int64(statement: &Statement, index: i32, value: i64) -> i32;
+extern fn sqlite3_bind_text64(statement: &Statement, index: i32, value: CStr, bytes: u64, destructor: i64, encoding: u8) -> i32;
+extern fn sqlite3_column_int64(statement: &Statement, column: i32) -> i64;
+extern fn sqlite3_column_text(statement: &Statement, column: i32) -> Ptr;
+extern fn sqlite3_column_bytes(statement: &Statement, column: i32) -> i32;
+extern fn sqlite3_last_insert_rowid(db: Ptr) -> i64;
+extern fn sqlite3_changes(db: Ptr) -> i32;
+extern fn memcpy(destination: Ptr, source: Ptr, length: i64) -> Ptr;
+
+const ROW: i32 = 100;
+const DONE: i32 = 101;
+const SCHEMA: str = "PRAGMA foreign_keys=ON;
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS library_migrations(name TEXT PRIMARY KEY NOT NULL);
+CREATE TABLE IF NOT EXISTS albums(id INTEGER PRIMARY KEY, title TEXT NOT NULL, artist TEXT NOT NULL, art INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS album_covers(album INTEGER PRIMARY KEY REFERENCES albums(id) ON DELETE CASCADE, path TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS tracks(id INTEGER PRIMARY KEY, album INTEGER NOT NULL REFERENCES albums(id), title TEXT NOT NULL, artist TEXT NOT NULL, path TEXT NOT NULL, duration INTEGER NOT NULL CHECK(duration >= 0));
+CREATE INDEX IF NOT EXISTS tracks_in_album ON tracks(album,id);
+CREATE INDEX IF NOT EXISTS imported_paths ON tracks(path) WHERE substr(path,1,1)='/';
+CREATE TABLE IF NOT EXISTS playlists(id INTEGER PRIMARY KEY, title TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS playlist_tracks(id INTEGER PRIMARY KEY, playlist INTEGER NOT NULL REFERENCES playlists(id), track INTEGER NOT NULL REFERENCES tracks(id), UNIQUE(playlist,track));
+CREATE INDEX IF NOT EXISTS playlist_track_order ON playlist_tracks(playlist,id);
+CREATE TRIGGER IF NOT EXISTS remove_playlist_members BEFORE DELETE ON playlists BEGIN DELETE FROM playlist_tracks WHERE playlist=OLD.id; END;";
+
+// The first release wrote these rows into an empty database, in this fixed order.
+// Names alone are ambiguous. Track IDs, original album IDs, exact relative paths,
+// durations and credits identify recordings even if their album was later customized.
+const RETIRE_SAMPLES: str = "CREATE TEMP TABLE retired_songs(id INTEGER PRIMARY KEY, album INTEGER NOT NULL, playlist INTEGER NOT NULL);
+WITH factory(id,album,name,artist,path,ms,playlist) AS (VALUES
+    (1,1,'Afterimage','Isla Static','audio/0.wav',31800,1),
+    (2,1,'Tidepool','Isla Static','audio/1.wav',33498,2),
+    (3,2,'Halation','The Slow Room','audio/2.wav',32569,2),
+    (4,2,'Still Life','The Slow Room','audio/3.wav',31068,1),
+    (5,3,'Last Metro','Interval Line','audio/4.wav',32768,1),
+    (6,3,'Underpass','Interval Line','audio/5.wav',34342,2),
+    (7,4,'Prism Bloom','Fleur Vector','audio/6.wav',33800,2),
+    (8,4,'Dewpoint','Fleur Vector','audio/7.wav',31800,1),
+    (9,5,'Daybreak FM','Sun Receiver','audio/8.wav',32911,1),
+    (10,5,'Solar Wind','Sun Receiver','audio/9.wav',30766,2),
+    (11,6,'Blue Hour','Minor Signal','audio/10.wav',35133,2),
+    (12,6,'Lights Out','Minor Signal','audio/11.wav',33565,1))
+INSERT INTO retired_songs
+    SELECT f.id,f.album,f.playlist FROM factory f JOIN tracks t ON t.id=f.id
+    WHERE t.album=f.album AND t.title=f.name AND t.artist=f.artist AND t.path=f.path AND t.duration=f.ms;
+
+DELETE FROM playlists
+    WHERE ((id=1 AND title='After Hours') OR (id=2 AND title='Morning Light'))
+    AND (SELECT count(*) FROM playlist_tracks m WHERE m.playlist=playlists.id)=6
+    AND (SELECT count(*) FROM playlist_tracks m JOIN retired_songs s ON s.id=m.track
+        WHERE s.playlist=playlists.id AND m.playlist=s.playlist AND m.id=s.id)=6;
+
+DELETE FROM playlist_tracks WHERE track IN (SELECT id FROM retired_songs);
+DELETE FROM tracks WHERE id IN (SELECT id FROM retired_songs);
+
+WITH factory(id,name,artist,art) AS (VALUES
+    (1,'Neon Tides','Isla Static',0), (2,'Soft Focus','The Slow Room',1),
+    (3,'Night Transit','Interval Line',2), (4,'Glass Orchard','Fleur Vector',3),
+    (5,'Solar Echo','Sun Receiver',4), (6,'Violet Hours','Minor Signal',5))
+DELETE FROM albums WHERE id IN (
+    SELECT f.id FROM factory f JOIN albums a ON a.id=f.id
+    WHERE a.title=f.name AND a.artist=f.artist AND a.art=f.art
+    AND EXISTS(SELECT 1 FROM retired_songs s WHERE s.album=a.id)
+    AND NOT EXISTS(SELECT 1 FROM tracks t WHERE t.album=a.id)
+    AND NOT EXISTS(SELECT 1 FROM album_covers c WHERE c.album=a.id));
+DROP TABLE retired_songs;
+INSERT INTO library_migrations(name) VALUES('retire_factory_samples_v1');";
+
+/// Called under the same SQLite write transaction as the schema setup. Drop the read
+/// statement before any DDL. An interrupted migration leaves both rows and marker intact.
+fn migrate_library(db: Ptr) -> Result<(),String> {
+    let completed = {
+        let q = prepare(db, "SELECT 1 FROM library_migrations WHERE name='retire_factory_samples_v1'")?;
+        next_row(db, &q)?
+    };
+    if !completed { execute(db, RETIRE_SAMPLES)?; }
+    commit(db)
+}
+
+fn error(db: Ptr) -> String { str_from(ptr_read_str(sqlite3_errmsg(db))) }
+
+fn close(db: Ptr) { sqlite3_close_v2(db); }
+
+fn open(path: str) -> Result<Ptr, String> {
+    if path == "" || path.contains("\0") { return Result::Err(str_from("Invalid database path")); }
+    let mut db = null_ptr();
+    if sqlite3_open(cstr_from(path), &mut db) != 0 || sqlite3_busy_timeout(db, 500) != 0 ||
+        sqlite3_exec(db, cstr_from(SCHEMA), null_ptr(), null_ptr(), null_ptr()) != 0 {
+        let why = error(db);
+        close(db);
+        return Result::Err(why);
+    }
+    if let Result::Err(why) = migrate_library(db) {
+        rollback(db);
+        close(db);
+        return Result::Err(why);
+    }
+    Result::Ok(db)
+}
+
+fn execute(db: Ptr, sql: str) -> Result<(), String> {
+    if sqlite3_exec(db, cstr_from(sql), null_ptr(), null_ptr(), null_ptr()) != 0 { return Result::Err(error(db)); }
+    Result::Ok(())
+}
+
+fn begin(db: Ptr) -> Result<(), String> { execute(db, "BEGIN IMMEDIATE") }
+fn commit(db: Ptr) -> Result<(), String> { execute(db, "COMMIT") }
+fn rollback(db: Ptr) -> Result<(), String> { execute(db, "ROLLBACK") }
+
+fn prepare(db: Ptr, sql: str) -> Result<Statement, String> {
+    let mut statement = null_ptr() as Statement;
+    if sqlite3_prepare_v2(db, cstr_from(sql), -1, &mut statement, null_ptr()) != 0 { return Result::Err(error(db)); }
+    Result::Ok(statement)
+}
+
+/// SQLITE_TRANSIENT (-1) tells SQLite to copy the Krait text before the call returns.
+fn bind_text(db: Ptr, statement: &Statement, index: i32, value: str) -> Result<(), String> {
+    if sqlite3_bind_text64(statement, index, cstr_from(value), value.len() as u64, -1, 1) != 0 { return Result::Err(error(db)); }
+    Result::Ok(())
+}
+
+fn bind_int(db: Ptr, statement: &Statement, index: i32, value: i64) -> Result<(), String> {
+    if sqlite3_bind_int64(statement, index, value) != 0 { return Result::Err(error(db)); }
+    Result::Ok(())
+}
+
+fn finish(db: Ptr, statement: &Statement) -> Result<(), String> {
+    if sqlite3_step(statement) != DONE { return Result::Err(error(db)); }
+    Result::Ok(())
+}
+
+fn next_row(db: Ptr, statement: &Statement) -> Result<bool, String> {
+    let status = sqlite3_step(statement);
+    if status == ROW { return Result::Ok(true); }
+    if status == DONE { return Result::Ok(false); }
+    Result::Err(error(db))
+}
+
+/// Copy the full column before SQLite advances the statement to another row.
+fn column_text(db: Ptr, statement: &Statement, column: i32) -> Result<String, String> {
+    let source = sqlite3_column_text(statement, column);
+    if ptr_is_null(source) { return Result::Err(error(db)); }
+    let length = sqlite3_column_bytes(statement, column) as i64;
+    let bytes: Buffer<u8> = buffer_filled(length, 0);
+    if length > 0 { memcpy(buffer_ptr(bytes), source, length); }
+    let value = str_from_bytes(bytes, length);
+    if value.len() != length { return Result::Err(str_from("The library contains invalid UTF-8")); }
+    Result::Ok(value)
+}
+
+fn albums(db: Ptr) -> Result<Vec<Album>, String> {
+    let q = prepare(db, "SELECT a.id,a.title,a.artist,a.art,(SELECT count(*) FROM tracks t WHERE t.album=a.id),coalesce(c.path,'') FROM albums a LEFT JOIN album_covers c ON c.album=a.id ORDER BY a.id")?;
+    let mut items: Vec<Album> = Vec::new();
+    while next_row(db, &q)? {
+        items.push(Album { id: sqlite3_column_int64(&q, 0), title: column_text(db, &q, 1)?, artist: column_text(db, &q, 2)?,
+            art: sqlite3_column_int64(&q, 3), count: sqlite3_column_int64(&q, 4), cover: column_text(db, &q, 5)? });
+    }
+    Result::Ok(items)
+}
+
+fn playlists(db: Ptr) -> Result<Vec<Playlist>, String> {
+    let q = prepare(db, "SELECT p.id,p.title,(SELECT count(*) FROM playlist_tracks m WHERE m.playlist=p.id),coalesce(a.art,-1),coalesce(c.path,'')
+        FROM playlists p LEFT JOIN tracks t ON t.id=(SELECT m.track FROM playlist_tracks m WHERE m.playlist=p.id ORDER BY m.id LIMIT 1)
+        LEFT JOIN albums a ON a.id=t.album LEFT JOIN album_covers c ON c.album=a.id ORDER BY p.id")?;
+    let mut items: Vec<Playlist> = Vec::new();
+    while next_row(db, &q)? {
+        items.push(Playlist { id: sqlite3_column_int64(&q, 0), title: column_text(db, &q, 1)?, count: sqlite3_column_int64(&q, 2),
+            art: sqlite3_column_int64(&q, 3), cover: column_text(db, &q, 4)? });
+    }
+    Result::Ok(items)
+}
+
+fn ensure_exists(db: Ptr, sql: str, id: i64, missing: str) -> Result<(), String> {
+    let q = prepare(db, sql)?;
+    bind_int(db, &q, 1, id)?;
+    if !next_row(db, &q)? { return Result::Err(str_from(missing)); }
+    Result::Ok(())
+}
+
+fn has_album(db: Ptr, id: i64) -> Result<(), String> {
+    ensure_exists(db, "SELECT 1 FROM albums WHERE id=?", id, "Album not found")
+}
+
+fn has_playlist(db: Ptr, id: i64) -> Result<(), String> {
+    ensure_exists(db, "SELECT 1 FROM playlists WHERE id=?", id, "Playlist not found")
+}
+
+fn has_track(db: Ptr, id: i64) -> Result<(), String> {
+    ensure_exists(db, "SELECT 1 FROM tracks WHERE id=?", id, "Track not found")
+}
+
+fn tracks(db: Ptr, kind: str, id: i64) -> Result<Vec<Track>, String> {
+    let sql = if kind == "album" {
+        has_album(db, id)?;
+        "SELECT t.id,t.album,t.title,t.artist,t.path,t.duration,a.art,coalesce(c.path,'') FROM tracks t JOIN albums a ON a.id=t.album LEFT JOIN album_covers c ON c.album=a.id WHERE t.album=? ORDER BY t.id"
+    } else if kind == "playlist" {
+        has_playlist(db, id)?;
+        "SELECT t.id,t.album,t.title,t.artist,t.path,t.duration,a.art,coalesce(c.path,'') FROM playlist_tracks p JOIN tracks t ON t.id=p.track JOIN albums a ON a.id=t.album LEFT JOIN album_covers c ON c.album=a.id WHERE p.playlist=? ORDER BY p.id"
+    } else { return Result::Err(str_from("Unknown collection")); };
+    let q = prepare(db, sql)?;
+    bind_int(db, &q, 1, id)?;
+    let mut items: Vec<Track> = Vec::new();
+    while next_row(db, &q)? {
+        items.push(track_row(db, &q)?);
+    }
+    Result::Ok(items)
+}
+
+fn track_row(db: Ptr, q: &Statement) -> Result<Track, String> {
+    Result::Ok(Track { id: sqlite3_column_int64(q, 0), album: sqlite3_column_int64(q, 1), title: column_text(db, q, 2)?,
+        artist: column_text(db, q, 3)?, path: column_text(db, q, 4)?, duration: sqlite3_column_int64(q, 5), art: sqlite3_column_int64(q, 6), cover: column_text(db, q, 7)? })
+}
+
+fn search_text(data: Ptr, size: i64) -> Result<SearchText, String> {
+    let text = CFStringCreateWithBytes(null_ptr(), data, size, UTF8, false);
+    if ptr_is_null(text as Ptr) { return Result::Err(str_from("Search text must be valid UTF-8")); }
+    Result::Ok(text)
+}
+
+fn column_matches(db: Ptr, q: &Statement, column: i32, part: &SearchText) -> Result<bool, String> {
+    let data = sqlite3_column_text(q, column);
+    if ptr_is_null(data) { return Result::Err(error(db)); }
+    let text = search_text(data, sqlite3_column_bytes(q, column) as i64)?;
+    Result::Ok(CFStringFind(&text, part, SEARCH_OPTIONS).location >= 0)
+}
+
+/// Literal substring search in library order. Each album's tags serve all its consecutive tracks.
+fn search(db: Ptr, query: str) -> Result<Vec<Track>, String> {
+    let mut items: Vec<Track> = Vec::new();
+    let trimmed = query.trim();
+    if trimmed == "" { return Result::Ok(items); }
+    let bytes = trimmed.bytes();
+    let part = search_text(buffer_ptr(bytes.buf), bytes.len())?;
+    // The first step fixes the highest track ID. Imports during a yield belong to the next search.
+    let q = prepare(db, "SELECT t.id,t.album,t.title,t.artist,t.path,t.duration,a.art,coalesce(c.path,''),a.title,a.artist FROM tracks t JOIN albums a ON a.id=t.album LEFT JOIN album_covers c ON c.album=a.id WHERE t.id <= (SELECT max(id) FROM tracks) ORDER BY t.id")?;
+    let mut last_album = 0;
+    let mut album_matches = false;
+    let mut scanned = 0;
+    while items.len() < SEARCH_LIMIT && next_row(db, &q)? {
+        let album = sqlite3_column_int64(&q, 1);
+        if album != last_album {
+            last_album = album;
+            album_matches = column_matches(db, &q, 8, &part)? || column_matches(db, &q, 9, &part)?;
+        }
+        if album_matches || column_matches(db, &q, 2, &part)? || column_matches(db, &q, 3, &part)? {
+            items.push(track_row(db, &q)?);
+        }
+        scanned += 1;
+        if scanned % SEARCH_ROWS_PER_TURN == 0 { std::task::pause(); }
+    }
+    Result::Ok(items)
+}
+
+fn create_playlist(db: Ptr, title: str) -> Result<i64, String> {
+    let q = prepare(db, "INSERT INTO playlists(title) VALUES(?)")?;
+    bind_text(db, &q, 1, title)?;
+    finish(db, &q)?;
+    Result::Ok(sqlite3_last_insert_rowid(db))
+}
+
+fn rename_playlist(db: Ptr, id: i64, title: str) -> Result<(), String> {
+    let q = prepare(db, "UPDATE playlists SET title=? WHERE id=?")?;
+    bind_text(db, &q, 1, title)?;
+    bind_int(db, &q, 2, id)?;
+    finish(db, &q)?;
+    if sqlite3_changes(db) == 0 { return Result::Err(str_from("Playlist not found")); }
+    Result::Ok(())
+}
+
+fn delete_playlist(db: Ptr, id: i64) -> Result<(), String> {
+    let q = prepare(db, "DELETE FROM playlists WHERE id=?")?;
+    bind_int(db, &q, 1, id)?;
+    finish(db, &q)?;
+    if sqlite3_changes(db) == 0 { return Result::Err(str_from("Playlist not found")); }
+    Result::Ok(())
+}
+
+/// Imported embedded art fills an empty sleeve. An explicit choice replaces the stored cover.
+fn set_cover(db: Ptr, album: i64, path: str, replace: bool) -> Result<(), String> {
+    has_album(db, album)?;
+    if !path.starts_with("/") || path.contains("\0") { return Result::Err(str_from("An absolute cover path is required")); }
+    let q = prepare(db, "INSERT INTO album_covers(album,path) VALUES(?1,?2) ON CONFLICT(album) DO UPDATE SET path=excluded.path WHERE ?3")?;
+    bind_int(db, &q, 1, album)?;
+    bind_text(db, &q, 2, path)?;
+    bind_int(db, &q, 3, if replace { 1 } else { 0 })?;
+    finish(db, &q)
+}
+
+/// Zero when this absolute file path has never been imported. Older libraries can already contain duplicates.
+fn imported_album(db: Ptr, path: str) -> Result<i64, String> {
+    let q = prepare(db, "SELECT album FROM tracks WHERE substr(path,1,1)='/' AND path=? ORDER BY id LIMIT 1")?;
+    bind_text(db, &q, 1, path)?;
+    if next_row(db, &q)? { return Result::Ok(sqlite3_column_int64(&q, 0)); }
+    Result::Ok(0)
+}
+
+/// A sidecar must not replace the sleeve of a shared album with music from another folder.
+fn album_in_folder(db: Ptr, album: i64, directory: str) -> Result<bool,String> {
+    let prefix = std::path::join(directory, "");
+    let q = prepare(db, "SELECT 1 FROM tracks WHERE album=?1 AND (substr(path,1,length(?2)) != ?2 OR instr(substr(path,length(?2)+1),'/') != 0) LIMIT 1")?;
+    bind_int(db, &q, 1, album)?;
+    bind_text(db, &q, 2, prefix)?;
+    Result::Ok(!next_row(db, &q)?)
+}
+
+fn find_album(db: Ptr, title: str, artist: str) -> Result<i64, String> {
+    let q = prepare(db, "SELECT id FROM albums WHERE title=? AND artist=? ORDER BY id LIMIT 1")?;
+    bind_text(db, &q, 1, title)?;
+    bind_text(db, &q, 2, artist)?;
+    if next_row(db, &q)? { return Result::Ok(sqlite3_column_int64(&q, 0)); }
+    Result::Ok(0)
+}
+
+fn add_album(db: Ptr, title: str, artist: str, art: i64) -> Result<i64, String> {
+    let q = prepare(db, "INSERT INTO albums(title,artist,art) VALUES(?,?,?)")?;
+    bind_text(db, &q, 1, title)?;
+    bind_text(db, &q, 2, artist)?;
+    bind_int(db, &q, 3, art)?;
+    finish(db, &q)?;
+    Result::Ok(sqlite3_last_insert_rowid(db))
+}
+
+fn add_track(db: Ptr, album: i64, title: str, artist: str, path: str, duration: i64) -> Result<i64, String> {
+    let q = prepare(db, "INSERT INTO tracks(album,title,artist,path,duration) SELECT id,?,?,?,? FROM albums WHERE id=?")?;
+    bind_text(db, &q, 1, title)?;
+    bind_text(db, &q, 2, artist)?;
+    bind_text(db, &q, 3, path)?;
+    bind_int(db, &q, 4, duration)?;
+    bind_int(db, &q, 5, album)?;
+    finish(db, &q)?;
+    if sqlite3_changes(db) == 0 { return Result::Err(str_from("Album not found")); }
+    Result::Ok(sqlite3_last_insert_rowid(db))
+}
+
+fn add_to_playlist(db: Ptr, playlist: i64, track: i64) -> Result<(), String> {
+    has_playlist(db, playlist)?;
+    has_track(db, track)?;
+    let q = prepare(db, "INSERT INTO playlist_tracks(playlist,track) VALUES(?,?) ON CONFLICT(playlist,track) DO NOTHING")?;
+    bind_int(db, &q, 1, playlist)?;
+    bind_int(db, &q, 2, track)?;
+    finish(db, &q)
+}
+
+fn remove_from_playlist(db: Ptr, playlist: i64, track: i64) -> Result<(), String> {
+    let q = prepare(db, "DELETE FROM playlist_tracks WHERE playlist=? AND track=?")?;
+    bind_int(db, &q, 1, playlist)?;
+    bind_int(db, &q, 2, track)?;
+    finish(db, &q)?;
+    if sqlite3_changes(db) == 0 {
+        has_playlist(db, playlist)?;
+        has_track(db, track)?;
+        return Result::Err(str_from("Track is not in this playlist"));
+    }
+    Result::Ok(())
+}
+
+fn test_music_library_and_playlist_order() {
+    let db = open(":memory:").unwrap();
+    begin(db).unwrap();
+    let album = add_album(db, "L'été de l'aube", "Ana 李", 2).unwrap();
+    let one = add_track(db, album, "First light", "Ana 李", "audio/0.wav", 7460).unwrap();
+    let two = add_track(db, album, "午後", "Ana 李", "/Music/午後.flac", 8260).unwrap();
+    commit(db).unwrap();
+
+    let p = create_playlist(db, "After midnight").unwrap();
+    add_to_playlist(db, p, two).unwrap();
+    add_to_playlist(db, p, one).unwrap();
+    add_to_playlist(db, p, two).unwrap();
+    let shelves = albums(db).unwrap();
+    assert(shelves.len() == 1 && shelves[0].count == 2 && shelves[0].title == "L'été de l'aube", "album title and track count");
+    let songs = tracks(db, "album", album).unwrap();
+    assert(songs.len() == 2 && songs[0].id == one && songs[1].id == two, "album order");
+    assert(songs[1].art == 2 && songs[1].path == "/Music/午後.flac" && songs[1].duration == 8260, "track fields");
+    let lists = playlists(db).unwrap();
+    let selection = tracks(db, "playlist", p).unwrap();
+    assert(lists.len() == 1 && lists[0].count == 2, "a duplicate add preserves the count");
+    assert(selection[0].id == two && selection[1].id == one, "playlist keeps the order of additions");
+    remove_from_playlist(db, p, two).unwrap();
+    let left = tracks(db, "playlist", p).unwrap();
+    assert(left.len() == 1 && left[0].id == one && tracks(db, "album", album).unwrap().len() == 2, "removal affects only playlist membership");
+    close(db);
+}
+
+fn test_music_library_missing_and_rollback() {
+    let db = open(":memory:").unwrap();
+    begin(db).unwrap();
+    let album = add_album(db, "Before", "Artist", 0).unwrap();
+    let track = add_track(db, album, "First", "Artist", "audio/0.wav", 18750).unwrap();
+    let playlist = create_playlist(db, "Later").unwrap();
+    assert(tracks(db, "album", album + 1).is_err() && tracks(db, "playlist", playlist + 1).is_err(), "unknown collections return errors");
+    assert(add_to_playlist(db, playlist, track + 1).is_err() && add_to_playlist(db, playlist + 1, track).is_err(), "both ends of a membership must exist");
+    assert(remove_from_playlist(db, playlist, track).is_err(), "missing membership is reported");
+    assert(add_track(db, album + 1, "Orphan", "Artist", "audio/0.wav", 1000).is_err(), "unknown album is reported");
+    assert(add_track(db, album, "Broken", "Artist", "audio/0.wav", -1).is_err(), "duration cannot be negative");
+    rollback(db).unwrap();
+    assert(albums(db).unwrap().len() == 0 && playlists(db).unwrap().len() == 0, "rolling back removes related inserts");
+    close(db);
+}
+
+fn test_search_across_albums_with_literal_unicode_text() {
+    let db = open(":memory:").unwrap();
+    let first = add_album(db, "Café São", "Émilie", 2).unwrap();
+    let second = add_album(db, "夜風", "Quartet", 4).unwrap();
+    let a = add_track(db, first, "100%_Étude", "Mia", "/fixture/only-in-path.flac", 1234).unwrap();
+    let b = add_track(db, second, "Mañana", "MÍA", "/fixture/b.flac", 2345).unwrap();
+    let c = add_track(db, second, "Part 100", "Elsewhere", "/fixture/c.wav", 1000).unwrap();
+
+    let names = search(db, "  mia  ").unwrap();
+    assert(names.len() == 2 && names[0].id == a && names[1].id == b, "track artists across albums, in track order");
+    assert(names[1].artist == "MÍA" && names[1].art == 4 && names[1].duration == 2345, "a search result preserves original metadata");
+    assert(search(db, "café SAO").unwrap()[0].id == a && search(db, "EMILIE").unwrap()[0].id == a, "album and album artist match folded Unicode");
+    let japanese = search(db, "夜").unwrap();
+    assert(japanese.len() == 2 && japanese[1].id == c, "substring in a Japanese album title");
+    assert(search(db, "MAÑANA").unwrap()[0].id == b, "combined and precomposed accents match");
+    let punctuation = search(db, "%_").unwrap();
+    assert(punctuation.len() == 1 && punctuation[0].id == a, "percent and underscore are ordinary characters");
+    assert(search(db, "' OR 1=1 --").unwrap().is_empty() && search(db, "only-in-path").unwrap().is_empty(), "literal input and metadata-only matching");
+    assert(search(db, "   ").unwrap().is_empty(), "clearing the query returns no search rows");
+    close(db);
+}
+
+fn test_search_yields_to_other_tasks_and_keeps_its_starting_library() {
+    let db = open(":memory:").unwrap();
+    let album = add_album(db, "Original", "Artist", 0).unwrap();
+    begin(db).unwrap();
+    for i in 0..300 { add_track(db, album, int_to_str(i), "Artist", "audio/0.wav", 1000).unwrap(); }
+    commit(db).unwrap();
+
+    // A task runs until its first wait. This continues while the read cursor is still open.
+    let pending = async { search(db, "Late arrival") };
+    assert(!pending.is_done(), "large searches give the event loop a turn");
+    add_track(db, album, "Late arrival", "Artist", "audio/0.wav", 1000).unwrap();
+    assert(pending.await.unwrap().is_empty(), "a search excludes an import added during its scan");
+    assert(search(db, "late arrival").unwrap().len() == 1, "the next search sees the committed import");
+    close(db);
+}
+
+extern fn mkdtemp(template: Ptr) -> Ptr;
+extern fn rmdir(path: CStr) -> i32;
+
+fn migration_test_file() -> String {
+    let name = "/tmp/afterglow-migration-XXXXXX";
+    let bytes: Buffer<u8> = buffer_filled(name.len() + 1, 0);
+    for i in 0..name.len() { buffer_set(bytes, i, name.byte(i)); }
+    let directory = mkdtemp(buffer_ptr(bytes));
+    assert(!ptr_is_null(directory), "create a private migration fixture");
+    std::path::join(ptr_read_str(directory), "Library.sqlite3")
+}
+
+fn remove_migration_file(path: str) -> bool {
+    remove_file(path) && rmdir(cstr_from(std::path::dirname(path))) == 0
+}
+
+fn prior_library(path: str) -> Ptr {
+    let db = open(path).unwrap();
+    execute(db, "DROP TABLE library_migrations").unwrap();
+    let names = ["Neon Tides", "Soft Focus", "Night Transit", "Glass Orchard", "Solar Echo", "Violet Hours"];
+    let artists = ["Isla Static", "The Slow Room", "Interval Line", "Fleur Vector", "Sun Receiver", "Minor Signal"];
+    let titles = ["Afterimage", "Tidepool", "Halation", "Still Life", "Last Metro", "Underpass",
+        "Prism Bloom", "Dewpoint", "Daybreak FM", "Solar Wind", "Blue Hour", "Lights Out"];
+    let times = [31800, 33498, 32569, 31068, 32768, 34342, 33800, 31800, 32911, 30766, 35133, 33565];
+    let night = create_playlist(db, "After Hours").unwrap();
+    let morning = create_playlist(db, "Morning Light").unwrap();
+    for art in 0..6 {
+        let album = add_album(db, names[art], artists[art], art).unwrap();
+        for side in 0..2 {
+            let i = art * 2 + side;
+            let file = format("audio/{}.wav", [int_to_str(i)]);
+            let song = add_track(db, album, titles[i], artists[art], file, times[i]).unwrap();
+            add_to_playlist(db, if (art + side) % 2 == 0 { night } else { morning }, song).unwrap();
+        }
+    }
+    db
+}
+
+fn test_factory_migration_fresh_upgrade_and_repeat() {
+    let path = migration_test_file();
+    let fresh = open(path).unwrap();
+    assert(albums(fresh).unwrap().is_empty() && playlists(fresh).unwrap().is_empty(), "fresh libraries contain no sample data");
+    assert(ensure_exists(fresh, "SELECT 1 FROM library_migrations WHERE name='retire_factory_samples_v1' AND ?=1", 1, "").is_ok(), "a fresh file is already migrated");
+    close(fresh);
+    let old = prior_library(path);
+    close(old);
+    let upgraded = open(path).unwrap();
+    assert(albums(upgraded).unwrap().is_empty() && playlists(upgraded).unwrap().is_empty(), "unmodified original albums and playlists are removed");
+    let a = add_album(upgraded, "Neon Tides", "Isla Static", 0).unwrap();
+    add_track(upgraded, a, "Afterimage", "Isla Static", "audio/0.wav", 31800).unwrap();
+    let pl = create_playlist(upgraded, "After Hours").unwrap();
+    close(upgraded);
+    let second = open(path).unwrap();
+    assert(tracks(second, "album", a).unwrap().len() == 1 && has_playlist(second, pl).is_ok(), "a second open never reapplies the cleanup, even to matching new rows");
+    close(second);
+    assert(remove_migration_file(path), "remove upgrade fixture");
+}
+
+fn test_factory_migration_preserves_imports_and_personal_edits() {
+    let path = migration_test_file();
+    let old = prior_library(path);
+    execute(old, "UPDATE albums SET title='My renamed album' WHERE id=1; UPDATE tracks SET duration=40000 WHERE id=10;").unwrap();
+    set_cover(old, 2, "/private/covers/chosen.jpg", true).unwrap();
+    let added = add_track(old, 3, "Last Metro", "Interval Line", "/Music/audio/4.wav", 32768).unwrap();
+    let custom = add_album(old, "Neon Tides", "Isla Static", 0).unwrap();
+    let copy = add_track(old, custom, "Afterimage", "Isla Static", "audio/0.wav", 31800).unwrap();
+    rename_playlist(old, 1, "Night on repeat").unwrap();
+    add_to_playlist(old, 2, added).unwrap();
+    let namesake = create_playlist(old, "After Hours").unwrap();
+    let empty = create_playlist(old, "Morning Light").unwrap();
+    add_to_playlist(old, namesake, 1).unwrap();
+    add_to_playlist(old, namesake, copy).unwrap();
+    close(old);
+
+    let db = open(path).unwrap();
+    let releases = albums(db).unwrap();
+    assert(releases.len() == 5 && releases[0].title == "My renamed album" && releases[0].count == 0, "renamed album metadata survives");
+    assert(releases[1].cover == "/private/covers/chosen.jpg" && releases[1].count == 0, "an empty customized album retains its chosen cover");
+    assert(tracks(db, "album", 3).unwrap()[0].id == added && tracks(db, "album", 5).unwrap()[0].duration == 40000, "absolute matches and modified sample metadata survive");
+    assert(tracks(db, "album", custom).unwrap()[0].id == copy, "a user album with the same metadata is preserved");
+    let lists = playlists(db).unwrap();
+    assert(lists.len() == 4 && lists[0].title == "Night on repeat" && lists[0].count == 0, "renamed playlist survives even after its samples are gone");
+    let updated = tracks(db, "playlist", 2).unwrap();
+    assert(updated.len() == 2 && updated[0].id == 10 && updated[1].id == added && tracks(db, "playlist", namesake).unwrap()[0].id == copy && lists[3].id == empty && lists[3].count == 0,
+        "non-sample memberships and empty user-created namesakes survive");
+    close(db);
+    assert(remove_migration_file(path), "remove personalized library fixture");
+}
+
+fn test_factory_migration_preserves_reused_and_modified_playlists() {
+    let path = migration_test_file();
+    let old = prior_library(path);
+    remove_from_playlist(old, 1, 1).unwrap();
+    delete_playlist(old, 2).unwrap();
+    let user = create_playlist(old, "Morning Light").unwrap();
+    assert(user == 2, "SQLite reused the old playlist ID");
+    for t in [2, 3, 6, 7, 10, 11] { add_to_playlist(old, user, t).unwrap(); }
+    close(old);
+    let db = open(path).unwrap();
+    let lists = playlists(db).unwrap();
+    assert(lists.len() == 2 && lists[0].count == 0 && lists[1].count == 0, "a changed membership and a recreated namesake both survive");
+    assert(albums(db).unwrap().is_empty(), "verified samples are retired from both playlists");
+    close(db);
+    assert(remove_migration_file(path), "remove reused ID fixture");
+}
+
+fn test_factory_migration_rolls_back_and_retries() {
+    let path = migration_test_file();
+    let old = prior_library(path);
+    execute(old, "CREATE TRIGGER block_cleanup BEFORE DELETE ON tracks BEGIN SELECT raise(ABORT,'injected failure'); END;").unwrap();
+    assert(open(path).is_err(), "injected deletion failure is reported");
+    assert(albums(old).unwrap().len() == 6 && playlists(old).unwrap().len() == 2 && tracks(old, "playlist", 1).unwrap().len() == 6, "the failure restored the playlists, memberships and songs");
+    execute(old, "DROP TRIGGER block_cleanup").unwrap();
+    close(old);
+    let db = open(path).unwrap();
+    assert(albums(db).unwrap().is_empty() && playlists(db).unwrap().is_empty(), "the failed migration did not leave a completion marker");
+    close(db);
+    assert(remove_migration_file(path), "remove rollback fixture");
+}

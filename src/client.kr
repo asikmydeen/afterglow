@@ -1,0 +1,274 @@
+use catalog::{Album, Playlist, Track};
+use std::result::Result;
+use std::vec::Vec;
+
+struct Endpoint { url: String, token: String }
+struct FolderImport { album: i64, imported: i64, existing: i64, skipped: i64 }
+
+fn call(endpoint: &Endpoint, method: str, path: str, body: str) -> Result<String, String> {
+    let url = format("{}{}", [endpoint.url.clone(), str_from(path)]);
+    let mut request = std::http::request(method, url)
+        .with_header("Authorization", format("Bearer {}", [endpoint.token.clone()]))
+        .timeout(if path == "/import-folder" { 1_800_000 } else { 30_000 }).follow(0);
+    if method == "POST" {
+        request = request.with_header("Content-Type", "application/x-www-form-urlencoded").with_body(body);
+    }
+    let reply = request.send()?;
+    let text = reply.body();
+    if !reply.is_ok() {
+        if text == "" { return Result::Err(format("The library returned HTTP {}.", [int_to_str(reply.status())])); }
+        return Result::Err(text);
+    }
+    Result::Ok(text)
+}
+
+fn albums(e: &Endpoint) -> Result<Vec<Album>, String> { wire::albums(call(e, "GET", "/albums", "")?) }
+fn playlists(e: &Endpoint) -> Result<Vec<Playlist>, String> { wire::playlists(call(e, "GET", "/playlists", "")?) }
+
+fn tracks(e: &Endpoint, kind: str, id: i64) -> Result<Vec<Track>, String> {
+    let path = format("/tracks?kind={}&id={}", [std::http::encode(kind), int_to_str(id)]);
+    wire::tracks(call(e, "GET", path, "")?)
+}
+
+fn search(e: &Endpoint, query: str) -> Result<Vec<Track>, String> {
+    let path = format("/search?q={}", [std::http::encode(query)]);
+    wire::tracks(call(e, "GET", path, "")?)
+}
+
+fn create_playlist(e: &Endpoint, title: str) -> Result<i64, String> {
+    let body = format("title={}", [std::http::encode(title)]);
+    wire::number(call(e, "POST", "/playlists", body)?)
+}
+
+fn rename_playlist(e: &Endpoint, id: i64, title: str) -> Result<(), String> {
+    let body = format("title={}", [std::http::encode(title)]);
+    call(e, "POST", format("/playlist?id={}", [int_to_str(id)]), body)?;
+    Result::Ok(())
+}
+
+fn delete_playlist(e: &Endpoint, id: i64) -> Result<(), String> {
+    call(e, "DELETE", format("/playlist?id={}", [int_to_str(id)]), "")?;
+    Result::Ok(())
+}
+
+fn set_cover(e: &Endpoint, album: i64, path: str) -> Result<(), String> {
+    let body = format("path={}", [std::http::encode(path)]);
+    call(e, "POST", format("/cover?album={}", [int_to_str(album)]), body)?;
+    Result::Ok(())
+}
+
+fn member(e: &Endpoint, method: str, playlist: i64, track: i64) -> Result<(), String> {
+    let path = format("/members?playlist={}&track={}", [int_to_str(playlist), int_to_str(track)]);
+    call(e, method, path, "")?;
+    Result::Ok(())
+}
+
+fn add_to_playlist(e: &Endpoint, playlist: i64, track: i64) -> Result<(), String> {
+    member(e, "POST", playlist, track)
+}
+
+fn remove_from_playlist(e: &Endpoint, playlist: i64, track: i64) -> Result<(), String> {
+    member(e, "DELETE", playlist, track)
+}
+
+fn import_track(e: &Endpoint, path: str) -> Result<i64, String> {
+    wire::number(call(e, "POST", "/import", format("path={}", [std::http::encode(path)]))?)
+}
+
+fn import_folder(e: &Endpoint, absolute_path: str) -> Result<FolderImport,String> {
+    let body = format("path={}", [std::http::encode(absolute_path)]);
+    let fields = call(e, "POST", "/import-folder", body)?.split("\t");
+    if fields.len() != 4 { return Result::Err(str_from("Invalid folder import report")); }
+    Result::Ok(FolderImport { album: wire::number(fields[0])?, imported: wire::number(fields[1])?,
+        existing: wire::number(fields[2])?, skipped: wire::number(fields[3])? })
+}
+
+fn test_empty_library_and_removed_routes() {
+    with_database(":memory:", |e: &Endpoint| -> Result<(), String> {
+        assert(albums(e)?.is_empty() && playlists(e)?.is_empty() && search(e, "track")?.is_empty(), "a new library starts empty");
+        for path in ["/benchmark", "/demo/albums", "/demo/import-folder"] {
+            let gone = std::http::request("POST", format("{}{}", [e.url.clone(), str_from(path)]))
+                .with_header("Authorization", format("Bearer {}", [e.token.clone()])).send()?;
+            assert(gone.status() == 404, "removed library routes report 404");
+        }
+        let denied = Endpoint { url: e.url.clone(), token: str_new() };
+        assert(search(&denied, "track").is_err(), "private search requires the library token");
+        assert(call(e, "POST", "/search?q=abc", "").is_err() && call(e, "GET", "/search?q=%00", "").is_err(), "search validates method and query");
+        Result::Ok(())
+    }).unwrap();
+}
+
+fn test_search_over_http_and_ten_thousand_tracks() {
+    let db = store::open(":memory:").unwrap();
+    let album = store::add_album(db, "Test archive", "Équipe", -1).unwrap();
+    store::execute(db, format("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+        INSERT INTO tracks(album,title,artist,path,duration)
+        SELECT {},printf('Prise · %05d',i),'Équipe',printf('/test/%d.wav',i),1000 FROM n", [int_to_str(album)])).unwrap();
+    let checked = session(db, |e: &Endpoint| -> Result<(), String> {
+        let last = search(e, "Prise · 10000")?;
+        assert(last.len() == 1 && last[0].id == 10000, "decoded UTF-8 query finds the last song");
+        let many = search(e, "equipe")?;
+        assert(many.len() == 100 && many[0].id == 1 && many[99].id == 100, "limit follows Unicode matching and library ordering");
+        assert(search(e, "%_")?.is_empty(), "literal query symbols survive URL encoding");
+        Result::Ok(())
+    });
+    store::close(db);
+    checked.unwrap();
+}
+
+extern fn setenv(name: CStr, value: CStr, overwrite: i32) -> i32;
+extern fn unsetenv(name: CStr) -> i32;
+
+fn exercise_artwork_and_playlist_api(dbpath: str, directory: str) -> Result<(), String> {
+    let mp3 = desktop::absolute("tests/audio/embedded-cover.mp3")?;
+    let photo = std::path::join(directory, "selected.ppm");
+    assert(file_write(photo, "P3\n1 1\n255\n30 140 90\n"), "create a distinct local cover");
+    let no_art = desktop::absolute("tests/audio/spectrum.wav")?;
+    let home = store::open(dbpath)?;
+    let old = store::add_album(home, "Old import", "Various", 2)?;
+    store::add_track(home, old, "The earlier import", "Various", mp3, 300)?;
+    let other = store::add_album(home, "Second album", "Various", -1)?;
+    let second_track = store::add_track(home, other, "Another track", "Various", no_art, 3000)?;
+    // Simulate an existing library from before the artwork table and deletion trigger.
+    store::execute(home, "DROP TABLE album_covers; DROP TRIGGER remove_playlist_members")?;
+    store::close(home);
+
+    let first_import = mp3.clone();
+    with_database(":memory:", |e: &Endpoint| -> Result<(),String> {
+        let fresh = import_track(e, first_import)?;
+        let songs = tracks(e, "album", fresh)?;
+        assert(songs.len() == 1 && songs[0].cover.starts_with(directory) && file_exists(songs[0].cover), "a first import stores embedded artwork");
+        Result::Ok(())
+    })?;
+
+    with_database(dbpath, |e: &Endpoint| -> Result<(),String> {
+        let from_old = tracks(e, "album", old)?;
+        assert(from_old[0].cover == "" && from_old[0].art == 2, "a migrated import keeps its numbered cover");
+        let mix = create_playlist(e, "Test mix")?;
+        add_to_playlist(e, mix, from_old[0].id)?;
+        add_to_playlist(e, mix, second_track)?;
+        let denied = Endpoint { url: e.url.clone(), token: str_from("wrong token") };
+        assert(set_cover(&denied, old, photo).is_err() && rename_playlist(&denied, mix, "Denied").is_err() &&
+            delete_playlist(&denied, mix).is_err(), "all artwork and playlist mutations require the session token");
+        assert(set_cover(e, old, "relative.jpg").is_err() && set_cover(e, old + 10, photo).is_err(), "bad cover path or album leaves the database alone");
+        assert(rename_playlist(e, mix, "   ").is_err() && rename_playlist(e, mix, "N\0L").is_err(), "invalid titles are rejected");
+        assert(call(e, "GET", "/cover?album=1", "").is_err() && call(e, "GET", "/playlist?id=1", "").is_err(), "mutation routes enforce methods");
+
+        assert(import_track(e, mp3)? == old && tracks(e, "album", old)?.len() == 1, "reimport backfills artwork without duplicating the recording");
+        let embedded = tracks(e, "playlist", mix)?[0].cover.clone();
+        assert(embedded.starts_with(directory) && file_exists(embedded), "membership resolves the embedded cached JPEG");
+        let info = playlists(e)?;
+        assert(info[0].id == mix && info[0].art == 2 && info[0].cover == embedded, "the first membership supplies artwork");
+        set_cover(e, old, photo)?;
+        let manual = albums(e)?[0].cover.clone();
+        assert(manual != embedded && manual.starts_with(directory) && file_exists(manual), "a selected image replaces the embedded cover");
+        assert(set_cover(e, old, no_art).is_err(), "a non-image file is refused");
+        assert(import_track(e, mp3)? == old && search(e, "earlier import")?[0].cover == manual, "reimport preserves the chosen cover in search and album data");
+        rename_playlist(e, mix, "  Café & 100%  ")?;
+        assert(playlists(e)?[0].title == "Café & 100%" && tracks(e, "playlist", mix)?.len() == 2, "renaming retains membership and original characters");
+        remove_from_playlist(e, mix, from_old[0].id)?;
+        let changed = playlists(e)?;
+        assert(changed[0].art == -1 && changed[0].cover == "", "removing the first member reveals the next sleeve");
+
+        Result::Ok(())
+    })?;
+
+    with_database(dbpath, |e: &Endpoint| -> Result<(),String> {
+        let tracks_before = tracks(e, "album", old)?;
+        let cover = tracks_before[0].cover.clone();
+        let mixes = playlists(e)?;
+        assert(cover != "" && cover == albums(e)?[0].cover && file_exists(cover), "custom album and track artwork survives a database reopen");
+        assert(mixes[0].title == "Café & 100%" && mixes[0].count == 1, "the playlist rename and ordering survive the reopen");
+        delete_playlist(e, mixes[0].id)?;
+        assert(playlists(e)?.is_empty() && tracks(e, "album", other)?.len() == 1 && tracks(e, "album", old)?.len() == 1, "deleting a playlist preserves both recordings");
+        assert(delete_playlist(e, mixes[0].id).is_err() && rename_playlist(e, mixes[0].id, "Gone").is_err(), "missing playlists cannot be mutated");
+        Result::Ok(())
+    })
+}
+
+fn test_legacy_library_artwork_and_playlist_api() {
+    let template = "/tmp/afterglow-library-test-XXXXXX";
+    let bytes: Buffer<u8> = buffer_filled(template.len() + 1, 0);
+    for i in 0..template.len() { buffer_set(bytes, i, template.byte(i)); }
+    let created = audio::mkdtemp(buffer_ptr(bytes));
+    assert(!ptr_is_null(created), "create a private test library");
+    let directory = str_from(ptr_read_str(created));
+    let key = "AFTERGLOW_ARTWORK_DIR";
+    let original = env(key);
+    assert(setenv(cstr_from(key), cstr_from(directory), 1) == 0, "use a test artwork cache");
+    let checked = exercise_artwork_and_playlist_api(std::path::join(directory, "Library.sqlite3"), directory);
+    if original != "" { setenv(cstr_from(key), cstr_from(original), 1); } else { unsetenv(cstr_from(key)); }
+    for name in list_dir(directory).lines() { remove_file(std::path::join(directory, name)); }
+    assert(audio::rmdir(cstr_from(directory)) == 0, "remove the private library and cover cache");
+    checked.unwrap();
+}
+
+extern fn symlink(source: CStr, target: CStr) -> i32;
+
+fn test_import_folder_mixed_files_and_repeat() {
+    let template = "/tmp/afterglow-folder-test-XXXXXX";
+    let bytes: Buffer<u8> = buffer_filled(template.len() + 1, 0);
+    for i in 0..template.len() { buffer_set(bytes, i, template.byte(i)); }
+    let temporary = audio::mkdtemp(buffer_ptr(bytes));
+    assert(!ptr_is_null(temporary), "create a private album folder");
+    let root = desktop::absolute(ptr_read_str(temporary)).unwrap();
+    let library = std::path::join(root, "Ripped & Ready");
+    let cache = std::path::join(root, "cache");
+    let nested = std::path::join(library, "Disc 2");
+    assert(create_dir(library) && create_dir(nested), "create the test album and its subfolder");
+    let keys = ["02 ending.WAV", "01 opening\nline.wav", "front.JPG", "booklet.txt", "broken.flac", "linked.wav", ".DS_Store"];
+    let wav = file_read("tests/audio/spectrum.wav");
+    assert(file_write(std::path::join(library, keys[0]), wav) && file_write(std::path::join(library, keys[1]), wav), "create two local WAVs out of order");
+    assert(file_write(std::path::join(library, keys[2]), file_read("tests/audio/oriented.jpg")) &&
+        file_write(std::path::join(library, keys[3]), "booklet") && file_write(std::path::join(library, keys[4]), "broken") &&
+        file_write(std::path::join(library, keys[6]), "hidden"), "add cover, notes, corrupt audio, and a hidden file");
+    let deeper = std::path::join(nested, "03 child.wav");
+    assert(file_write(deeper, wav) && symlink(cstr_from(deeper), cstr_from(std::path::join(library, keys[5]))) == 0, "add a nested song and a symlink");
+    let key = "AFTERGLOW_ARTWORK_DIR";
+    let original = env(key);
+    setenv(cstr_from(key), cstr_from(cache), 1);
+    let album_folder = library.clone();
+    let art_cache = cache.clone();
+    let result = with_database(":memory:", |e: &Endpoint| -> Result<(),String> {
+        let denied = Endpoint { url: e.url.clone(), token: str_new() };
+        assert(import_folder(&denied, album_folder).is_err() && call(e, "GET", "/import-folder", "").is_err(), "folder import uses the authenticated POST route");
+        assert(import_folder(e, "https://example.invalid/album").is_err() && import_folder(e, "//remotehost/album").is_err() &&
+            import_folder(e, keys[1]).is_err(), "folder import accepts a local absolute path");
+        let report = import_folder(e, format("{}/", [album_folder.clone()]))?;
+        assert(report.imported == 2 && report.existing == 0 && report.skipped == 5, "count each visible child once and omit hidden entries");
+        let shelf = albums(e)?;
+        assert(shelf[0].id == report.album && shelf[0].title == "Ripped & Ready" && shelf[0].artist == "Local files" && shelf[0].count == 2, "untagged songs use the folder name");
+        assert(shelf[0].cover.starts_with(art_cache) && file_exists(shelf[0].cover), "a sibling front JPEG becomes the album sleeve");
+        let songs = tracks(e, "album", report.album)?;
+        assert(songs[0].title == "01 opening\nline" && songs[1].title == "02 ending" && songs[1].cover == shelf[0].cover, "sort by filename and preserve newlines and custom art");
+        let manual = std::path::join(art_cache, "selected.ppm");
+        assert(file_write(manual, "P3\n1 1\n255\n150 50 90\n"), "create distinct replacement cover");
+        set_cover(e, report.album, manual)?;
+        let chosen = albums(e)?[0].cover.clone();
+        let again = import_folder(e, album_folder)?;
+        assert(again.album == report.album && again.imported == 0 && again.existing == 2 && again.skipped == 5 &&
+            albums(e)?[0].cover == chosen, "repeat preserves IDs, chosen artwork and membership and reports existing paths");
+        assert(import_track(e, songs[0].path)? == report.album && tracks(e, "album", report.album)?.len() == 2, "file and folder imports reuse the same paths");
+        assert(import_folder(e, std::path::join(album_folder, keys[0])).is_err(), "a file cannot be imported as a folder");
+        Result::Ok(())
+    });
+    let did_remove_child = remove_file(deeper);
+    assert(did_remove_child, "remove nested fixture");
+    let empty_folder = nested.clone();
+    let empty = with_database(":memory:", |e: &Endpoint| -> Result<(),String> {
+        match import_folder(e, empty_folder) {
+            Result::Err(message) => { assert(message == "No playable audio files found in this folder", "explain an empty album"); }
+            Result::Ok(_) => { assert(false, "an empty folder cannot import an album"); }
+        }
+        Result::Ok(())
+    });
+    if original != "" { setenv(cstr_from(key), cstr_from(original), 1); } else { unsetenv(cstr_from(key)); }
+    for name in keys { remove_file(std::path::join(library, name)); }
+    for name in list_dir(cache).lines() { remove_file(std::path::join(cache, name)); }
+    audio::rmdir(cstr_from(cache));
+    audio::rmdir(cstr_from(nested));
+    audio::rmdir(cstr_from(library));
+    assert(audio::rmdir(cstr_from(root)) == 0, "remove temporary import files");
+    result.unwrap();
+    empty.unwrap();
+}

@@ -1,0 +1,167 @@
+use player::Msg;
+use std::ui::Ui;
+
+fn level(bands: &[i64; 12], i: i64) -> i64 {
+    min(100, max(0, bands[i]))
+}
+
+fn view(title: str, artist: str, cover: str, art: i64, state: str, playing: bool, spectrum: bool, bands: &[i64; 12]) -> Ui<Msg> {
+    ui {
+        row(label = "Listening stage", class = match art {
+            1 => "ag-stage ag-soft",
+            2 => "ag-stage ag-night",
+            3 => "ag-stage ag-orchard",
+            4 => "ag-stage ag-solar",
+            5 => "ag-stage ag-violet",
+            _ => "ag-stage ag-neon",
+        }) {
+            column(class = "ag-info") {
+                row(class = "ag-status-line") {
+                    column(class = if playing { "ag-lamp ag-lit" } else { "ag-lamp" }) {}
+                    text(state, class = "ag-status")
+                }
+                text(title, class = "ag-title", line_clamp = 2)
+                if artist != "" { text(artist, class = "ag-artist", line_clamp = 1) }
+                row(label = if spectrum { "Visualizer mode, Spectrum selected" } else { "Visualizer mode, Turntable selected" }, class = "ag-modes") {
+                    button(label = "Turntable", on_click = Msg::StageMode(false), class = if spectrum { "ag-mode" } else { "ag-mode ag-selected" }) {
+                        row(class = "ag-mode-face") { column(class = "ag-disc-icon") { column(class = "ag-disc-hole") {} } text("Turntable") }
+                    }
+                    button(label = "Spectrum", on_click = Msg::StageMode(true), class = if spectrum { "ag-mode ag-selected" } else { "ag-mode" }) {
+                        row(class = "ag-mode-face") {
+                            row(class = "ag-meter-icon") { column(class = "ag-tick short-tick") {} column(class = "ag-tick tall-tick") {} column(class = "ag-tick middle-tick") {} }
+                            text("Spectrum")
+                        }
+                    }
+                }
+            }
+            stack(class = "ag-canvas") {
+                if spectrum {
+                    spectrum_scene(playing, bands)
+                } else {
+                    turntable_scene(cover, art, playing, bands)
+                }
+            }
+        }
+    }
+}
+
+// Missing artwork gets an unlettered geometric sleeve in the album's palette.
+fn pattern(art: i64) -> Ui<Msg> {
+    ui {
+        column(class = match art {
+            1 => "ag-pattern ag-pattern-rose", 2 => "ag-pattern ag-pattern-blue",
+            3 => "ag-pattern ag-pattern-green", 4 => "ag-pattern ag-pattern-amber",
+            5 => "ag-pattern ag-pattern-violet", _ => "ag-pattern ag-pattern-coral",
+        }) {}
+    }
+}
+
+fn thumbnail(cover: str, art: i64) -> Ui<Msg> {
+    ui {
+        if cover != "" { image(cover, label = "", class = "thumb") }
+        else { column(class = "thumb ag-thumb") { pattern(art) } }
+    }
+}
+
+fn turntable_scene(cover: str, art: i64, playing: bool, bands: &[i64; 12]) -> Ui<Msg> {
+    ui {
+        stack(class = "ag-turn-world") {
+            if art >= 0 || cover != "" { column(class = "ag-sleeve-shadow") {} }
+            column(class = "ag-deck-shadow") {}
+            if playing {
+                column(class = "ag-bass-glow ag-motion", opacity = (level(bands, 0) + level(bands, 1)) as f64 / 220.0) {}
+            }
+            if art >= 0 || cover != "" {
+                stack(class = match art {
+                    1 => "ag-jacket-pose ag-jacket-high", 2 => "ag-jacket-pose ag-jacket-low",
+                    4 => "ag-jacket-pose ag-jacket-high", 5 => "ag-jacket-pose ag-jacket-low",
+                    _ => "ag-jacket-pose",
+                }) {
+                    column(class = if playing { "ag-jacket ag-jacket-live" } else { "ag-jacket" }) {
+                        column(class = "ag-jacket-back") {}
+                        column(class = "ag-jacket-spine") {}
+                        if cover != "" { image(cover, label = "Album artwork", class = "ag-jacket-front") }
+                        else { column(class = "ag-jacket-front ag-thumb") { pattern(art) } }
+                        column(class = "ag-jacket-glaze") {}
+                    }
+                }
+            }
+            stack(class = match art {
+                -1 => "ag-console ag-console-empty", 1 => "ag-console ag-console-steep", 3 => "ag-console ag-console-level",
+                4 => "ag-console ag-console-level", 5 => "ag-console ag-console-steep",
+                _ => "ag-console",
+            }) {
+                column(class = "ag-console-bottom") {}
+                column(class = "ag-console-front") {}
+                column(class = "ag-console-side") {}
+                column(class = "ag-console-top") {}
+                column(class = "ag-platter") {
+                    column(class = if playing { "ag-record ag-record-live" } else { "ag-record" }) {
+                        column(class = match art {
+                            1 => "ag-label ag-label-soft", 2 => "ag-label ag-label-night", 3 => "ag-label ag-label-orchard",
+                            4 => "ag-label ag-label-solar", 5 => "ag-label ag-label-violet", _ => "ag-label ag-label-neon",
+                        }) {
+                            column(class = "ag-label-stripe") {}
+                            column(class = "ag-axle") {}
+                        }
+                    }
+                }
+                column(class = "ag-arm-mount") { column(class = "ag-arm-pivot") {} }
+                stack(class = if playing { "ag-arm ag-arm-playing" } else { "ag-arm" }) {
+                    column(class = "ag-arm-counterweight") {}
+                    column(class = "ag-arm-shaft") {}
+                    column(class = "ag-cartridge") { column(class = "ag-needle") {} }
+                }
+                row(class = "ag-console-lights") {
+                    column(class = if playing { "ag-led ag-led-on" } else { "ag-led" }) {}
+                    column(class = "ag-switch") {}
+                }
+                row(class = "ag-deck-vu ag-motion") {
+                    for i in 0..12 { column(class = "ag-led-band", height = 2 + (if playing { level(bands, i) / 8 } else { 0 })) {} }
+                }
+                row(class = "ag-deck-vu ag-calm") {
+                    for i in 0..12 { column(class = "ag-led-band", height = 3) {} }
+                }
+            }
+        }
+    }
+}
+
+// The meter front, right face and top share one local 3D space, so the cap
+// follows the actual top of each frequency band as the PCM levels change.
+fn tower(i: i64, power: i64) -> Ui<Msg> {
+    let height = 7 + power * 119 / 100;
+    ui {
+        column(class = "ag-channel") {
+            column(class = "ag-tower", height = height) {
+                column(class = if i < 4 { "ag-band-face ag-low" } else if i < 8 { "ag-band-face ag-mid" } else { "ag-band-face ag-high" }) {}
+                column(class = if i < 4 { "ag-band-side ag-side-low" } else if i < 8 { "ag-band-side ag-side-mid" } else { "ag-band-side ag-side-high" }) {}
+                column(class = if i < 4 { "ag-band-cap ag-cap-low" } else if i < 8 { "ag-band-cap ag-cap-mid" } else { "ag-band-cap ag-cap-high" }) {}
+            }
+        }
+    }
+}
+
+fn spectrum_scene(playing: bool, bands: &[i64; 12]) -> Ui<Msg> {
+    ui {
+        stack(class = "ag-spectrum-world") {
+            column(class = "ag-plot-shadow") {}
+            stack(class = "ag-plot") {
+                column(class = "ag-plot-grid") {}
+                column(class = "ag-plot-floor") {}
+                column(class = "ag-plot-rail") {}
+                row(class = "ag-frequency-row ag-motion") {
+                    for i in 0..12 { tower(i, if playing { level(bands, i) } else { 0 }) }
+                }
+                row(class = "ag-frequency-row ag-calm") {
+                    for i in 0..12 { tower(i, 0) }
+                }
+            }
+            row(class = "ag-scale") { text("Bass") text("Mid") text("Treble") }
+            if !playing {
+                row(class = "ag-hint-row ag-motion") { text("Play to see the frequency levels", class = "ag-plot-hint") }
+            }
+            row(class = "ag-hint-row ag-calm") { text("Motion reduced", class = "ag-plot-hint") }
+        }
+    }
+}

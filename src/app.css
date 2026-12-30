@@ -1,0 +1,103 @@
+.studio { height: 100%; background: #191820; color: #f6f1f4; font-family: Inter, system-ui; font-size: 14px }
+.masthead { height: 62px; flex-shrink: 0; padding: 0 24px; align-items: center; gap: 10px; background: #191820; border-bottom: 1px solid #36313d }
+.brand { align-items: center; gap: 10px }
+.brand-icon { width: 30px; height: 30px; align-items: center; justify-content: center; gap: 3px; border-radius: 9px; background: linear-gradient(135deg,#ffcc8e,#ff8a76 63%,#ee77b2) }
+.brand-stroke { width: 3px; border-radius: 4px; background: #392234; transform: rotate(13deg) }
+.short { height: 9px }
+.long { height: 20px }
+.mid { height: 15px }
+.wordmark { font-family: 'Bricolage Grotesque', sans-serif; font-size: 25px; font-weight: 750; letter-spacing: -1px }
+.spring { flex: 1; min-width: 0 }
+.inline { align-items: center; justify-content: center; gap: 6px }
+.primary, .quiet-button, .queue-button, .new-playlist { border-radius: 8px; padding: 8px 12px; font-size: 12px; font-weight: 650; transition: background-color 150ms }
+.primary { background: #ffc1a0; color: #312024 }
+.primary:hover { background: #ffceb2 }
+.quiet-button, .queue-button { color: #e9e1ea; background: #2b2832; border: 1px solid #4b414f }
+.quiet-button:hover, .queue-button:hover, .new-playlist:hover, .play-option:hover, .level:hover { background: #423848 }
+.search-box { width: 255px; height: 34px; align-items: center; gap: 4px; padding: 0 8px; border-radius: 8px; border: 1px solid #48404d; background: #242129 }
+.search-icon { width: 15px; height: 15px; color: #c6b8c6 }
+.search-input { flex: 1; min-width: 0; color: #fff3f0; font-size: 12px; padding: 5px 2px; border: 0; background: transparent }
+.clear-search { width: 21px; height: 25px; color: #e9d4e5; align-items: center; justify-content: center }
+.library-body { flex: 1; min-height: 0; border-top: 1px solid #39323e }
+.shelf { width: 248px; padding: 13px 15px 7px; flex-shrink: 0; min-height: 0; background: #1b1921; border-right: 1px solid #39323e }
+.shelf-tabs { padding: 3px; gap: 3px; background: #24212b; border-radius: 9px; flex-shrink: 0 }
+.tab { flex: 1; align-items: center; border-radius: 6px; padding: 5px 7px; font-size: 12px; font-weight: 650; color: #c3b8c6 }
+.tab:hover { background: #38323d }
+.chosen { background: #48404b; color: #fff4ec }
+.shelf-scroll { flex: 1; min-height: 0; padding-top: 7px }
+.shelf-card { width: 100%; align-items: stretch; padding: 3px 6px; margin-bottom: 2px; border-radius: 7px; border: 1px solid transparent }
+.shelf-card:hover { background: #332c39 }
+.selected-art { border-color: #654653; background: #362933 }
+.shelf-entry { gap: 9px; align-items: center }
+.thumb, .playlist-tile { width: 36px; height: 36px; flex-shrink: 0; border-radius: 4px; object-fit: cover }
+.playlist-tile { align-items: center; justify-content: center; background: linear-gradient(130deg,#4c5660,#313c45); color: #abdccf }
+.shelf-caption { min-width: 0; flex: 1; gap: 2px }
+.shelf-title { font-size: 13px; font-weight: 650; color: #fff2ec }
+.muted { color: #baafbf; font-size: 12px }
+.new-playlist { height: 30px; margin-top: 2px; color: #e3c7d7 }
+.browser { flex: 1; min-width: 0; min-height: 0; padding: 0 22px 0; background: #211e28 }
+.collection-bar { min-height: 65px; align-items: center; gap: 9px; flex-shrink: 0 }
+.collection-copy { flex: 1; min-width: 0; gap: 3px }
+.collection-title, .dialog-title { font-family: 'Bricolage Grotesque', sans-serif; font-size: 23px; font-weight: 700; letter-spacing: -0.6px }
+.collection-meta { gap: 10px; align-items: center }
+.artist-meta { color: #ddd0db; font-size: 12px; min-width: 0 }
+.collection-select, .input { border: 1px solid #554656; border-radius: 7px; color: #f4eaf1; background: #312a35; font-size: 12px; padding: 6px 8px }
+.collection-select { max-width: 157px }
+.queue-button { padding: 6px 9px }
+.track-list { flex: 1; min-height: 0; padding: 0; border-top: 1px solid #4a3c4a }
+.track { align-items: center; gap: 6px; padding: 1px 5px 1px 0; border-bottom: 1px solid #39323f }
+.track:hover { background: #302a35 }
+.selected-track { background: #38303c }
+.song-button { flex: 1; min-width: 0; align-items: stretch; justify-content: center; height: 50px; color: #f8edf4 }
+.song-line { align-items: center; gap: 10px; min-width: 0 }
+.track-number { width: 41px; flex-shrink: 0; white-space: nowrap; text-align: center; font-size: 12px; color: #bcaebe; font-family: 'IBM Plex Mono', monospace }
+.song-copy { flex: 1; min-width: 0 }
+.song-name { font-size: 14px; font-weight: 650 }
+.song-artist { color: #bbadbf; font-size: 12px }
+.track-duration, .times, .level { font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: #c6b9c9 }
+.track-action { width: 27px; height: 27px; color: #d8c8d9; border-radius: 6px; justify-content: center; align-items: center }
+.track-action:hover { background: #514254; color: #fff }
+.empty-library { flex: 1; align-items: center; justify-content: center; gap: 4px; border-top: 1px solid #473b4c }
+.empty-icon { color: #a3dbc9; font-size: 20px }
+.empty-title { font-weight: 650; font-size: 16px }
+.transport { height: 65px; flex-shrink: 0; align-items: center; gap: 20px; padding: 0 24px; border-top: 1px solid #4e4152; background: #211c26 }
+.controls, .timeline, .play-options, .volume { align-items: center; gap: 7px }
+.step, .play, .volume-button, .level, .play-option, .seek-button { align-items: center; justify-content: center; border-radius: 8px }
+.step, .volume-button { width: 30px; height: 30px; color: #ede2eb; font-size: 18px }
+.step:hover, .volume-button:hover, .seek-button:hover { background: #473b4a }
+.play { width: 43px; height: 43px; border-radius: 23px; background: #ffb99c; color: #321c26; font-size: 21px }
+.play:hover { background: #ffd0b6 }
+.timeline { flex: 1; min-width: 110px; gap: 5px }
+.progress { flex: 1; min-width: 35px; gap: 4px; padding-top: 9px }
+.rail { height: 4px; background: #554858; border-radius: 2px; overflow: hidden }
+.played { height: 4px; background: #a5e5cd }
+.times { align-items: center }
+.seek-button { color: #d9c8d9; font-size: 11px; padding: 4px 5px }
+.play-options { gap: 3px }
+.play-option { min-width: 60px; padding: 5px 7px; color: #d5c4d5; font-size: 12px }
+.repeat-on { color: #b9ebd8; background: #30443d }
+.volume { gap: 1px; padding-left: 9px; border-left: 1px solid #504454 }
+.level { width: 39px; height: 29px; color: #f2e4ec }
+.status, .failure { flex-shrink: 0; align-items: center; gap: 10px; padding: 6px 24px; font-size: 12px }
+.status { background: #293932; color: #c7ebd7 }
+.notice-text { flex: 1; min-width: 0 }
+.failure { background: #513037 }
+.error-copy { color: #ffd7c5; font-size: 13px; flex-shrink: 1 }
+.scrim { background: #121018bc; align-items: center; justify-content: center }
+.editor { width: 375px; max-width: 90%; padding: 24px; gap: 11px; border: 1px solid #746076; border-radius: 15px; background: #302634; color: #fff0f5 }
+.field-label { font-weight: 600; font-size: 13px; color: #e3d4e1 }
+.editor-actions { justify-content: flex-end; align-items: center; gap: 9px; margin-top: 6px }
+.primary:disabled, .quiet-button:disabled, .new-playlist:disabled, .track-action:disabled, .step:disabled, .seek-button:disabled, .play:disabled, .volume-button:disabled, .play-option:disabled { opacity: 0.45 }
+button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid #a5e5d6; outline-offset: 1px }
+@media (width < 880px) {
+    .masthead { padding: 0 15px; gap: 7px }
+    .search-box { width: 218px }
+    .shelf { width: 194px; padding-left: 9px; padding-right: 9px }
+    .browser { padding: 0 12px }
+    .collection-select { max-width: 105px }
+    .transport { gap: 11px; padding: 0 12px }
+    .play-options, .controls { gap: 1px }
+}
+@media (prefers-reduced-motion: reduce) {
+    .primary, .quiet-button, .queue-button, .new-playlist { transition: none }
+}

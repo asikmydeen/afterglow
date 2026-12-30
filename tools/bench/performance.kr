@@ -1,0 +1,87 @@
+//! End-to-end timings for a fresh benchmark library, including the player's headless layout.
+use client::Endpoint;
+use std::result::Result;
+use std::ui::Inbox;
+use std::vec::Vec;
+
+extern fn clock_gettime_nsec_np(clock: i32) -> u64;
+const UPTIME_RAW: i32 = 8;  // CLOCK_UPTIME_RAW in the macOS SDK
+
+fn now() -> i64 { clock_gettime_nsec_np(UPTIME_RAW) as i64 }
+fn ms(ns: i64) -> String { float_to_str(ns as f64 / 1000000.0, 3) }
+
+/// Sample counts are odd. p95 is the nearest-rank 95th percentile.
+fn report(label: str, samples: &mut Vec<i64>, warmups: i64) {
+    samples.sort();
+    let n = samples.len();
+    let p95 = (95 * n + 99) / 100 - 1;
+    println(format("{} ({} warm-up, {} measured)   median {} ms   p95 {} ms   max {} ms", [
+        str_from(label), int_to_str(warmups), int_to_str(n), ms(samples[n / 2]), ms(samples[p95]), ms(samples[n - 1])]));
+}
+
+fn run(e: &Endpoint, expected: i64, reads: i64, scrolls: i64) -> Result<(), String> {
+    let albums = client::albums(e)?;
+    let playlists = client::playlists(e)?;
+    if albums.len() != 1 { return Result::Err(str_from("Expected one benchmark album")); }
+    let album = albums[0].id;
+    let warm = client::tracks(e, "album", album)?;
+    if warm.len() != expected { return Result::Err(format("Expected {} tracks, received {}", [int_to_str(expected), int_to_str(warm.len())])); }
+    let second = warm[1].title.clone();
+    let first_id = warm[0].id;
+    let last_id = warm[expected - 1].id;
+    let last = warm[expected - 1].title.clone();
+    let mut times: Vec<i64> = Vec::new();
+    for i in 0..reads {
+        let started = now();
+        let rows = client::tracks(e, "album", album)?;
+        let elapsed = now() - started;
+        if rows.len() != expected || rows[0].id != first_id || rows[expected - 1].id != last_id {
+            return Result::Err(str_from("Track count or ordering changed during the benchmark"));
+        }
+        times.push(elapsed);
+    }
+    println("Decoded tracks per read", expected);
+    report("SQLite query, HTTP transfer and client decode", &mut times, 1);
+
+    let mut model = player::start(e, albums, playlists);
+    model.library.id = album;
+    model.library.tracks = warm;
+    let opened = now();
+    let mut w = std::ui::test::open_with(model, Inbox::new<player::Msg>(), player::update, player::view);
+    w.resize(1016, 720);
+    println("Headless player open and resize to 1016 x 720 (one run)", ms(now() - opened), "ms");
+    if !w.has_text(second) || w.has_text(last) { return Result::Err(str_from("Expected only the first track rows at the top")); }
+    let first_button = format("Play {}", [w.model.library.tracks[0].title.clone()]);
+    let second_button = format("Play {}", [second.clone()]);
+    let height = (w.place(second_button).y - w.place(first_button).y) as i64;
+    if height <= 0 { return Result::Err(str_from("Cannot determine the track row height")); }
+
+    let mut near: Vec<i64> = Vec::new();
+    w.scroll("Tracks", height);
+    for i in 0..scrolls {
+        let started = now();
+        w.scroll("Tracks", (2 + i) * height);
+        near.push(now() - started);
+    }
+    report("Headless scroll by one row", &mut near, 1);
+
+    let mut jumps: Vec<i64> = Vec::new();
+    w.scroll("Tracks", expected / 2 * height);
+    for i in 0..scrolls {
+        // Visit a different region on every jump; end at the maximum scroll offset.
+        let row = if i == scrolls - 1 { expected } else { (i * 3671) % expected };
+        let started = now();
+        w.scroll("Tracks", row * height);
+        jumps.push(now() - started);
+    }
+    report("Headless jumps across the track list", &mut jumps, 1);
+    if !w.has_text(last) || w.has_text(second) { return Result::Err(str_from("The last track was not reached")); }
+    let button = w.seen(format("Play {}", [last.clone()]));
+    let list = w.seen("Tracks");
+    if button.height <= 0 || button.y >= list.y + list.height || button.y + button.height <= list.y {
+        return Result::Err(str_from("The last track did not intersect the list viewport"));
+    }
+    println("Verified final visible track", last);
+    println("Headless scroll timings include layout and the UI test's reference comparison. Display frame rate requires native rendering.");
+    Result::Ok(())
+}

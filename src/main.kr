@@ -1,0 +1,67 @@
+mod std;
+mod catalog;
+mod store;
+mod wire;
+mod audio;
+mod client;
+mod backend;
+mod desktop;
+mod player;
+mod stage;
+mod checks;
+
+use client::Endpoint;
+use std::http::Server;
+use std::result::Result;
+
+async fn serve(service: Server) -> Result<(), String> {
+    let mut running = service;
+    running.run()
+}
+
+fn session(db: Ptr, visit: fn(&Endpoint) -> Result<(), String>) -> Result<(), String> {
+    let token = desktop::token();
+    let mut service = backend::server(db, token);
+    let port = service.open()?;
+    let stop = service.clone();
+    let serving = serve(service);
+    let endpoint = Endpoint { url: format("http://127.0.0.1:{}", [int_to_str(port)]), token: token };
+    let result = visit(&endpoint);
+    stop.stop();
+    serving.await?;
+    result
+}
+
+fn with_database(path: str, visit: fn(&Endpoint) -> Result<(), String>) -> Result<(), String> {
+    let db = store::open(path)?;
+    let result = session(db, visit);
+    store::close(db);
+    result
+}
+
+fn launch_afterglow(path: str) -> Result<(), String> {
+    with_database(path, |e: &Endpoint| -> Result<(), String> {
+        let albums = client::albums(e)?;
+        let lists = client::playlists(e)?;
+        player::run(e, albums, lists);
+        audio::unload();
+        Result::Ok(())
+    })
+}
+
+fn main() -> Result<(), String> {
+    if arg_count() == 2 && arg(1) == "--help" {
+        println("Afterglow [--db PATH]");
+        return Result::Ok(());
+    }
+    if arg_count() == 3 && arg(1) == "--db" { return launch_afterglow(arg(2)); }
+    if arg_count() != 1 { return Result::Err(str_from("Usage: Afterglow [--db PATH]")); }
+    let result = match desktop::database_path() {
+        Result::Ok(path) => launch_afterglow(path),
+        Result::Err(reason) => Result::Err(reason),
+    };
+    match result {
+        Result::Err(why) => { desktop::show_failure(why); Result::Err(why) }
+        Result::Ok(_) => Result::Ok(()),
+    }
+}

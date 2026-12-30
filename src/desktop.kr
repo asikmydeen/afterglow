@@ -1,0 +1,47 @@
+use std::result::Result;
+use std::ui::Ui;
+
+extern fn getenv(name: CStr) -> Ptr;
+extern fn mkdir(path: CStr, mode: i32) -> i32;
+extern fn access(path: CStr, mode: i32) -> i32;
+extern fn realpath(path: CStr, destination: Ptr) -> Ptr;
+extern fn free(pointer: Ptr);
+extern fn arc4random() -> u32;
+
+fn absolute(path: str) -> Result<String, String> {
+    let resolved = realpath(cstr_from(path), null_ptr());
+    if ptr_is_null(resolved) { return Result::Err(format("Cannot locate {}", [str_from(path)])); }
+    let copy = str_from(ptr_read_str(resolved));
+    free(resolved);
+    Result::Ok(copy)
+}
+
+fn database_path() -> Result<String, String> {
+    let home = getenv(cstr_from("HOME"));
+    if ptr_is_null(home) { return Result::Err(str_from("Cannot find the home folder. Use --db to choose a database.")); }
+    let directory = std::path::join(ptr_read_str(home), "Library/Application Support/Afterglow");
+    if mkdir(cstr_from(directory), 448) != 0 && access(cstr_from(directory), 0) != 0 {
+        return Result::Err(format("Cannot create the library folder at {}", [directory]));
+    }
+    Result::Ok(std::path::join(directory, "Library.sqlite3"))
+}
+
+fn token() -> String {
+    let mut s = str_from("");
+    for i in 0..6 { if i > 0 { str_push(s, "-"); } str_push(s, int_to_str(arc4random() as i64)); }
+    s
+}
+
+fn failure_view(message: &String) -> Ui<i64> {
+    ui {
+        column(class = "studio", padding = 30, gap = 16) {
+            text("Afterglow", class = "wordmark")
+            text("The music library could not open", class = "collection-title")
+            text(message)
+        }
+    }
+}
+
+fn show_failure(message: str) {
+    std::ui::run("Afterglow", str_from(message), |m: &mut String, msg: i64| {}, failure_view);
+}

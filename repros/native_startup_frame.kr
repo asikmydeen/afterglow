@@ -1,0 +1,53 @@
+// From the Afterglow project directory, on macOS with Krait 0.3.2:
+// krait build repros/native_startup_frame.kr -o /tmp/afterglow-startup-frame
+// /tmp/afterglow-startup-frame
+// Leave the window idle. The log prints "delivered" when update changes the model to 1.
+// The expected frame is green and shows two list items. Before Krait commit 5ffd86a,
+// some normal Cocoa launches kept the initial red WAITING frame until a resize.
+// Run without KRAIT_UI_PLAY to use normal window timing. The six JPEGs are test fixtures.
+mod std;
+use std::http::{Server, Request, Response};
+use std::ui::{Inbox, Ui};
+
+
+// An inbox update changes the first render from a message to a list while the covers are loading.
+fn view(state: &i64) -> Ui<i64> {
+    ui {
+        column(background = if state == 0 { "#c4314e" } else { "#20a960" }, height = "100%", padding = 20) {
+            text(if state == 0 { "WAITING" } else { "DELIVERED" }, font_size = 32)
+            if state == 0 { text("Waiting for the album") } else {
+                list(height = 150, row_height = 30, label = "Tracks") { for i in 0..2 { text(int_to_str(i)) } }
+            }
+            row { for i in 0..6 { image(format("repros/fixtures/{}.jpg", [int_to_str(i)]), label = "", width = 90, height = 90) } }
+            button(on_click = 2) { text("Wake") }
+        }
+    }
+}
+fn update(state: &mut i64, message: i64, inbox: &Inbox<i64>) {
+    if message == 1 { state = 1; println("delivered", monotonic_ms()); }
+    else { println("click", monotonic_ms()); }
+}
+async fn listen(s: Server) {
+    let mut running = s;
+    running.run().unwrap();
+}
+fn main() {
+    let mut s = Server::new("127.0.0.1:0", |r: &Request| -> Response { Response::text("ok") });
+    let port = s.open().unwrap();
+    let stop = s.clone();
+    let serving = listen(s);
+    let url = format("http://127.0.0.1:{}/data", [int_to_str(port)]);
+    for i in 0..2 { std::http::get(url).unwrap(); }
+    let inbox = Inbox::new<i64>();
+    inbox.send_later(async {
+        for i in 0..3 { std::http::get(url).unwrap(); }
+        println("http finished", monotonic_ms());
+        1
+    });
+    let mut o = std::ui::options("Afterglow startup frame probe");
+    o.width = 680; o.height = 380;
+    println("starting", monotonic_ms());
+    std::ui::run_as(o, 0, inbox, update, view);
+    stop.stop();
+    serving.await;
+}

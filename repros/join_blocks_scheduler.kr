@@ -1,0 +1,20 @@
+// Run `krait run repros/join_blocks_scheduler.kr` from the Afterglow folder.
+// Krait currently prints “joining worker”, “worker joined”, then “ready task ran”.
+// A yieldable join would print “joining worker”, “ready task ran”, then “worker joined”.
+// Krait documents the current behavior in the Concurrency section of docs/SPEC.md.
+mod std;
+extern fn usleep(microseconds: i32) -> i32;
+
+fn main() {
+    // async starts immediately. pause puts this task back on the ready queue.
+    let peer = async {
+        std::task::pause();
+        println("ready task ran");
+    };
+    let worker = spawn(|| { usleep(350_000); });
+
+    println("joining worker");
+    join(worker);
+    println("worker joined");
+    peer.await;
+}

@@ -1,0 +1,84 @@
+// Standalone developer entry. Run through profile_window.py so the database and
+// audio fixture live together in a private temporary directory.
+mod std;
+mod catalog;
+mod store;
+mod wire;
+mod audio;
+mod client;
+mod backend;
+mod desktop;
+mod player;
+mod stage;
+mod performance;
+
+use client::Endpoint;
+use std::http::Server;
+use std::result::Result;
+
+async fn serve(service: Server) -> Result<(), String> {
+    let mut running = service;
+    running.run()
+}
+
+fn session(db: Ptr, visit: fn(&Endpoint) -> Result<(), String>) -> Result<(), String> {
+    let token = desktop::token();
+    let mut service = backend::server(db, token);
+    let port = service.open()?;
+    let stop = service.clone();
+    let serving = serve(service);
+    let endpoint = Endpoint { url: format("http://127.0.0.1:{}", [int_to_str(port)]), token: token };
+    let result = visit(&endpoint);
+    stop.stop();
+    serving.await?;
+    result
+}
+
+fn with_database(path: str, visit: fn(&Endpoint) -> Result<(), String>) -> Result<(), String> {
+    let db = store::open(path)?;
+    let result = session(db, visit);
+    store::close(db);
+    result
+}
+
+fn populate(db: Ptr, count: i64, sample: str, duration: i64) -> Result<(), String> {
+    if !store::albums(db)?.is_empty() || !store::playlists(db)?.is_empty() {
+        return Result::Err(str_from("Benchmark setup requires a new, empty library"));
+    }
+    let album = store::add_album(db, "Performance fixture", "Benchmark artist", -1)?;
+    for i in 1..count + 1 {
+        let name = format("Track {}", [int_to_str(i)]);
+        store::add_track(db, album, name, "Benchmark artist", sample, duration)?;
+    }
+    Result::Ok(())
+}
+
+fn create(count: i64, directory: str) -> Result<(),String> {
+    let path = std::path::join(directory, "library.sqlite3");
+    if file_exists(path) { return Result::Err(str_from("This directory already contains a library")); }
+    let sample = std::path::join(directory, "signal.wav");
+    let duration = audio::duration(sample)?;
+    let db = store::open(path)?;
+    let result = store::begin(db);
+    if let Result::Err(e) = result { store::close(db); return Result::Err(e); }
+    let start = performance::now();
+    let seeded = populate(db, count, sample, duration);
+    let finished = if seeded.is_err() { seeded } else { store::commit(db) };
+    if finished.is_err() { store::rollback(db); }
+    store::close(db);
+    finished?;
+    println("Create and commit", count, "SQLite fixture rows", performance::ms(performance::now() - start), "ms");
+    Result::Ok(())
+}
+
+fn main() -> Result<(),String> {
+    if arg_count() != 4 { return Result::Err(str_from("Expected mode, row count and an empty temporary directory")); }
+    let count = arg(2).try_to_int().unwrap_or(0);
+    let directory = arg(3);
+    if (count != 64 && count != 10000) || !directory.starts_with("/") { return Result::Err(str_from("Invalid benchmark fixture arguments")); }
+    if arg(1) == "create" { return create(count, directory); }
+    if arg(1) != "headless" { return Result::Err(str_from("Unknown benchmark mode")); }
+    with_database(std::path::join(directory, "library.sqlite3"), |e: &Endpoint| -> Result<(),String> {
+        performance::run(e, count, if count == 64 { 1 } else { 21 }, if count == 64 { 1 } else { 31 })
+    })
+}

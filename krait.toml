@@ -1,0 +1,10 @@
+[package]
+name = "afterglow"
+version = "0.1.0"
+entry = "src/main.kr"
+
+[link]
+libs = ["sqlite3"]
+
+[ui]
+styles = ["src/app.css", "src/stage.css"]

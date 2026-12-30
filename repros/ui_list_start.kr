@@ -1,0 +1,19 @@
+// Run `krait check repros/ui_list_start.kr`. The view only displays numbers and should pass.
+// Before Krait commit 39a1605, this failed with E_UI unless both uses of start were renamed.
+mod std;
+use std::ui::Ui;
+
+fn start() { println("Starting"); }
+
+fn view(count: &i64) -> Ui<i64> {
+    ui {
+        list(label = "Numbers", row_height = 24, height = 120) {
+            for i in 0..count { text(int_to_str(i)) }
+        }
+    }
+}
+
+fn main() {
+    start();
+    let w = std::ui::test::open(10, |m: &mut i64, event: i64| {}, view);
+}

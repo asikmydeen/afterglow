@@ -1,0 +1,371 @@
+// The loopback API serves one local music library.
+use std::http::{Request, Response, Server};
+use std::result::Result;
+use std::vec::Vec;
+
+fn problem(code: i64, message: str) -> Response {
+    Response::text(str_from(message)).with_status(code)
+}
+
+fn failure(message: str) -> Response {
+    if message == "Album not found" || message == "Playlist not found" || message == "Track not found" ||
+       message == "Track is not in this playlist" { return problem(404, message); }
+    problem(500, message)
+}
+
+fn method(allow: str) -> Response {
+    problem(405, "Method not allowed").with_header("Allow", allow)
+}
+
+fn query_id(r: &Request, key: str) -> i64 {
+    r.query(key).unwrap_or(str_from("")).try_to_int().unwrap_or(0)
+}
+
+fn line(body: &mut String, record: str) {
+    if body.len() > 0 { str_push(body, "\n"); }
+    str_push(body, record);
+}
+
+fn albums(db: Ptr) -> Result<String, String> {
+    let rows = store::albums(db)?;
+    let mut body = str_new();
+    for i in 0..rows.len() { line(&mut body, wire::album(&rows[i])); }
+    Result::Ok(body)
+}
+
+fn playlists(db: Ptr) -> Result<String, String> {
+    let rows = store::playlists(db)?;
+    let mut body = str_new();
+    for i in 0..rows.len() { line(&mut body, wire::playlist(&rows[i])); }
+    Result::Ok(body)
+}
+
+fn track_reply(result: Result<std::vec::Vec<catalog::Track>, String>) -> Response {
+    match result {
+        Result::Err(why) => failure(why),
+        Result::Ok(rows) => {
+            let mut body = str_new();
+            for i in 0..rows.len() { line(&mut body, wire::track(&rows[i])); }
+            Response::text(body)
+        }
+    }
+}
+
+fn reply(result: Result<String, String>) -> Response {
+    match result { Result::Ok(body) => Response::text(body), Result::Err(e) => failure(e) }
+}
+
+fn text_ok(value: str) -> bool {
+    if str_valid_up_to(value) != value.len() { return false; }
+    for i in 0..value.len() { if value.byte(i) == 0 { return false; } }
+    true
+}
+
+struct Imported { album: i64, added: bool }
+
+fn import_song(db: Ptr, path: str, length: i64, tags: &audio::Tags, cover: str, fallback: str) -> Result<Imported, String> {
+    // Check again under the write transaction when another instance imports the same file.
+    let existing = store::imported_album(db, path)?;
+    if existing > 0 {
+        if cover != "" { store::set_cover(db, existing, cover, false)?; }
+        return Result::Ok(Imported { album: existing, added: false });
+    }
+    let name = std::path::basename(path);
+    let dot = std::path::last_byte(name, b'.', 0);
+    let title = if tags.title != "" { tags.title.clone() } else if dot > 0 { name.slice(0, dot) } else { name.clone() };
+    let album = if tags.album == "" { str_from(fallback) } else { tags.album.clone() };
+    let artist = if tags.artist != "" { tags.artist.clone() } else if tags.album_artist != "" { tags.album_artist.clone() } else { str_from("Local files") };
+    let album_artist = if tags.album_artist == "" { artist.clone() } else { tags.album_artist.clone() };
+    let mut album_id = store::find_album(db, album, album_artist)?;
+    if album_id == 0 {
+        album_id = store::add_album(db, album, album_artist, -1)?;
+    }
+    store::add_track(db, album_id, title, artist, path, length)?;
+    if cover != "" { store::set_cover(db, album_id, cover, false)?; }
+    Result::Ok(Imported { album: album_id, added: true })
+}
+
+struct PreparedSong { duration: i64, tags: audio::Tags, cover: String }
+
+fn read_song(path: str) -> Result<PreparedSong, String> {
+    let duration = audio::duration(path)?;
+    Result::Ok(PreparedSong { duration: duration, tags: audio::tags(path), cover: audio::artwork(path) })
+}
+
+fn prepare_song(path: str) -> Result<PreparedSong, String> {
+    let mut result: Result<PreparedSong,String> = Result::Err(str_from("Could not read the audio file"));
+    {
+        let out = &mut result;
+        let worker = spawn(|| { out = read_song(path); });
+        worker.await;
+    }
+    result
+}
+
+fn prepare_cover(path: str, embedded: bool) -> Result<String, String> {
+    let mut result: Result<String,String> = Result::Ok(str_new());
+    {
+        let out = &mut result;
+        let worker = spawn(|| {
+            if embedded { out = Result::Ok(audio::artwork(path)); }
+            else { out = audio::image_cover(path); }
+        });
+        worker.await;
+    }
+    result
+}
+
+enum ImportError { Unplayable(String), Library(String) }
+
+fn save_song(db: Ptr, path: str, song: &PreparedSong, fallback: str) -> Result<Imported,String> {
+    store::begin(db)?;
+    let result = import_song(db, path, song.duration, &song.tags, song.cover, fallback);
+    if result.is_err() { store::rollback(db); return result; }
+    if let Result::Err(e) = store::commit(db) { store::rollback(db); return Result::Err(e); }
+    result
+}
+
+fn import_one(db: Ptr, path: str, fallback: str) -> Result<Imported,ImportError> {
+    let existing = store::imported_album(db, path).map_err(|e: String| -> ImportError { ImportError::Library(e) })?;
+    if existing > 0 {
+        // Libraries made before artwork support can fill their existing albums on re-import.
+        let cover = prepare_cover(path, true).unwrap_or(str_new());
+        if cover != "" {
+            store::set_cover(db, existing, cover, false).map_err(|e: String| -> ImportError { ImportError::Library(e) })?;
+        }
+        return Result::Ok(Imported { album: existing, added: false });
+    }
+    let song = prepare_song(path).map_err(|e: String| -> ImportError { ImportError::Unplayable(e) })?;
+    save_song(db, path, &song, fallback).map_err(|e: String| -> ImportError { ImportError::Library(e) })
+}
+
+fn import_file(db: Ptr, path: str) -> Response {
+    if !text_ok(path) || !path.starts_with("/") || path.ends_with("/") {
+        return problem(400, "Choose an audio file by its absolute path");
+    }
+    match import_one(db, path, "Imports") {
+        Result::Ok(song) => Response::text(int_to_str(song.album)).with_status(if song.added { 201 } else { 200 }),
+        Result::Err(error) => match error { ImportError::Unplayable(e) => problem(422, e), ImportError::Library(e) => failure(e) },
+    }
+}
+
+extern type FolderObject { drop: CFRelease }
+extern fn CFURLCreateFromFileSystemRepresentation(allocator: Ptr, path: Ptr, length: i64, directory: bool) -> FolderObject;
+extern fn CFURLEnumeratorCreateForDirectoryURL(allocator: Ptr, directory: &FolderObject, options: u64, keys: Ptr) -> FolderObject;
+extern fn CFURLEnumeratorGetNextURL(entries: &FolderObject, entry: &mut Ptr, error: Ptr) -> i64;
+extern fn CFURLGetFileSystemRepresentation(url: Ptr, absolute: bool, path: Ptr, size: i64) -> bool;
+extern fn readlink(path: CStr, result: Ptr, size: i64) -> i64;
+
+struct Folder { songs: Vec<String>, covers: Vec<String>, skipped: i64 }
+
+fn audio_extension(extension: str) -> bool {
+    match extension { "wav" | "mp3" | "m4a" | "aac" | "aiff" | "aif" | "flac" | "caf" => true, _ => false }
+}
+
+fn cover_name(name: str) -> bool {
+    let n = name.to_lower();
+    let dot = std::path::last_byte(n, b'.', 0);
+    if dot < 0 { return false; }
+    let ext = n.slice(dot + 1, n.len());
+    let stem = n.slice(0, dot);
+    (stem == "cover" || stem == "folder" || stem == "front") && (ext == "jpg" || ext == "jpeg" || ext == "png")
+}
+
+// Enumerate direct children as individual file URLs, so a newline in a filename is preserved.
+fn read_folder(path: str) -> Result<Folder,String> {
+    if !is_dir(path) { return Result::Err(str_from("Choose a readable local folder")); }
+    let bytes = path.bytes();
+    let url = CFURLCreateFromFileSystemRepresentation(null_ptr(), buffer_ptr(bytes.buf), bytes.len(), true);
+    if ptr_is_null(url as Ptr) { return Result::Err(str_from("Cannot open this folder")); }
+    let entries = CFURLEnumeratorCreateForDirectoryURL(null_ptr(), &url, 2, null_ptr()); // Skip invisible entries; no recursion.
+    if ptr_is_null(entries as Ptr) { return Result::Err(str_from("Cannot read this folder")); }
+    let mut found = Folder { songs: Vec::new(), covers: Vec::new(), skipped: 0 };
+    let buffer: Buffer<u8> = buffer_filled(4096, 0);
+    let link: Buffer<u8> = buffer_filled(1, 0);
+    loop {
+        let mut entry = null_ptr();
+        let status = CFURLEnumeratorGetNextURL(&entries, &mut entry, null_ptr());
+        if status == 2 { break; }
+        if status != 1 { return Result::Err(str_from("Cannot read the contents of this folder")); }
+        if !CFURLGetFileSystemRepresentation(entry, true, buffer_ptr(buffer), buffer_len(buffer)) { found.skipped += 1; continue; }
+        let file = ptr_read_str(buffer_ptr(buffer));
+        if !text_ok(file) || readlink(cstr_from(file), buffer_ptr(link), 1) >= 0 || !is_file(file) { found.skipped += 1; continue; }
+        if audio_extension(std::path::extension(file).to_lower()) { found.songs.push(str_from(file)); }
+        else {
+            found.skipped += 1;
+            if cover_name(std::path::basename(file)) { found.covers.push(str_from(file)); }
+        }
+    }
+    found.songs.sort();
+    found.covers.sort();
+    Result::Ok(found)
+}
+
+fn folder_contents(path: str) -> Result<Folder,String> {
+    let mut result: Result<Folder,String> = Result::Err(str_from("Cannot read this folder"));
+    {
+        let out = &mut result;
+        let worker = spawn(|| { out = read_folder(path); });
+        worker.await;
+    }
+    result
+}
+
+fn import_folder(db: Ptr, raw: str) -> Response {
+    if !text_ok(raw) || !raw.starts_with("/") || raw.starts_with("//") {
+        return problem(400, "Choose a local folder by its absolute path");
+    }
+    let mut end = raw.len();
+    while end > 1 && raw.byte(end - 1) == b'/' { end -= 1; }
+    let path = raw.slice(0, end);
+    let folder = match folder_contents(path) { Result::Ok(f) => f, Result::Err(e) => { return problem(422, e); } };
+    let name = std::path::basename(path);
+    let fallback = if name == "" { str_from("Imports") } else { name };
+    let mut result = client::FolderImport { album: 0, imported: 0, existing: 0, skipped: folder.skipped };
+    let mut single_album = true;
+    for file in folder.songs {
+        match import_one(db, file, fallback) {
+            Result::Ok(song) => {
+                if result.album == 0 { result.album = song.album; }
+                if result.album != song.album { single_album = false; }
+                if song.added { result.imported += 1; } else { result.existing += 1; }
+            }
+            Result::Err(error) => {
+                match error { ImportError::Unplayable(_) => { result.skipped += 1; }, ImportError::Library(e) => { return failure(e); } }
+            }
+        }
+    }
+    if result.album == 0 { return problem(422, "No playable audio files found in this folder"); }
+    if single_album && !folder.covers.is_empty() {
+        let same_folder = match store::album_in_folder(db, result.album, path) { Result::Ok(v) => v, Result::Err(e) => { return failure(e); } };
+        if same_folder {
+            for image in folder.covers {
+                if let Result::Ok(cover) = prepare_cover(image, false) {
+                    if let Result::Err(e) = store::set_cover(db, result.album, cover, false) { return failure(e); }
+                    break;
+                }
+            }
+        }
+    }
+    Response::text(format("{}\t{}\t{}\t{}", [int_to_str(result.album), int_to_str(result.imported),
+        int_to_str(result.existing), int_to_str(result.skipped)]))
+}
+
+fn done(result: Result<(), String>) -> Response {
+    match result { Result::Ok(_) => Response::status(204), Result::Err(e) => failure(e) }
+}
+
+fn cover(db: Ptr, r: &Request) -> Response {
+    if !r.is_method("POST") { return method("POST"); }
+    let album = query_id(r, "album");
+    if album <= 0 { return problem(400, "Provide a positive album ID"); }
+    let file = r.form("path").unwrap_or(str_new());
+    if !text_ok(file) || !file.starts_with("/") || file.ends_with("/") { return problem(400, "Choose an image by its absolute path"); }
+    if let Result::Err(e) = store::has_album(db, album) { return failure(e); }
+    match prepare_cover(file, false) {
+        Result::Ok(path) => done(store::set_cover(db, album, path, true)),
+        Result::Err(why) => problem(422, why),
+    }
+}
+
+fn playlist_title(r: &Request) -> Result<String,String> {
+    let raw = r.form("title").unwrap_or(str_new());
+    if !text_ok(raw) { return Result::Err(str_from("Playlist title must be text")); }
+    let title = raw.trim();
+    if title == "" { return Result::Err(str_from("Enter a playlist title")); }
+    Result::Ok(str_from(title))
+}
+
+fn library(db: Ptr, path: str, r: &Request) -> Response {
+    match path {
+        "/albums" => {
+            if !r.is_method("GET") { return method("GET"); }
+            reply(albums(db))
+        }
+        "/playlists" => {
+            if r.is_method("GET") { return reply(playlists(db)); }
+            if !r.is_method("POST") { return method("GET, POST"); }
+            let title = match playlist_title(r) { Result::Ok(t) => t, Result::Err(e) => { return problem(400, e); } };
+            match store::create_playlist(db, title) {
+                Result::Ok(id) => Response::text(int_to_str(id)).with_status(201),
+                Result::Err(e) => failure(e),
+            }
+        }
+        "/playlist" => {
+            if !r.is_method("POST") && !r.is_method("DELETE") { return method("POST, DELETE"); }
+            let id = query_id(r, "id");
+            if id <= 0 { return problem(400, "Provide a positive playlist ID"); }
+            if r.is_method("DELETE") { return done(store::delete_playlist(db, id)); }
+            let title = match playlist_title(r) { Result::Ok(t) => t, Result::Err(e) => { return problem(400, e); } };
+            done(store::rename_playlist(db, id, title))
+        }
+        "/cover" => cover(db, r),
+        "/tracks" => {
+            if !r.is_method("GET") { return method("GET"); }
+            let kind = r.query("kind").unwrap_or(str_from(""));
+            let id = query_id(r, "id");
+            if id <= 0 || (kind != "album" && kind != "playlist") { return problem(400, "Provide a collection kind and positive ID"); }
+            track_reply(store::tracks(db, kind, id))
+        }
+        "/search" => {
+            if !r.is_method("GET") { return method("GET"); }
+            let query = r.query("q").unwrap_or(str_from(""));
+            if !text_ok(query) { return problem(400, "Search text must be valid UTF-8 without NUL"); }
+            track_reply(store::search(db, query))
+        }
+        "/members" => {
+            if !r.is_method("POST") && !r.is_method("DELETE") { return method("POST, DELETE"); }
+            let playlist = query_id(r, "playlist");
+            let song = query_id(r, "track");
+            if playlist <= 0 || song <= 0 { return problem(400, "Provide positive playlist and track IDs"); }
+            let result = if r.is_method("POST") { store::add_to_playlist(db, playlist, song) }
+                else { store::remove_from_playlist(db, playlist, song) };
+            done(result)
+        }
+        "/import-folder" => {
+            if !r.is_method("POST") { return method("POST"); }
+            import_folder(db, r.form("path").unwrap_or(str_new()))
+        }
+        "/import" => {
+            if !r.is_method("POST") { return method("POST"); }
+            import_file(db, r.form("path").unwrap_or(str_from("")))
+        }
+        _ => problem(404, "Route not found"),
+    }
+}
+
+fn server(db: Ptr, token: str) -> Server {
+    let auth = format("Bearer {}", [str_from(token)]);
+    Server::new("127.0.0.1:0", |r: &Request| -> Response {
+        if r.header("Authorization").unwrap_or(str_new()) != auth { return problem(401, "Authorization required"); }
+        library(db, r.path(), r)
+    })
+}
+
+fn test_import_reuses_paths_and_groups_by_album_artist() {
+    let db = store::open(":memory:").unwrap();
+    let mut tags = audio::Tags { title: str_from("First"), album: str_from("Together"),
+        artist: str_from("Soloist"), album_artist: str_from("Ensemble") };
+    let first = import_song(db, "/music/one.mp3", 1000, &tags, "/covers/first.jpg", "Folder title").unwrap().album;
+    assert(store::albums(db).unwrap()[0].title == "Together", "embedded album tags take precedence over the folder title");
+    assert(import_song(db, "/music/one.mp3", 1000, &tags, "", "Imports").unwrap().album == first, "re-import returns the same album");
+    tags.artist = str_from("Guest");
+    tags.title = str_from("Second");
+    assert(import_song(db, "/music/two.m4a", 900, &tags, "", "Imports").unwrap().album == first, "album artist groups guest performers");
+    let rows = store::tracks(db, "album", first).unwrap();
+    assert(rows.len() == 2 && rows[0].title == "First" && rows[1].artist == "Guest", "unique paths keep their own track credits");
+    assert(rows[0].cover == "/covers/first.jpg" && rows[1].cover == rows[0].cover, "a new track without embedded art preserves the album cover");
+    tags.album_artist = str_from("Another ensemble");
+    assert(import_song(db, "/music/three.mp3", 700, &tags, "", "Imports").unwrap().album != first, "same album title with another artist stays separate");
+    store::close(db);
+}
+
+fn test_import_folder_keeps_a_shared_album_cover_local() {
+    let db = store::open(":memory:").unwrap();
+    let album = store::add_album(db, "Imports", "Local files", -1).unwrap();
+    store::add_track(db, album, "First", "Local files", "/Albums/100%_ Live/1.wav", 1000).unwrap();
+    assert(store::album_in_folder(db, album, "/Albums/100%_ Live").unwrap(), "sidecar from this album's exact folder");
+    store::add_track(db, album, "Other", "Local files", "/Albums/100%_ Live/Second disc/2.wav", 1000).unwrap();
+    assert(!store::album_in_folder(db, album, "/Albums/100%_ Live").unwrap(), "a sidecar cannot overwrite the sleeve of a shared album");
+    store::close(db);
+}

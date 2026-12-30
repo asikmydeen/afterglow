@@ -1,0 +1,107 @@
+use client::Endpoint;
+use player::Msg;
+use std::result::Result;
+use std::ui::Inbox;
+
+fn exercise_api(e: &Endpoint) -> Result<(), String> {
+    assert(client::albums(e)?.is_empty() && client::playlists(e)?.is_empty(), "a new library starts empty");
+    let first = client::import_track(e, desktop::absolute("tests/audio/transport.wav")?)?;
+    let second = client::import_track(e, desktop::absolute("tests/audio/spectrum.wav")?)?;
+    let tracks = client::tracks(e, "album", first)?;
+    assert(first == second && tracks.len() == 2 && tracks[0].title == "transport" && tracks[1].title == "spectrum", "imports appear in order");
+    let name = "Café + 100% / 夜";
+    let playlist = client::create_playlist(e, name)?;
+    client::add_to_playlist(e, playlist, tracks[1].id)?;
+    client::add_to_playlist(e, playlist, tracks[1].id)?;
+    let memberships = client::tracks(e, "playlist", playlist)?;
+    assert(memberships.len() == 1 && memberships[0].id == tracks[1].id, "playlist membership is persistent and unique");
+    assert(client::playlists(e)?.last().title == name, "form text round trip");
+    client::remove_from_playlist(e, playlist, tracks[1].id)?;
+    assert(client::tracks(e, "playlist", playlist)?.is_empty(), "membership removed");
+    assert(client::create_playlist(e, "  ").is_err() && client::tracks(e, "album", 9999).is_err(), "bad requests report errors");
+    let wrong = Endpoint { url: e.url.clone(), token: str_from("incorrect") };
+    assert(client::albums(&wrong).is_err(), "other clients cannot list local files");
+    Result::Ok(())
+}
+
+fn test_real_http_library() { with_database(":memory:", exercise_api).unwrap(); }
+
+fn exercise_window(e: &Endpoint) -> Result<(), String> {
+    let m = player::start(e, client::albums(e)?, client::playlists(e)?);
+    let mut w = std::ui::test::open_with(m, Inbox::new<Msg>(), player::update, player::view);
+    assert(w.has_text("Your music library") && w.has_text("No tracks yet") && !w.spoken().contains("Album artwork"), "the empty window has no title or artwork from a recording");
+    w.click("Import folder");
+    assert(w.question() == "Import an album folder", "empty library has a folder import action");
+    w.answer(false);
+    w.click("Import audio");
+    let audio_path = desktop::absolute("tests/audio/transport.wav")?;
+    w.answer_with(audio_path);
+    w.wait();
+    assert(w.value("Album") == "Imports" && w.model.library.tracks.len() == 1 && w.model.library.tracks[0].path == audio_path, "native import populates the album and keeps the file reference");
+    assert(w.has_text("transport") && !w.spoken().contains("Album artwork"), "untagged audio uses its filename and the generic sleeve");
+    w.click("Add transport to playlist");
+    w.type_into("Playlist name", "Train home");
+    w.click("Save playlist");
+    w.wait();
+    assert(w.value("Playlist") == "Train home" && w.has_text("transport"), "save updates the SQLite-backed playlist");
+    w.click("Remove transport from playlist");
+    w.answer(true);
+    w.wait();
+    assert(w.has_text("No tracks on this playlist"), "confirmed removal reaches the database");
+    w.click("Browse albums");
+    w.wait();
+    w.click("Mute output");
+    w.click("Play");
+    while w.model.pending > 0 { w.wait(); }
+    assert(w.model.playing, "a track imported from disk plays");
+    w.click("Forward 10 seconds");
+    w.click("Pause");
+    assert(!w.model.playing && w.model.elapsed >= 9900, "native transport pauses at the new position");
+    audio::unload();
+    Result::Ok(())
+}
+
+fn test_window_through_http_and_audio() { with_database(":memory:", exercise_window).unwrap(); }
+
+fn exercise_library_controls(e: &Endpoint) -> Result<(), String> {
+    let album = client::import_track(e, desktop::absolute("tests/audio/transport.wav")?)?;
+    client::import_track(e, desktop::absolute("tests/audio/spectrum.wav")?)?;
+    let mut m = player::start(e, client::albums(e)?, client::playlists(e)?);
+    m.library.tracks = client::tracks(e, "album", album)?;
+    let mut w = std::ui::test::open_with(m, Inbox::new<Msg>(), player::update, player::view);
+    w.type_into("Search library", "spectrum");
+    while w.model.searching { w.wait(); }
+    assert(w.model.results.len() == 1 && w.has_text("spectrum") && w.has_text("Search results"), "search reaches an imported recording");
+    w.click("Clear search");
+    assert(w.has_text("transport") && w.value("Album") == "Imports", "clearing search restores the selected album");
+    w.click("Change album artwork");
+    assert(w.question() == "Choose album artwork", "the cover action opens a native image picker");
+    w.answer(false);
+    assert(!w.model.busy, "canceling the cover selection keeps browsing available");
+    w.choose_menu("File/Import Album Folder");
+    assert(w.question() == "Import an album folder", "the folder picker is reachable from File");
+    w.answer(false);
+    w.click("New playlist");
+    w.type_into("Playlist name", "Evening set");
+    w.click("Save playlist");
+    while w.model.busy { w.wait(); }
+    w.click("Rename playlist");
+    assert(w.value("Playlist name") == "Evening set", "the editor starts with the current name");
+    w.type_into("Playlist name", "Night set");
+    w.click("Save playlist");
+    while w.model.busy { w.wait(); }
+    assert(w.value("Playlist") == "Night set", "renaming updates the selected playlist");
+    w.click("Delete playlist");
+    w.answer(false);
+    assert(w.value("Playlist") == "Night set", "canceling deletion preserves the playlist");
+    w.click("Delete playlist");
+    w.answer(true);
+    while w.model.busy { w.wait(); }
+    assert(client::playlists(e)?.is_empty(), "confirmed removal reached SQLite");
+    w.click("Browse albums");
+    while w.model.busy { w.wait(); }
+    assert(w.has_text("transport"), "recordings remain available after removing a playlist");
+    Result::Ok(())
+}
+
+fn test_library_search_covers_and_playlist_management() { with_database(":memory:", exercise_library_controls).unwrap(); }

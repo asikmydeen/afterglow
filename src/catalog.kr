@@ -1,0 +1,3 @@
+struct Album { id: i64, title: String, artist: String, art: i64, count: i64, cover: String }
+struct Track { id: i64, album: i64, title: String, artist: String, path: String, duration: i64, art: i64, cover: String }
+struct Playlist { id: i64, title: String, count: i64, art: i64, cover: String }
