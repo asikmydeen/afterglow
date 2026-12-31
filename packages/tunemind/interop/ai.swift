@@ -42,7 +42,9 @@ private enum Model {
     }
 
     static func ask(_ request: String, _ genres: [String]) async throws -> String {
-        let answer = try await session().respond(to: request, schema: schema(genres), options: .init(samplingMode: .greedy, maximumResponseTokens: 200))
+        // Newer SDKs call it `samplingMode` and warn. This name is in all of them.
+        let options = GenerationOptions(sampling: .greedy, maximumResponseTokens: 200)
+        let answer = try await session().respond(to: request, schema: schema(genres), options: options)
         let c = answer.content
         func plain(_ s: String) -> String { String(s.map { $0.isNewline || $0 == "\t" || $0 == "|" ? " " : $0 }.prefix(60)) }
         let chosen = genres.isEmpty ? [] : try c.value([String].self, forProperty: "genres")

@@ -25,6 +25,9 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-krait
       - run: krait check
+      - name: Test tunemind
+        working-directory: packages/tunemind/tests
+        run: krait install && krait test tunemind_test.kr
       # The test jobs come from this list, so a new module with tests gets a job of its own.
       - name: List the modules with tests
         id: modules
