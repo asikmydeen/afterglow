@@ -1,15 +1,18 @@
-use catalog::{Album, Playlist, Track};
+use catalog::{Album, Artist, Playlist, Track};
 use std::result::Result;
 use std::vec::Vec;
 
 struct Endpoint { url: String, token: String }
 struct FolderImport { album: i64, imported: i64, existing: i64, skipped: i64 }
+/// `updated` tracks have a number now, and `unchanged` files say none. Both are done. `missing` files cannot be opened,
+/// and `unreadable` ones need FFmpeg; the next rescan tries these again.
+struct Rescan { updated: i64, unchanged: i64, missing: i64, unreadable: i64 }
 
 fn request(endpoint: &Endpoint, method: str, path: str, body: str) -> Result<std::http::Reply, String> {
     let url = format("{}{}", [endpoint.url.clone(), str_from(path)]);
     let mut request = std::http::request(method, url)
         .with_header("Authorization", format("Bearer {}", [endpoint.token.clone()]))
-        .timeout(if path == "/import-folder" || path == "/import?report=1" { 1_800_000 } else { 30_000 }).follow(0);
+        .timeout(if path == "/import-folder" || path == "/import?report=1" || path.starts_with("/rescan") { 1_800_000 } else { 30_000 }).follow(0);
     if method == "POST" {
         request = request.with_header("Content-Type", "application/x-www-form-urlencoded").with_body(body);
     }
@@ -36,6 +39,47 @@ fn playlists(e: &Endpoint) -> Result<Vec<Playlist>, String> { wire::playlists(ca
 fn tracks(e: &Endpoint, kind: str, id: i64) -> Result<Vec<Track>, String> {
     let path = format("/tracks?kind={}&id={}", [std::http::encode(kind), int_to_str(id)]);
     wire::tracks(call(e, "GET", path, "")?)
+}
+
+/// Track artists, sorted without regard to case.
+fn artists(e: &Endpoint) -> Result<Vec<Artist>, String> { wire::artists(call(e, "GET", "/artists", "")?) }
+
+fn artist_tracks(e: &Endpoint, name: str) -> Result<Vec<Track>, String> {
+    wire::tracks(call(e, "GET", format("/tracks?kind=artist&name={}", [std::http::encode(name)]), "")?)
+}
+
+/// Every track: albums in the order of `albums`, each in album order.
+fn all_tracks(e: &Endpoint) -> Result<Vec<Track>, String> { wire::tracks(call(e, "GET", "/tracks?kind=all", "")?) }
+
+/// Takes a track out of the library, not off the disk. Its album goes with the last track.
+fn remove_track(e: &Endpoint, id: i64) -> Result<(), String> {
+    call(e, "DELETE", format("/track?id={}", [int_to_str(id)]), "")?;
+    Result::Ok(())
+}
+
+/// Takes an album and its tracks out of the library, not off the disk.
+fn remove_album(e: &Endpoint, id: i64) -> Result<(), String> {
+    call(e, "DELETE", format("/album?id={}", [int_to_str(id)]), "")?;
+    Result::Ok(())
+}
+
+/// Reads track and disc numbers for tracks imported before the library had them. Each request handles some files,
+/// so an interrupted rescan keeps its progress and the next one goes on from there.
+fn rescan(e: &Endpoint) -> Result<Rescan, String> {
+    let mut total = Rescan { updated: 0, unchanged: 0, missing: 0, unreadable: 0 };
+    let mut after = 0;
+    loop {
+        let fields = call(e, "POST", format("/rescan?after={}", [int_to_str(after)]), "")?.split("\t");
+        if fields.len() != 5 { return Result::Err(str_from("Invalid rescan report")); }
+        total.updated += wire::number(fields[0])?;
+        total.unchanged += wire::number(fields[1])?;
+        total.missing += wire::number(fields[2])?;
+        total.unreadable += wire::number(fields[3])?;
+        let next = wire::number(fields[4])?;
+        if next == 0 { return Result::Ok(total); }
+        if next <= after { return Result::Err(str_from("Invalid rescan report")); }
+        after = next;
+    }
 }
 
 fn search(e: &Endpoint, query: str) -> Result<Vec<Track>, String> {
@@ -321,4 +365,140 @@ fn test_import_folder_mixed_files_and_repeat() {
     assert(sound::rmdir(cstr_from(root)) == 0, "remove temporary import files");
     result.unwrap();
     empty.unwrap();
+}
+
+fn private_folder(purpose: str) -> String {
+    let template = format("/tmp/afterglow-{}-test-XXXXXX", [str_from(purpose)]);
+    let bytes: Buffer<u8> = buffer_filled(template.len() + 1, 0);
+    for i in 0..template.len() { buffer_set(bytes, i, template.byte(i)); }
+    let created = sound::mkdtemp(buffer_ptr(bytes));
+    assert(!ptr_is_null(created), "create a private folder");
+    desktop::absolute(ptr_read_str(created)).unwrap()
+}
+
+/// Runs `visit` with a folder for music and a separate artwork cache, and removes both.
+fn with_private_music(purpose: str, visit: fn(str) -> Result<(), String>) {
+    let folder = private_folder(purpose);
+    let cache = private_folder("cache");
+    let key = "AFTERGLOW_ARTWORK_DIR";
+    let original = env(key);
+    setenv(cstr_from(key), cstr_from(cache), 1);
+    let result = visit(folder);
+    if original != "" { setenv(cstr_from(key), cstr_from(original), 1); } else { unsetenv(cstr_from(key)); }
+    for directory in [folder, cache] {
+        for name in list_dir(directory).lines() { remove_file(std::path::join(directory, name)); }
+        assert(sound::rmdir(cstr_from(directory)) == 0, "remove a private folder");
+    }
+    result.unwrap();
+}
+
+fn copy_fixture(source: str, folder: str, name: str) -> String {
+    let target = std::path::join(folder, name);
+    assert(file_write(target, file_read(source)), "copy a recording");
+    target
+}
+
+fn test_import_reads_numbers_and_removal_leaves_files_alone() {
+    with_private_music("remove", |folder: str| -> Result<(), String> {
+        let sources = ["tests/formats/numbered/id3.mp3", "tests/formats/numbered/vorbis.flac", "tests/audio/embedded-cover.mp3"];
+        let names = ["b.mp3", "a.flac", "cover.mp3"];
+        for i in 0..3 { copy_fixture(sources[i], folder, names[i]); }
+        let music = str_from(folder);
+        with_database(":memory:", |e: &Endpoint| -> Result<(), String> {
+            assert(import_folder(e, music)?.imported == 3, "import three recordings");
+            let everything = all_tracks(e)?;
+            assert(everything.len() == 3 && everything[0].number == 7 && everything[0].disc == 2, "import stores numbers, and the wire carries them");
+            assert(rescan(e)?.updated == 0, "a new import needs no rescan");
+            let credits = artists(e)?;
+            let mut credited = 0;
+            for a in credits {
+                let songs = artist_tracks(e, a.name)?;
+                assert(songs.len() == a.count && songs[0].artist == a.name, "each artist has the counted tracks");
+                credited += a.count;
+            }
+            assert(credited == 3, "every track has an artist");
+            let mix = create_playlist(e, "Mix")?;
+            for t in &everything { add_to_playlist(e, mix, t.id)?; }
+
+            let denied = Endpoint { url: e.url.clone(), token: str_from("wrong token") };
+            assert(remove_track(&denied, everything[0].id).is_err() && remove_album(&denied, everything[0].album).is_err() && rescan(&denied).is_err() &&
+                artists(&denied).is_err() && all_tracks(&denied).is_err() && artist_tracks(&denied, "x").is_err(), "every new route needs the token");
+            for bad in ["/track", "/track?id=0", "/track?id=x", "/album?id=-1"] {
+                assert(request(e, "DELETE", bad, "")?.status() == 400, "removal needs a positive ID");
+            }
+            assert(request(e, "GET", "/track?id=1", "")?.status() == 405 && request(e, "POST", "/album?id=1", "")?.status() == 405 &&
+                request(e, "GET", "/rescan", "")?.status() == 405 && request(e, "POST", "/artists", "")?.status() == 405, "new routes enforce methods");
+            assert(request(e, "POST", "/rescan?after=-1", "")?.status() == 400 && request(e, "POST", "/rescan?after=x", "")?.status() == 400 &&
+                request(e, "GET", "/tracks?kind=artist", "")?.status() == 400 && request(e, "GET", "/tracks?kind=artist&name=%00", "")?.status() == 400, "new routes validate their query");
+            assert(request(e, "DELETE", "/track?id=999", "")?.status() == 404 && request(e, "DELETE", "/album?id=999", "")?.status() == 404 &&
+                artist_tracks(e, "Nobody").is_err(), "unknown records are not found");
+            assert(all_tracks(e)?.len() == 3, "refused requests remove nothing");
+
+            remove_track(e, everything[0].id)?;
+            assert(all_tracks(e)?.len() == 2 && tracks(e, "playlist", mix)?.len() == 2, "a track leaves the library and the playlist");
+            for album in albums(e)? { remove_album(e, album.id)?; }
+            assert(albums(e)?.is_empty() && artists(e)?.is_empty() && playlists(e)?[0].count == 0, "nothing but the empty playlist is left");
+            assert(list_dir(music).lines().len() == 3, "every file is still in its folder");
+            for i in 0..3 { assert(file_read(std::path::join(music, names[i])) == file_read(sources[i]), "removal leaves each file as it was"); }
+            let again = import_folder(e, music)?;
+            assert(again.imported == 3 && again.existing == 0 && all_tracks(e)?.len() == 3, "removed files can be imported again");
+            Result::Ok(())
+        })
+    });
+}
+
+fn test_rescan_numbers_earlier_imports_and_retries_missing_files() {
+    with_private_music("rescan", |folder: str| -> Result<(), String> {
+        let first = copy_fixture("tests/formats/numbered/id3.mp3", folder, "first.mp3");
+        let plain = copy_fixture("tests/audio/spectrum.wav", folder, "plain.wav");
+        let away = std::path::join(folder, "away.m4a");
+        let db = store::open(":memory:")?;
+        let album = store::add_album(db, "My own title", "My own artist", -1)?;
+        store::add_track(db, album, "Renamed", "Someone", plain, 3000)?;
+        store::add_track(db, album, "Absent", "Someone", away, 300)?;
+        let numbered = store::add_track(db, album, "Also renamed", "Someone else", first, 300)?;
+        let mix = store::create_playlist(db, "Mix")?;
+        store::add_to_playlist(db, mix, numbered)?;
+        let result = session(db, |e: &Endpoint| -> Result<(), String> {
+            let report = rescan(e)?;
+            assert(report.updated == 1 && report.unchanged == 1 && report.missing == 1 && report.unreadable == 0, "count each outcome");
+            let songs = tracks(e, "album", album)?;
+            assert(songs.len() == 3 && songs[0].id == numbered && songs[0].number == 7 && songs[0].disc == 2 && songs[1].title == "Renamed", "a numbered track moves ahead of the others");
+            assert(songs[0].title == "Also renamed" && songs[0].artist == "Someone else" && albums(e)?.len() == 1 && albums(e)?[0].title == "My own title" &&
+                tracks(e, "playlist", mix)?[0].id == numbered, "names, album and playlist stay as they were");
+            let again = rescan(e)?;
+            assert(again.updated == 0 && again.unchanged == 0 && again.missing == 1, "only the missing file is tried again");
+            copy_fixture("tests/formats/numbered/itunes.m4a", folder, "away.m4a");
+            assert(rescan(e)?.updated == 1 && rescan(e)?.missing == 0, "a file that came back is read, once");
+            Result::Ok(())
+        });
+        store::close(db);
+        result
+    });
+}
+
+fn test_rescan_covers_many_files_and_lets_other_requests_through() {
+    let db = store::open(":memory:").unwrap();
+    let album = store::add_album(db, "Large", "Artist", -1).unwrap();
+    let path = desktop::absolute("tests/formats/numbered/id3.mp3").unwrap();
+    store::begin(db).unwrap();
+    for i in 0..300 { store::add_track(db, album, int_to_str(i), "Artist", path, 300).unwrap(); }
+    store::commit(db).unwrap();
+    let result = session(db, |e: &Endpoint| -> Result<(), String> {
+        let shared = Endpoint { url: e.url.clone(), token: e.token.clone() };
+        let work = async { rescan(&shared) };
+        let mut answered = 0;
+        while !work.is_done() {
+            assert(albums(e)?.len() == 1, "browsing works during a rescan");
+            if !work.is_done() { answered += 1; }
+            if answered == 1 { remove_track(e, 300)?; }
+        }
+        let report = work.await?;
+        assert(answered > 3, "requests are answered while files are read");
+        assert(report.updated == 299 && report.missing == 0, "all files but the removed one are read, over several requests");
+        assert(tracks(e, "album", album)?.len() == 299, "a track removed during the rescan stays removed");
+        Result::Ok(())
+    });
+    store::close(db);
+    result.unwrap();
 }

@@ -9,7 +9,7 @@ fn problem(code: i64, message: str) -> Response {
 
 fn failure(message: str) -> Response {
     if message == "Album not found" || message == "Playlist not found" || message == "Track not found" ||
-       message == "Track is not in this playlist" { return problem(404, message); }
+       message == "Artist not found" || message == "Track is not in this playlist" { return problem(404, message); }
     problem(500, message)
 }
 
@@ -37,6 +37,13 @@ fn playlists(db: Ptr) -> Result<String, String> {
     let rows = store::playlists(db)?;
     let mut body = str_new();
     for i in 0..rows.len() { line(&mut body, wire::playlist(&rows[i])); }
+    Result::Ok(body)
+}
+
+fn artists(db: Ptr) -> Result<String, String> {
+    let rows = store::artists(db)?;
+    let mut body = str_new();
+    for i in 0..rows.len() { line(&mut body, wire::artist(&rows[i])); }
     Result::Ok(body)
 }
 
@@ -82,7 +89,8 @@ fn import_song(db: Ptr, path: str, length: i64, tags: &sound::Tags, cover: str, 
         let existing = store::find_album(db, tags.album, album_artist)?;
         if existing == 0 { store::add_album(db, tags.album, album_artist, -1)? } else { existing }
     };
-    store::add_track(db, album_id, title, artist, path, length)?;
+    let song = store::add_track(db, album_id, title, artist, path, length)?;
+    store::set_numbers(db, song, path, tags.track, tags.disc)?;
     if cover != "" { store::set_cover(db, album_id, cover, false)?; }
     Result::Ok(Imported { album: album_id, added: true })
 }
@@ -291,6 +299,54 @@ fn import_tree(db: Ptr, root: str) -> Response {
     import_report(&result)
 }
 
+// One request reads at most this many files, so quitting never waits for a whole library, and what was read is kept.
+const RESCAN_FILES: i64 = 128;
+const RESCAN_THREADS: i64 = 8;
+
+struct Reading { id: i64, path: String, numbers: sound::Numbers }
+
+fn read_numbers(files: Vec<store::Unread>) -> Vec<Reading> {
+    let mut found: Vec<Reading> = Vec::new();
+    for file in files { found.push(Reading { id: file.id, numbers: sound::numbers(file.path), path: file.path }); }
+    found
+}
+
+/// Fills in the numbers of the next files that this version has not read. Only the threads touch the files,
+/// and only this task touches the database. A track that was removed meanwhile is not counted.
+fn rescan(db: Ptr, after: i64) -> Result<String, String> {
+    let files = store::unread_tracks(db, after, RESCAN_FILES)?;
+    let next = if files.len() == RESCAN_FILES { files[files.len() - 1].id } else { 0 };
+    let mut shares: Vec<Vec<store::Unread>> = Vec::new();
+    for i in 0..min(RESCAN_THREADS, files.len()) { shares.push(Vec::new()); }
+    let mut i = 0;
+    for file in files { shares[i % shares.len()].push(file); i += 1; }
+    let mut workers: Vec<std::task::Task<Vec<Reading>>> = Vec::new();
+    for share in shares { workers.push(std::task::on_thread(|| -> Vec<Reading> { read_numbers(share) })); }
+    let mut readings: Vec<Reading> = Vec::new();
+    for worker in workers { readings.extend(&worker.await); }
+
+    let mut total = client::Rescan { updated: 0, unchanged: 0, missing: 0, unreadable: 0 };
+    {
+        let sum = &mut total;
+        store::transaction(db, || -> Result<(), String> {
+            for reading in readings {
+                match reading.numbers {
+                    sound::Numbers::Read(track, disc) => {
+                        if store::set_numbers(db, reading.id, reading.path, track, disc)? {
+                            if track > 0 || disc > 0 { sum.updated += 1; } else { sum.unchanged += 1; }
+                        }
+                    }
+                    sound::Numbers::Missing => { sum.missing += 1; }
+                    sound::Numbers::Unreadable => { sum.unreadable += 1; }
+                }
+            }
+            Result::Ok(())
+        })?;
+    }
+    Result::Ok(format("{}\t{}\t{}\t{}\t{}", [int_to_str(total.updated), int_to_str(total.unchanged), int_to_str(total.missing),
+        int_to_str(total.unreadable), int_to_str(next)]))
+}
+
 fn done(result: Result<(), String>) -> Response {
     match result { Result::Ok(_) => Response::status(204), Result::Err(e) => failure(e) }
 }
@@ -343,9 +399,37 @@ fn library(db: Ptr, path: str, r: &Request) -> Response {
         "/tracks" => {
             if !r.is_method("GET") { return method("GET"); }
             let kind = r.query("kind").unwrap_or(str_from(""));
+            if kind == "all" { return track_reply(store::all_tracks(db)); }
+            if kind == "artist" {
+                let name = r.query("name").unwrap_or(str_new());
+                if name == "" || !text_ok(name) { return problem(400, "Provide an artist name as valid UTF-8 without NUL"); }
+                return track_reply(store::artist_tracks(db, name));
+            }
             let id = query_id(r, "id");
             if id <= 0 || (kind != "album" && kind != "playlist") { return problem(400, "Provide a collection kind and positive ID"); }
             track_reply(store::tracks(db, kind, id))
+        }
+        "/artists" => {
+            if !r.is_method("GET") { return method("GET"); }
+            reply(artists(db))
+        }
+        "/track" => {
+            if !r.is_method("DELETE") { return method("DELETE"); }
+            let id = query_id(r, "id");
+            if id <= 0 { return problem(400, "Provide a positive track ID"); }
+            done(store::remove_track(db, id))
+        }
+        "/album" => {
+            if !r.is_method("DELETE") { return method("DELETE"); }
+            let id = query_id(r, "id");
+            if id <= 0 { return problem(400, "Provide a positive album ID"); }
+            done(store::remove_album(db, id))
+        }
+        "/rescan" => {
+            if !r.is_method("POST") { return method("POST"); }
+            let after = r.query("after").unwrap_or(str_from("0")).try_to_int().unwrap_or(-1);
+            if after < 0 { return problem(400, "Provide the track ID to continue after"); }
+            reply(rescan(db, after))
         }
         "/search" => {
             if !r.is_method("GET") { return method("GET"); }
