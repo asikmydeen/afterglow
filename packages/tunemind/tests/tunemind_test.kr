@@ -1,0 +1,95 @@
+mod std;
+mod tunemind;
+use std::result::{Maybe, Result};
+use std::vec::Vec;
+use tunemind::{Index, Song};
+use tunemind::request::Level;
+
+fn song(id: i64, title: str, artist: str, album: str, genre: str, year: i64) -> Song {
+    Song { id: id, title: str_from(title), artist: str_from(artist), album: str_from(album), genre: str_from(genre), year: year, added: id * 1000, plays: 0, played: 0, sound: str_new() }
+}
+
+fn heard(s: Song, loud: f64, bright: f64, beat: f64, tempo: f64) -> Song {
+    let mut x = s;
+    x.sound = tunemind::sound::encode(&tunemind::sound::Sound { loudness: loud, brightness: bright, beat: beat, tempo: tempo, bass: 0.1 });
+    x
+}
+
+fn shelf() -> Vec<Song> {
+    let mut s: Vec<Song> = Vec::new();
+    s.push(heard(song(1, "Weightless", "Marconi Union", "Ambient Transmissions", "Ambient", 2011), -28.0, 700.0, 0.05, 60.0));
+    s.push(heard(song(2, "Thunderstruck", "AC/DC", "The Razors Edge", "Hard Rock", 1990), -8.0, 3300.0, 0.6, 134.0));
+    s.push(heard(song(3, "Clair de Lune", "Claude Debussy", "Suite bergamasque", "Classical", 1905), -30.0, 900.0, 0.05, 66.0));
+    s.push(heard(song(4, "Enter Sandman", "Metallica", "Metallica", "Metal", 1991), -9.0, 3000.0, 0.55, 123.0));
+    s.push(heard(song(5, "Lose Yourself", "Eminem", "8 Mile", "Hip Hop", 2002), -10.0, 2800.0, 0.7, 171.0));
+    s.push(heard(song(6, "Teardrop", "Massive Attack", "Mezzanine", "Trip Hop", 1998), -16.0, 1200.0, 0.4, 77.0));
+    s.push(heard(song(7, "Holocene", "Bon Iver", "Bon Iver", "Indie Folk", 2011), -20.0, 1500.0, 0.2, 74.0));
+    s.push(heard(song(8, "Dancing Queen", "ABBA", "Arrival", "Disco", 1976), -11.0, 3500.0, 0.75, 101.0));
+    s.push(song(9, "Déjà Vu", "Beyoncé", "B'Day", "R&B", 2006));
+    s.push(song(10, "Don’t Stop Me Now", "Queen", "Jazz", "Rock", 1978));
+    s.push(song(11, "Группа крови", "Кино", "Группа крови", "", 1988));
+    s
+}
+
+fn first(index: &Index, query: str) -> i64 { let hits = index.search(query, 10); if hits.is_empty() { 0 } else { hits[0].id } }
+
+fn test_search_finds_as_one_types() {
+    let x = Index::new(&shelf());
+    for case in "thu|2,ac dc|2,acdc thunder|0,claire de lune|3,debusy|3,enter sadnman|4,deja vu|9,beyonce|9,BEYONCÉ déjà|9,dont stop|10,don't stop|10,группа|11,КИНО|11,queen|10,razors thunder|2,hip hop|5,8 mile|5,metalica|4".split(",") {
+        let c = case.split("|");
+        assert(first(&x, c[0]) == c[1].to_int(), format("{}: {} instead of {}", [c[0].clone(), int_to_str(first(&x, c[0])), c[1].clone()]));
+    }
+    assert(x.search("", 5).is_empty() && x.search("  !? ", 5).is_empty() && x.search("zzzzqq", 5).is_empty(), "nothing asked or nothing there");
+    assert(x.search("queen", 10).len() == 2 && x.search("queen", 1).len() == 1, "the artist before the title, and no more than asked for");
+    assert(x.search("queen union", 5).is_empty(), "all words have to be there");
+}
+
+fn test_an_empty_library() {
+    let none: Vec<Song> = Vec::new();
+    let x = Index::new(&none);
+    assert(x.search("a", 5).is_empty() && tunemind::mix::pick(&x, &tunemind::request::understand("calm", &x), 10, 1, 0).is_empty(), "nothing to find");
+}
+
+fn is(level: &Level, sign: str) -> bool { let s = match level { Level::Any => ".", Level::Low => "-", Level::Middle => "=", Level::High => "+" }; s == sign }
+
+fn test_requests() {
+    let x = Index::new(&shelf());
+    let p = tunemind::request::understand("Calm 90s hip hop, no metal", &x);
+    assert(is(&p.energy, "-") && p.from == 1990 && p.to == 1999 && p.genres.join(",") == "Hip Hop" && p.avoid.join(",") == "Metal", "feeling, decade, genre and exclusion");
+    assert(tunemind::request::understand("something like Bon Iver", &x).like == "Bon Iver", "an example");
+    assert(tunemind::request::understand("songs by beyonce", &x).by == "Beyoncé", "an artist");
+    let y = tunemind::request::understand("rock before 1980", &x);
+    assert(y.to == 1979 && y.from == 0 && y.genres.len() == 2, "a limit, and both kinds of rock");
+    assert(tunemind::request::understand("after 2005", &x).from == 2006 && tunemind::request::understand("from 1976 to 1978", &x).to == 1978, "more limits");
+    let r = tunemind::request::understand("focus while coding, nothing with rapping", &x);
+    assert(r.avoid.join(",") == "Hip Hop" && r.genres.is_empty() && r.from == 0, "no year that nobody asked for");
+    assert(tunemind::request::understand("xyzzy", &x).is_empty(), "nothing understood");
+}
+
+fn mix(x: &Index, text: str) -> String { tunemind::mix::pick(x, &tunemind::request::understand(text, x), 4, 7, 0).map(|i: i64| -> String { int_to_str(i) }).join(",") }
+
+fn test_mixes() {
+    let x = Index::new(&shelf());
+    let calm = format(",{},", [mix(&x, "music to fall asleep")]);
+    assert(calm.contains(",1,") && calm.contains(",3,") && !calm.contains(",2,") && !calm.contains(",4,") && !calm.contains(",5,"), calm);
+    let gym = format(",{},", [mix(&x, "songs for the gym")]);
+    assert(gym.contains(",2,") && gym.contains(",5,") && !gym.contains(",1,") && !gym.contains(",3,"), gym);
+    assert(!format(",{},", [mix(&x, "loud, no metal")]).contains(",4,"), "what is excluded stays out");
+    assert(mix(&x, "songs by metallica") == "4", "only this artist");
+    assert(mix(&x, "70s") == "8,10" || mix(&x, "70s") == "10,8", mix(&x, "70s"));
+    assert(mix(&x, "recently added").starts_with("11,10,9"), "the newest first");
+    let feeling = tunemind::ai::answer("7\tNight Lights\tlow\tlow\tany\tAmbient|Metal|Trip Hop");
+    let f = feeling.1.unwrap();
+    let plan = tunemind::request::improve(&tunemind::request::understand("night drive in 1998, no metal", &x), &f);
+    assert(feeling.0 == 7 && plan.title == "Night Lights" && plan.from == 1998 && plan.genres.join(",") == "Ambient,Trip Hop" && plan.avoid.join(",") == "Metal", "the model adds the feeling, and the facts stay");
+    assert(tunemind::ai::answer("8\terror\tno").1.is_err() && tunemind::ai::answer("junk").1.is_err(), "bad answers");
+}
+
+fn test_sound_survives_a_database() {
+    let s = tunemind::sound::Sound { loudness: -12.34, brightness: 1800.0, beat: 0.5, tempo: 120.5, bass: 0.25 };
+    let text = tunemind::sound::encode(&s);
+    assert(text.len() <= 80 && tunemind::sound::decode(text).unwrap().tempo == 120.5, text);
+    assert(tunemind::sound::decode("").is_no() && tunemind::sound::decode("0 1 2 3 4 5").is_no() && tunemind::sound::decode("1 a 2 3 4 5").is_no(), "others are measured again");
+}
+
+fn main() {}

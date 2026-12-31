@@ -1,0 +1,14 @@
+# `krait install` writes this file. Commit it, and do not edit it.
+version = 1
+
+[[package]]
+name = "audio"
+version = "0.1.0"
+registry = "https://github.com/asikmydeen/krait#registry"
+sha256 = "5592ed03677b56e928e425d91e9203447ff88c36c422ba7f7f0443b4950dc083"
+
+[[package]]
+name = "dsp"
+version = "0.1.0"
+registry = "https://github.com/asikmydeen/krait#registry"
+sha256 = "d6a9e637303c4c7f70670136522bc07cea5b7b84db707f5e8bf32ab9bd3e6ae8"

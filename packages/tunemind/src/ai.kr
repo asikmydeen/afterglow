@@ -1,0 +1,50 @@
+//! The language model of the system, which runs on this computer. It only reads the request and the names of the genres,
+//! never the library, so it takes as long for ten songs as for a hundred thousand.
+use request::{Feeling, Level};
+use std::result::{Maybe, Result};
+use std::task::Port;
+use std::vec::Vec;
+
+extern fn tunemind_ai_open(path: CStr) -> i64;
+extern fn tunemind_ai_warm();
+extern fn tunemind_ai_ask(to: &Port<String>, ticket: i64, request: CStr, genres: CStr) -> bool;
+
+enum State { Ready, Missing, Unsupported, SwitchedOff, Loading }
+
+/// Genres that the model can choose from. More would only make it slower.
+const GENRES: i64 = 40;
+
+struct Model { answers: Port<String>, state: State }
+
+/// `library` is the path of what `interop/build.sh` makes. Without it nothing can be asked, and all else works.
+fn open(library: str) -> Model {
+    let state = match tunemind_ai_open(cstr_from(library)) { 0 => State::Ready, 2 => State::Unsupported, 3 => State::SwitchedOff, 4 => State::Loading, _ => State::Missing };
+    Model { answers: Port::new(16), state: state }
+}
+
+impl Model {
+    fn is_ready(&self) -> bool { if let State::Ready = self.state { true } else { false } }
+
+    /// Loads the model before the first request, which is faster then.
+    fn warm(&self) { if self.is_ready() { tunemind_ai_warm(); } }
+
+    /// The answer comes to `answers`, for `inbox.send_later_all` and `answer`. False if there is no model.
+    fn ask(&self, ticket: i64, request: str, index: &Index) -> bool {
+        if !self.is_ready() { return false; }
+        let genres = index.kinds.slice(0, min(index.kinds.len(), GENRES)).map(|g: &String| -> String { g.replace("\n", " ") });
+        tunemind_ai_ask(&self.answers, ticket, cstr_from(request), cstr_from(genres.join("\n")))
+    }
+}
+
+/// The ticket of a request, and what the model made of it or why it did not.
+fn answer(line: str) -> (i64, Result<Feeling, String>) {
+    let f = line.split("\t");
+    let ticket = f[0].try_to_int().unwrap_or(0);
+    if f.len() == 3 && f[1] == "error" { return (ticket, Result::Err(f[2].clone())); }
+    if f.len() != 6 { return (ticket, Result::Err(str_from("The model gave no usable answer"))); }
+    let mut genres: Vec<String> = Vec::new();
+    for g in f[5].split("|") { if g != "" { genres.push(g); } }
+    (ticket, Result::Ok(Feeling { title: f[1].clone(), energy: level(f[2]), tempo: level(f[3]), tone: level(f[4]), genres: genres }))
+}
+
+fn level(word: str) -> Level { match word { "low" => Level::Low, "medium" => Level::Middle, "high" => Level::High, _ => Level::Any } }

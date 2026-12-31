@@ -1,0 +1,167 @@
+//! Songs that fit a plan, from the whole library.
+use request::{Level, Order, Plan};
+use std::map::Map;
+use std::result::Maybe;
+use std::vec::Vec;
+
+const DAY: i64 = 86400000;
+
+/// The ids of at most `count` songs, in the order to play them. Another `seed` gives another mix of the same kind.
+/// It gives fewer when no more fit: a short mix is better than one with wrong songs.
+fn pick(index: &Index, plan: &Plan, count: i64, seed: i64, now: i64) -> Vec<i64> {
+    let mut found: Vec<Hit> = Vec::new();
+    let n = index.len();
+    let by = text::fold(plan.by);
+    let example = Example::of(index, text::fold(plan.like));
+    let wanted = plan.genres.map(|g: &String| -> String { text::fold(g) });
+    let avoid = plan.avoid.map(|g: &String| -> String { text::fold(g) });
+    let mut kinds: Map<String, i64> = Map::new(); // how well each genre fits, worked out once: -1 is excluded
+    let mut best = 0;
+    for i in 0..n {
+        if by != "" && index.artists[i] != by && !text::has(index.artists[i], by) { continue; }
+        let year = buffer_get(index.years, i);
+        if (plan.from > 0 || plan.to > 0) && (year == 0 || year < plan.from || plan.to > 0 && year > plan.to) { continue; }
+        let genre = index.genres[i];
+        let known = kinds.try_get(genre);
+        let kind = match known { Maybe::Yes(k) => k, Maybe::No => { let k = kind_fit(genre, &wanted, &avoid, &example); kinds.insert(genre, k); k } };
+        if kind < 0 { continue; }
+        let mut score = kind + sound_fit(index, i, plan, &example);
+        if example.name != "" && index.artists[i] == example.name { score += 250; }
+        score += match plan.order {
+            Order::Fitting => noise(seed, index.ids[i]) % 180,
+            Order::Newest => 0,
+            Order::MostPlayed => { if buffer_get(index.plays, i) == 0 { continue; } 0 }
+            Order::LeastPlayed => { if buffer_get(index.plays, i) > 0 { continue; } noise(seed, index.ids[i]) % 180 }
+            Order::Forgotten => { if buffer_get(index.plays, i) == 0 || now - buffer_get(index.played, i) < 60 * DAY { continue; } noise(seed, index.ids[i]) % 180 }
+        };
+        best = max(best, score);
+        // The history comes first when it is asked for, and how well a song fits only after it.
+        let rank = match plan.order {
+            Order::Newest => buffer_get(index.added, i) / 1000 * 2000 + score,
+            Order::MostPlayed => min(buffer_get(index.plays, i), 1000000000) * 2000 + score,
+            _ => score,
+        };
+        keep(&mut found, Hit { id: i, score: rank }, count * 6 + 60);
+    }
+    let least = if let Order::Fitting = plan.order { if asks_for_feeling(plan) || !wanted.is_empty() || example.name != "" { best * 6 / 10 } else { 0 } } else { 0 };
+    let many = by == "";
+    let mut chosen: Vec<i64> = Vec::new();
+    let mut of_artist: Map<String, i64> = Map::new();
+    let mut titles: Map<String, bool> = Map::new();
+    let most = max(count / 8, 2);
+    for round in 0..2 {
+        for h in &found {
+            if chosen.len() >= count { break; }
+            if h.score < least || chosen.contains(h.id) { continue; }
+            let artist = index.artists[h.id].clone();
+            // One artist does not fill a mix. When there are few others, it may have more after all.
+            if many && artist != "" && of_artist.get(artist) >= most * (1 + round * 2) { continue; }
+            let title = f"{artist}\t{index.field(h.id, TITLE)}";
+            if titles.contains(title) { continue; } // the same song from another album
+            titles.insert(title, true);
+            of_artist.insert(artist, of_artist.get(artist) + 1);
+            chosen.push(h.id);
+        }
+    }
+    let ordered = if let Order::Fitting = plan.order { spread(index, &chosen) } else { chosen };
+    ordered.map(|i: i64| -> i64 { index.ids[i] })
+}
+
+fn asks_for_feeling(p: &Plan) -> bool { !request::is_any(&p.energy) || !request::is_any(&p.tempo) || !request::is_any(&p.tone) }
+
+/// What the songs of an artist have in common.
+struct Example { name: String, genres: Vec<String>, energy: f64, tempo: f64, tone: f64, has_sound: bool }
+
+impl Example {
+    fn of(index: &Index, name: str) -> Example {
+        let mut e = Example { name: str_from(name), genres: Vec::new(), energy: 0.0, tempo: 0.0, tone: 0.0, has_sound: false };
+        if name == "" { return e; }
+        let mut n = 0.0;
+        for i in 0..index.len() {
+            if index.artists[i] != name { continue; }
+            if index.genres[i] != "" && !e.genres.contains(index.genres[i]) { e.genres.push(index.genres[i].clone()); }
+            if buffer_get(index.has_sound, i) {
+                n += 1.0;
+                e.energy += buffer_get(index.energy, i);
+                e.tempo += buffer_get(index.tempo, i);
+                e.tone += buffer_get(index.tone, i);
+            }
+        }
+        if n > 0.0 { e.energy = e.energy / n; e.tempo = e.tempo / n; e.tone = e.tone / n; e.has_sound = true; }
+        e
+    }
+}
+
+fn kind_fit(genre: str, wanted: &Vec<String>, avoid: &Vec<String>, example: &Example) -> i64 {
+    for a in avoid { if genre == a || text::has(genre, a) { return -1; } }
+    if wanted.is_empty() && example.genres.is_empty() { return 0; }
+    if genre == "" { return 150; } // nobody knows, so its sound decides
+    for i in 0..wanted.len() { if genre == wanted[i] || text::has(genre, wanted[i]) || text::has(wanted[i], genre) { return max(700 - i * 60, 400); } }
+    for g in &example.genres { if genre == g || text::has(genre, g) || text::has(g, genre) { return 500; } }
+    0
+}
+
+/// Up to 900. A song that nobody has measured yet gets less than one that fits, and more than one that does not.
+fn sound_fit(index: &Index, i: i64, plan: &Plan, example: &Example) -> i64 {
+    let has = buffer_get(index.has_sound, i);
+    let mut score = 0.0;
+    for part in 0..3 {
+        let level = if part == 0 { plan.energy.clone() } else if part == 1 { plan.tempo.clone() } else { plan.tone.clone() };
+        let place = if part == 0 { buffer_get(index.energy, i) } else if part == 1 { buffer_get(index.tempo, i) } else { buffer_get(index.tone, i) };
+        let weight = [450.0, 250.0, 200.0][part];
+        let goal = match level { Level::Low => 0.1, Level::Middle => 0.5, Level::High => 0.9, Level::Any => if example.has_sound { [example.energy, example.tempo, example.tone][part] } else { -1.0 } };
+        if goal < 0.0 { continue; }
+        if !has { score += weight * 0.45; continue; }
+        let away = if place > goal { place - goal } else { goal - place };
+        score += weight * max(0.0, 1.0 - away * 1.4);
+    }
+    score as i64
+}
+
+fn noise(seed: i64, id: i64) -> i64 {
+    let mut x = (seed % 1000003) * 7919 + id % 1000000007;
+    x = (x * 48271 + 11) % 2147483647;
+    x = (x * 69621 + 7) % 2147483647;
+    abs(x)
+}
+
+/// Two songs of one artist are apart where that is possible.
+fn spread(index: &Index, songs: &Vec<i64>) -> Vec<i64> {
+    let mut left = songs.slice(0, songs.len());
+    let mut out: Vec<i64> = Vec::new();
+    while !left.is_empty() {
+        let mut at = 0;
+        if !out.is_empty() {
+            let last = index.artists[out[out.len() - 1]].clone();
+            for k in 0..left.len() { if index.artists[left[k]] != last { at = k; break; } }
+        }
+        out.push(left.remove(at));
+    }
+    out
+}
+
+/// A mix that is made without being asked for.
+struct Ready { name: String, about: String, plan: Plan }
+
+/// Mixes for this library. One with too few songs is not worth showing, which `pick` tells.
+fn ready(index: &Index) -> Vec<Ready> {
+    let mut out: Vec<Ready> = Vec::new();
+    let made = "Recently added|New in your library|newest,Most played|What you come back to|most played,Rediscover|Not heard in a while|forgotten,Never played|Waiting in your library|never played,Calm|Quiet and slow|calm,Energetic|Loud and fast|energetic workout,Focus|Steady, in the background|focus,Bright and happy|Lively and light|happy upbeat,After dark|Dark and slow|moody midnight";
+    for line in made.replace(", in", "; in").split(",") {
+        let p = line.split("|");
+        let mut plan = request::understand(p[2], index);
+        // Only the feeling and the history: a genre with such a name would narrow it.
+        plan.genres = Vec::new();
+        plan.by = str_new();
+        plan.title = p[0].clone();
+        out.push(Ready { name: p[0].clone(), about: p[1].replace("; in", ", in"), plan: plan });
+    }
+    for from in [1950, 1960, 1970, 1980, 1990, 2000, 2010, 2020] {
+        let mut plan = request::nothing();
+        plan.from = from;
+        plan.to = from + 9;
+        plan.title = if from < 2000 { format("The {}s", [int_to_str(from % 100)]) } else { format("The {}s", [int_to_str(from)]) };
+        out.push(Ready { name: plan.title.clone(), about: str_from("A decade of your music"), plan: plan });
+    }
+    out
+}

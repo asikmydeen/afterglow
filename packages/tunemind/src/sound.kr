@@ -1,0 +1,157 @@
+//! How a recording sounds: loud or quiet, fast or slow, dark or bright. Measured from the samples, so it needs no tags.
+use std::result::{Maybe, Result};
+use std::vec::Vec;
+
+extern fn log(x: f64) -> f64;
+extern fn exp(x: f64) -> f64;
+
+const RATE: i64 = 22050;
+const SIZE: i64 = 1024;
+const STEP: i64 = 512;
+/// Seconds of each piece, and how many there are.
+const PIECE: i64 = 12;
+/// Of what `encode` writes. What another version wrote is measured again.
+const VERSION: str = "1";
+
+/// `loudness` in dB below full, `brightness` the middle of the spectrum in Hertz, `beat` how strongly it pulses, 0 to 1,
+/// `tempo` in beats a minute, and `bass` the share below 150 Hertz.
+struct Sound { loudness: f64, brightness: f64, beat: f64, tempo: f64, bass: f64 }
+
+impl Sound {
+    /// From 0 to about 1. Loud, pulsing and bright music feels energetic.
+    fn energy(&self) -> f64 {
+        let loud = max(0.0, min((self.loudness + 40.0) / 34.0, 1.0));
+        loud * 0.5 + self.beat * 0.3 + min(self.brightness / 5000.0, 1.0) * 0.2
+    }
+}
+
+/// At most 80 letters, for a database.
+fn encode(s: &Sound) -> String {
+    f"{VERSION} {float_to_str(s.loudness, 2)} {float_to_str(s.brightness, 0)} {float_to_str(s.beat, 3)} {float_to_str(s.tempo, 1)} {float_to_str(s.bass, 3)}"
+}
+
+/// Says that this version could not measure the file, so that it is not tried at each start.
+fn unmeasurable() -> String { f"{VERSION} none" }
+
+/// Whether this version has seen the file.
+fn is_current(text: str) -> bool { text.starts_with(f"{VERSION} ") }
+
+fn decode(text: str) -> Maybe<Sound> {
+    let parts = text.split(" ");
+    if parts.len() != 6 || parts[0] != VERSION { return Maybe::No; }
+    let mut x: [f64; 5] = [0.0; 5];
+    for i in 0..5 { match parts[i + 1].try_to_float() { Maybe::Yes(v) => { x[i] = v; }, Maybe::No => { return Maybe::No; } } }
+    Maybe::Yes(Sound { loudness: x[0], brightness: x[1], beat: x[2], tempo: x[3], bass: x[4] })
+}
+
+/// Reads three pieces of the file. It computes for a while, so give it to a thread.
+fn measure(path: str) -> Result<Sound, String> {
+    let player = audio::Player::to_memory(RATE)?;
+    player.open(path);
+    player.play();
+    player.render(64);
+    let length = player.length();
+    if length <= 0 { return Result::Err(format("{} cannot be read", [str_from(path)])); }
+    let analyzer = dsp::Spectrum::new(SIZE);
+    let mut m = Meter { square: 0.0, count: 0, low: 0.0, all: 0.0, centers: 0.0, weights: 0.0, flux: Vec::new(), rises: 0.0, heights: 0.0, ends: Vec::new(), before: Vec::new() };
+    let whole = length <= PIECE * 3000;
+    for place in [15, 45, 72] {
+        if whole && place > 15 { break; }
+        player.seek(if whole { 0 } else { length * place / 100 });
+        m.take(&player.render(if whole { max(length * RATE / 1000, SIZE) } else { PIECE * RATE }), &analyzer);
+    }
+    Result::Ok(m.result())
+}
+
+struct Meter { square: f64, count: i64, low: f64, all: f64, centers: f64, weights: f64, flux: Vec<f64>, rises: f64, heights: f64, ends: Vec<i64>, before: Vec<f64> }
+
+impl Meter {
+    fn take(&mut self, both: &Vec<f32>, analyzer: &dsp::Spectrum) {
+        let frames = both.len() / 2;
+        let mut mono: Vec<f64> = Vec::new();
+        for i in 0..frames {
+            let left = both[2 * i] as f64;
+            let right = both[2 * i + 1] as f64;
+            self.square += (left * left + right * right) / 2.0;
+            mono.push((left + right) / 2.0);
+        }
+        self.count += frames;
+        self.before = Vec::new();
+        let mut at = 0;
+        while at + SIZE <= frames {
+            let loud = analyzer.of(&mono.slice(at, at + SIZE));
+            let mut sum = 0.0;
+            let mut center = 0.0;
+            let mut rise = 0.0;
+            let mut roots: Vec<f64> = Vec::new();
+            roots.push(0.0);
+            for i in 1..loud.len() {
+                let x = loud[i];
+                sum += x;
+                center += x * i as f64;
+                self.all += x * x;
+                if i * RATE / SIZE < 150 { self.low += x * x; }
+                // Quiet changes count as well as loud ones, as for the ear.
+                let now = sqrt(x);
+                self.heights += now;
+                if self.before.len() > 0 { let d = now - self.before[i]; if d > 0.0 { rise += d; } }
+                roots.push(now);
+            }
+            self.before = roots;
+            self.rises += rise;
+            if sum > 0.00001 { self.centers += center; self.weights += sum; }
+            self.flux.push(rise);
+            at += STEP;
+        }
+        self.ends.push(self.flux.len());
+    }
+
+    fn result(&self) -> Sound {
+        let power = if self.count == 0 { 0.0 } else { self.square / self.count as f64 };
+        let pulse = self.pulse();
+        Sound { loudness: dsp::decibels(sqrt(power), -80.0), brightness: if self.weights > 0.0 { self.centers / self.weights * RATE as f64 / SIZE as f64 } else { 0.0 },
+            beat: pulse.0 * self.liveliness(), tempo: pulse.1, bass: if self.all > 0.0 { self.low / self.all } else { 0.0 } }
+    }
+
+    /// Whether much changes at all: the smallest changes of a held tone repeat too, and are no beat.
+    fn liveliness(&self) -> f64 { if self.heights > 0.0 { min(self.rises / self.heights / 0.06, 1.0) } else { 0.0 } }
+
+    /// After how long the changes repeat, and how clearly. Of tempos that fit, such as 70 and 140, the one nearer to 115 counts more.
+    fn pulse(&self) -> (f64, f64) {
+        let rate = RATE as f64 / STEP as f64;
+        let shortest = (rate * 60.0 / 190.0) as i64;
+        let longest = (rate * 60.0 / 55.0) as i64;
+        let mut best = 0.0;
+        let mut at = 0;
+        let mut sums: Vec<f64> = Vec::new();
+        for lag in 0..longest + 2 {
+            let mut product = 0.0;
+            let mut power = 0.0;
+            let mut from = 0;
+            if lag == 0 || lag >= shortest - 1 {
+                for end in self.ends {
+                    let mut mean = 0.0;
+                    for i in from..end { mean += self.flux[i]; }
+                    mean = mean / max(end - from, 1) as f64;
+                    for i in from..end - lag { product += (self.flux[i] - mean) * (self.flux[i + lag] - mean); }
+                    for i in from..end { power += (self.flux[i] - mean) * (self.flux[i] - mean); }
+                    from = end;
+                }
+            }
+            sums.push(if power > 0.0000001 { product / power } else { 0.0 });
+        }
+        for lag in shortest..longest + 1 {
+            let away = log(60.0 * rate / lag as f64 / 115.0) / log(2.0);
+            let score = sums[lag] * exp(-0.5 * away * away / 0.5);
+            if score > best && sums[lag] >= sums[lag - 1] && sums[lag] >= sums[lag + 1] { best = score; at = lag; }
+        }
+        if at == 0 { return (0.0, 0.0); }
+        // The top is between two frames.
+        let a = sums[at - 1];
+        let b = sums[at];
+        let c = sums[at + 1];
+        let bend = a - 2.0 * b + c;
+        let exact = at as f64 + if bend < 0.0 { 0.5 * (a - c) / bend } else { 0.0 };
+        (max(0.0, min(b, 1.0)), 60.0 * rate / exact)
+    }
+}

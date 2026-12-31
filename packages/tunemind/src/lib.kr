@@ -1,0 +1,322 @@
+//! Finds and mixes music, on this computer only.
+//!
+//!     let index = tunemind::Index::new(&songs);
+//!     index.search("clare de lune", 50);                          // as one types, with typing mistakes
+//!     let plan = tunemind::request::understand("calm 90s jazz, no vocals", &index);
+//!     tunemind::mix::pick(&index, &plan, 30, seed);               // songs that fit
+//!
+//! `sound` measures how a recording sounds, and `ai` has the model of the system read a request.
+mod std;
+mod audio;
+mod dsp;
+mod text;
+mod sound;
+mod request;
+mod mix;
+mod ai;
+use std::map::Map;
+use std::result::Maybe;
+use std::vec::Vec;
+
+/// What is known of a song. Texts can be empty, and numbers 0. `sound` is what `sound::encode` gave, or empty.
+struct Song { id: i64, title: String, artist: String, album: String, genre: String, year: i64, added: i64, plays: i64, played: i64, sound: String }
+
+struct Hit { id: i64, score: i64 }
+
+/// A song's place in `words`, and what of it was found so far.
+const FIELDS: i64 = 4;
+const TITLE: i64 = 0;
+const ARTIST: i64 = 1;
+const ALBUM: i64 = 2;
+const GENRE: i64 = 3;
+
+/// All texts are in one piece of memory, folded, each with a space before and after it. So one pass of `memmem` finds
+/// a word in the whole library, and the byte before it says whether it begins there.
+struct Index {
+    ids: Vec<i64>, places: Map<i64, i64>,
+    text: Buffer<u8>, size: i64,
+    starts: Buffer<i64>,                // of each field of each song, and the end
+    artists: Vec<String>, genres: Vec<String>, albums: Vec<String>, // folded, for each song
+    names: Vec<String>,                 // of the artists as they are written, the longest first
+    kinds: Vec<String>,                 // the genres as they are written, those of the most songs first
+    years: Buffer<i64>, added: Buffer<i64>, plays: Buffer<i64>, played: Buffer<i64>,
+    has_sound: Buffer<bool>,
+    energy: Buffer<f64>, tempo: Buffer<f64>, tone: Buffer<f64>, // 0 to 1: the place among all songs of the library
+    vocabulary: Vec<String>, by_length: Vec<Vec<i64>>,
+}
+
+extern fn tunemind_find(all: Ptr, from: i64, size: i64, part: Ptr, length: i64) -> i64;
+extern fn memcpy(to: Ptr, from: Ptr, size: i64) -> Ptr;
+
+impl Index {
+    fn new(songs: &Vec<Song>) -> Index {
+        let n = songs.len();
+        let mut texts: Vec<String> = Vec::new();
+        let mut size = 1;
+        let mut artists: Vec<String> = Vec::new();
+        let mut genres: Vec<String> = Vec::new();
+        let mut albums: Vec<String> = Vec::new();
+        let mut folded: Map<String, String> = Map::new(); // artists, albums and genres come many times
+        for s in songs {
+            texts.push(text::fold(s.title));
+            for part in [s.artist.clone(), s.album.clone(), s.genre.clone()] {
+                let known = folded.try_get(part);
+                let f = match known { Maybe::Yes(x) => x, Maybe::No => { let x = text::fold(part); folded.insert(part, x.clone()); x } };
+                texts.push(f);
+            }
+            artists.push(texts[texts.len() - 3].clone());
+            albums.push(texts[texts.len() - 2].clone());
+            genres.push(texts[texts.len() - 1].clone());
+        }
+        for t in &texts { size += t.len() + 2; }
+        let mut bytes: Buffer<u8> = buffer_filled(size, 32);
+        let starts: Buffer<i64> = buffer_filled(n * FIELDS + 1, 0);
+        let mut at = 0;
+        for i in 0..texts.len() {
+            // A byte that no text has keeps a phrase from going over the end of a field.
+            buffer_set(bytes, at, 32);
+            at += 1;
+            buffer_set(starts, i, at);
+            put(&mut bytes, at, texts[i]);
+            at += texts[i].len();
+            buffer_set(bytes, at, 1);
+            at += 1;
+        }
+        buffer_set(starts, n * FIELDS, at + 1);
+
+        let mut ids: Vec<i64> = Vec::new();
+        let mut places: Map<i64, i64> = Map::new();
+        let years: Buffer<i64> = buffer_filled(n, 0);
+        let added: Buffer<i64> = buffer_filled(n, 0);
+        let plays: Buffer<i64> = buffer_filled(n, 0);
+        let played: Buffer<i64> = buffer_filled(n, 0);
+        let has_sound: Buffer<bool> = buffer_filled(n, false);
+        let mut energy: Buffer<f64> = buffer_filled(n, 0.0);
+        let mut tempo: Buffer<f64> = buffer_filled(n, 0.0);
+        let mut tone: Buffer<f64> = buffer_filled(n, 0.0);
+        for i in 0..n {
+            ids.push(songs[i].id);
+            places.insert(songs[i].id, i);
+            buffer_set(years, i, songs[i].year);
+            buffer_set(added, i, songs[i].added);
+            buffer_set(plays, i, songs[i].plays);
+            buffer_set(played, i, songs[i].played);
+            if let Maybe::Yes(x) = sound::decode(songs[i].sound) {
+                buffer_set(has_sound, i, true);
+                buffer_set(energy, i, x.energy());
+                buffer_set(tempo, i, x.tempo);
+                buffer_set(tone, i, x.brightness);
+            }
+        }
+        rank(&mut energy, &has_sound, n);
+        rank(&mut tempo, &has_sound, n);
+        rank(&mut tone, &has_sound, n);
+        let vocabulary = words_of(&texts);
+        let mut by_length: Vec<Vec<i64>> = Vec::new();
+        for _ in 0..33 { by_length.push(Vec::new()); }
+        for i in 0..vocabulary.len() { if vocabulary[i].len() <= 32 { by_length[vocabulary[i].len()].push(i); } }
+        Index { ids: ids, places: places, text: bytes, size: at, starts: starts, artists: artists, genres: genres, albums: albums,
+            names: names_of(songs), kinds: kinds_of(songs), years: years, added: added, plays: plays, played: played,
+            has_sound: has_sound, energy: energy, tempo: tempo, tone: tone, vocabulary: vocabulary, by_length: by_length }
+    }
+
+    fn len(&self) -> i64 { self.ids.len() }
+
+    /// The place of a song in the index, or -1.
+    fn place(&self, id: i64) -> i64 { self.places.try_get(id).unwrap_or(-1) }
+
+    /// Whether these words, folded, are in the name of a genre of this library.
+    fn is_kind(&self, words: str) -> bool {
+        for k in &self.kinds { if text::has(text::fold(k), words) { return true; } }
+        false
+    }
+
+    fn field(&self, song: i64, field: i64) -> String {
+        let from = buffer_get(self.starts, song * FIELDS + field);
+        let to = buffer_get(self.starts, song * FIELDS + field + 1) - 2;
+        let mut b: Buffer<u8> = buffer_filled(max(to - from, 0), 0);
+        for i in 0..to - from { buffer_set(b, i, buffer_get(self.text, from + i)); }
+        str_from_bytes(b, max(to - from, 0))
+    }
+
+    /// The songs with all these words in their title, artist, album or genre, the best first. Case and accents do not matter,
+    /// a word can be the start of another, and one that is nowhere in the library is taken for the most similar ones.
+    fn search(&self, query: str, limit: i64) -> Vec<Hit> {
+        let whole = text::fold(query);
+        let words = text::words(whole);
+        let n = self.ids.len();
+        let mut found: Vec<Hit> = Vec::new();
+        if words.is_empty() || n == 0 || limit <= 0 { return found; }
+        let mut total: Buffer<i64> = buffer_filled(n, 0);
+        // The longest word is in the fewest songs, and then only these are looked at: "the" is in half of a library.
+        let mut order = words.slice(0, words.len());
+        order.sort_by(|a: &String, b: &String| -> bool { a.len() > b.len() });
+        let mut left: Vec<i64> = Vec::new();
+        for w in 0..order.len() {
+            let mut best: Buffer<i64> = buffer_filled(n, 0);
+            let is_few = w > 0 && left.len() < n / 4;
+            if !self.mark_in(order[w], &mut best, 0, is_few, &left) {
+                // For a word that is only not in these songs there is no guess.
+                if is_few && self.is_there(order[w]) { return found; }
+                for similar in self.similar(order[w]) { self.mark_in(similar.0, &mut best, similar.1, is_few, &left); }
+            }
+            let mut next: Vec<i64> = Vec::new();
+            let known = if w == 0 { n } else { left.len() };
+            for k in 0..known {
+                let i = if w == 0 { k } else { left[k] };
+                let score = buffer_get(best, i);
+                if score > 0 { next.push(i); buffer_set(total, i, buffer_get(total, i) + score); }
+            }
+            left = next;
+            if left.is_empty() { return found; }
+        }
+        // The words in this order, as in a title, are better than the same ones here and there.
+        if words.len() > 1 { let mut best: Buffer<i64> = buffer_filled(n, 0); self.mark_in(words.join(" "), &mut best, 0, left.len() < n / 4, &left); add(&mut total, &best, n); }
+        for i in left {
+            let score = buffer_get(total, i) * 16 + min(buffer_get(self.plays, i), 15);
+            keep(&mut found, Hit { id: self.ids[i], score: score }, limit);
+        }
+        found
+    }
+
+    fn is_there(&self, part: str) -> bool {
+        let bytes = part.bytes();
+        tunemind_find(buffer_ptr(self.text), 0, self.size, buffer_ptr(bytes.buf), part.len()) >= 0
+    }
+
+    /// Notes for each song, or each of `songs`, how well `part` is in it, and says whether it is in any. `worse` is taken off for a guess.
+    fn mark_in(&self, part: str, best: &mut Buffer<i64>, worse: i64, is_few: bool, songs: &Vec<i64>) -> bool {
+        if !is_few { return self.mark(part, best, worse, 0, self.ids.len()); }
+        let mut any = false;
+        for i in songs { if self.mark(part, best, worse, i, i + 1) { any = true; } }
+        any
+    }
+
+    fn mark(&self, part: str, best: &mut Buffer<i64>, worse: i64, from: i64, to: i64) -> bool {
+        let bytes = part.bytes();
+        let base = buffer_ptr(self.text);
+        let mut cell = from * FIELDS;
+        let mut at = buffer_get(self.starts, cell);
+        let mut any = false;
+        let cells = to * FIELDS;
+        let size = min(buffer_get(self.starts, cells), self.size);
+        while at < size {
+            let place = tunemind_find(base, at, size, buffer_ptr(bytes.buf), part.len());
+            if place < 0 { break; }
+            // Hits come in order, so the cell only goes on. Far ones are looked for by halves.
+            if cell + 1 < cells && buffer_get(self.starts, cell + 1) <= place { cell = self.cell_of(place, cell + 1, cells); }
+            let begins = buffer_get(self.text, place - 1) == 32;
+            let after = buffer_get(self.text, place + part.len());
+            let ends = after == 32 || after == 1;
+            let first = place == buffer_get(self.starts, cell);
+            let weight = [100, 90, 60, 40][cell % FIELDS];
+            let how = if begins && ends { if first && after == 1 { 5 } else { 3 } } else if begins { 2 } else if part.len() > 2 { 1 } else { 0 };
+            if how > 0 {
+                let score = max(weight * how + (if first { 20 } else { 0 }) - worse, 1);
+                let song = cell / FIELDS;
+                if score > buffer_get(best, song) { buffer_set(best, song, score); }
+                any = true;
+            }
+            at = place + 1;
+        }
+        any
+    }
+
+    fn cell_of(&self, place: i64, from: i64, cells: i64) -> i64 {
+        let mut low = from;
+        let mut high = cells;
+        while high - low > 1 {
+            let middle = (low + high) / 2;
+            if buffer_get(self.starts, middle) <= place { low = middle; } else { high = middle; }
+        }
+        low
+    }
+
+    /// Words of the library that a mistake or two away are this one, with what that costs.
+    fn similar(&self, word: str) -> Vec<(String, i64)> {
+        let mut out: Vec<(String, i64)> = Vec::new();
+        let allowed = if word.len() < 4 { 0 } else if word.len() < 8 { 1 } else { 2 };
+        if allowed == 0 || word.len() > 30 { return out; }
+        let mut least = allowed;
+        for length in max(word.len() - allowed, 1)..min(word.len() + allowed, 32) + 1 {
+            for i in self.by_length[length] {
+                let d = text::distance(word, self.vocabulary[i], least);
+                if d > least { continue; }
+                if d < least { out = Vec::new(); least = d; }
+                if out.len() < 12 { out.push((self.vocabulary[i].clone(), 30 * d)); }
+            }
+        }
+        out
+    }
+}
+
+fn put(to: &mut Buffer<u8>, at: i64, s: str) {
+    let bytes = s.bytes();
+    if s.len() > 0 { memcpy(ptr_offset(buffer_ptr(to), at), buffer_ptr(bytes.buf), s.len()); }
+}
+
+fn add(to: &mut Buffer<i64>, from: &Buffer<i64>, n: i64) { for i in 0..n { buffer_set(to, i, buffer_get(to, i) + buffer_get(from, i)); } }
+
+/// Keeps the best `limit` hits in order. Songs with the same score stay as they are in the library.
+fn keep(hits: &mut Vec<Hit>, hit: Hit, limit: i64) {
+    if hits.len() >= limit {
+        if hits[limit - 1].score >= hit.score { return; }
+        hits.pop();
+    }
+    let mut low = 0;
+    let mut high = hits.len();
+    while low < high {
+        let middle = (low + high) / 2;
+        if hits[middle].score >= hit.score { low = middle + 1; } else { high = middle; }
+    }
+    hits.insert(low, hit);
+}
+
+/// Puts the place among all in place of each number, from 0 to 1. So "calm" is what is calm in this library.
+fn rank(column: &mut Buffer<f64>, has: &Buffer<bool>, n: i64) {
+    let mut order: Vec<(f64, i64)> = Vec::new();
+    for i in 0..n { if buffer_get(has, i) { order.push((buffer_get(column, i), i)); } }
+    order.sort_by(|a: &(f64, i64), b: &(f64, i64)| -> bool { a.0 < b.0 || a.0 == b.0 && a.1 < b.1 });
+    let mut from = 0;
+    while from < order.len() {
+        let mut to = from;
+        while to < order.len() && order[to].0 == order[from].0 { to += 1; }
+        let place = if order.len() == 1 { 0.5 } else { (from + to - 1) as f64 / 2.0 / (order.len() - 1) as f64 };
+        for k in from..to { buffer_set(column, order[k].1, place); }
+        from = to;
+    }
+}
+
+fn words_of(texts: &Vec<String>) -> Vec<String> {
+    let mut seen: Map<String, bool> = Map::new();
+    let mut out: Vec<String> = Vec::new();
+    for t in texts { for w in text::words(t) {
+        if w.len() < 3 || seen.contains(w) { continue; }
+        seen.insert(w, true);
+        out.push(w);
+    } }
+    out
+}
+
+fn names_of(songs: &Vec<Song>) -> Vec<String> {
+    let mut seen: Map<String, bool> = Map::new();
+    let mut out: Vec<String> = Vec::new();
+    for s in songs { if s.artist != "" && !seen.contains(s.artist) { seen.insert(s.artist, true); out.push(s.artist.clone()); } }
+    out.sort_by(|a: &String, b: &String| -> bool { a.len() > b.len() });
+    out
+}
+
+fn kinds_of(songs: &Vec<Song>) -> Vec<String> {
+    let mut count: Map<String, i64> = Map::new();
+    let mut written: Map<String, String> = Map::new();
+    for s in songs {
+        let f = text::fold(s.genre);
+        if f == "" { continue; }
+        count.insert(f, count.get(f) + 1);
+        if !written.contains(f) { written.insert(f, s.genre.clone()); }
+    }
+    let mut order: Vec<(i64, String)> = Vec::new();
+    for i in 0..count.len() { order.push((count.value_at(i), written.value_at(i))); }
+    order.sort_by(|a: &(i64, String), b: &(i64, String)| -> bool { a.0 > b.0 });
+    order.map(|x: &(i64, String)| -> String { x.1.clone() })
+}

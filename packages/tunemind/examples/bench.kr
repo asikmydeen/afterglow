@@ -1,0 +1,44 @@
+// How fast search and mixes are, and how long it takes to measure a file: `krait run bench.kr [song ...]`.
+mod std;
+mod tunemind;
+use std::vec::Vec;
+use tunemind::{Index, Song};
+
+extern fn clock_gettime_nsec_np(clock: i32) -> u64;
+// The uptime of macOS.
+fn monotonic_us() -> i64 { (clock_gettime_nsec_np(8) / 1000) as i64 }
+
+fn word(words: &Vec<String>, i: i64, k: i64) -> String { words[(i * k + i / 7) % words.len()].clone() }
+
+fn main() {
+    for path in 1..arg_count() {
+        let t = monotonic_us();
+        match tunemind::sound::measure(arg(path)) {
+            std::result::Result::Ok(s) => println(std::path::basename(arg(path)), (monotonic_us() - t) / 1000, "ms", tunemind::sound::encode(&s), "energy", float_to_str(s.energy(), 2)),
+            std::result::Result::Err(e) => println(e),
+        }
+    }
+    let words = "love night blue river fire dance dream summer rain golden heart city light shadow moon wild silver road ocean ghost paper glass velvet thunder echo winter garden electric broken forever".split(" ");
+    let genres = "Rock,Pop,Jazz,Ambient,Hip Hop,Metal,Classical,Electronic,Soul,Indie Folk".split(",");
+    for n in [10000, 100000] {
+        let mut songs: Vec<Song> = Vec::new();
+        for i in 0..n {
+            let s = tunemind::sound::Sound { loudness: -5.0 - (i * 13 % 300) as f64 / 10.0, brightness: (500 + i * 37 % 4000) as f64, beat: (i * 17 % 100) as f64 / 100.0, tempo: (60 + i * 29 % 120) as f64, bass: 0.1 };
+            songs.push(Song { id: i + 1, title: f"{word(&words, i, 3)} {word(&words, i, 11)} {i}", artist: f"The {word(&words, i, 5)} {i / 40}", album: f"{word(&words, i, 2)} Sessions {i / 12}", genre: genres[i / 40 % 10].clone(), year: 1960 + i / 12 % 65, added: i, plays: i % 9, played: 0, sound: tunemind::sound::encode(&s) });
+        }
+        let t = monotonic_us();
+        let x = Index::new(&songs);
+        println(n, "songs: index", (monotonic_us() - t) / 1000, "ms,", x.vocabulary.len(), "words");
+        for q in "l|love|velvet thunder|the golden 12|velvte thundr|zzzz".split("|") {
+            let mut times: Vec<i64> = Vec::new();
+            let mut hits = 0;
+            for _ in 0..21 { let a = monotonic_us(); hits = x.search(q, 200).len(); times.push(monotonic_us() - a); }
+            times.sort();
+            println("  search", q, "-", hits, "hits, median", times[10], "us, most", times[20]);
+        }
+        let mut times: Vec<i64> = Vec::new();
+        for i in 0..11 { let a = monotonic_us(); let p = tunemind::request::understand("calm 90s jazz or ambient, no metal", &x); tunemind::mix::pick(&x, &p, 40, i, 0); times.push(monotonic_us() - a); }
+        times.sort();
+        println("  mix, median", times[5], "us");
+    }
+}

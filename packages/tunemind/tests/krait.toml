@@ -1,0 +1,4 @@
+[dependencies]
+tunemind = ".."
+audio = "0.1.0"
+dsp = "0.1.0"

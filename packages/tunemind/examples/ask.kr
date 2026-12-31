@@ -1,0 +1,22 @@
+// Has the model of the system read requests: `../interop/build.sh /tmp/ai && krait run ask.kr /tmp/ai/libtunemind-ai.dylib "rainy sunday"`.
+mod std;
+mod tunemind;
+use std::result::{Maybe, Result};
+use std::vec::Vec;
+use tunemind::{Index, Song};
+
+fn main() {
+    let mut songs: Vec<Song> = Vec::new();
+    for g in "Rock,Pop,Jazz,Ambient,Hip Hop,Metal,Classical,Electronic,Soul,Indie Folk,Holiday".split(",") {
+        songs.push(Song { id: songs.len() + 1, title: str_from("Song"), artist: format("{} band", [g.clone()]), album: str_new(), genre: g.clone(), year: 1995, added: 0, plays: 0, played: 0, sound: str_new() });
+    }
+    let index = Index::new(&songs);
+    let model = tunemind::ai::open(arg(1));
+    println("ready:", model.is_ready());
+    model.warm();
+    for i in 2..arg_count() {
+        let since = monotonic_ms();
+        if !model.ask(i, arg(i), &index) { return; }
+        if let Maybe::Yes(line) = model.answers.receive() { println(arg(i), "->", line.replace("\t", " / "), monotonic_ms() - since, "ms"); }
+    }
+}

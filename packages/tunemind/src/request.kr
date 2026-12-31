@@ -1,0 +1,214 @@
+//! What a request in plain words asks for: "calm 90s jazz, no vocals", "something like Bon Iver".
+//!
+//! Years, artists, exclusions and the history are exact here, by rules. How music should feel is guessed from a list of
+//! words, and better by the model of the system (`ai`), whose answer `improve` takes for that part only.
+use std::result::Maybe;
+use std::vec::Vec;
+
+enum Level { Any, Low, Middle, High }
+enum Order { Fitting, Newest, MostPlayed, LeastPlayed, Forgotten }
+
+/// `like` is an artist whose music is the example, `by` one whose music it has to be. Years are 0 when nobody asked.
+struct Plan {
+    title: String, energy: Level, tempo: Level, tone: Level,
+    genres: Vec<String>, avoid: Vec<String>, by: String, like: String,
+    from: i64, to: i64, order: Order,
+}
+
+fn nothing() -> Plan {
+    Plan { title: str_new(), energy: Level::Any, tempo: Level::Any, tone: Level::Any, genres: Vec::new(), avoid: Vec::new(),
+        by: str_new(), like: str_new(), from: 0, to: 0, order: Order::Fitting }
+}
+
+impl Plan {
+    fn is_empty(&self) -> bool {
+        is_any(&self.energy) && is_any(&self.tempo) && is_any(&self.tone) && self.genres.is_empty() && self.avoid.is_empty() &&
+            self.by == "" && self.like == "" && self.from == 0 && self.to == 0 && if let Order::Fitting = self.order { true } else { false }
+    }
+}
+
+fn is_any(x: &Level) -> bool { if let Level::Any = x { true } else { false } }
+
+/// Words, then energy, tempo and tone: `-` low, `=` middle, `+` high, `.` any.
+const FEELINGS: str = "calm relax relaxing relaxed chill chilled mellow peaceful soothing gentle soft quiet|--.
+sleep asleep sleepy sleeping bedtime lullaby meditation meditate|---
+study studying focus concentrate concentration reading read coding work working|-=.
+dinner cooking brunch breakfast coffee|-=+
+sad melancholy melancholic heartbreak lonely gloomy|---
+rain rainy night midnight evening autumn|-.-
+romantic love romance|-..
+happy cheerful joyful sunny summer|=.+
+upbeat uplifting fun|+++
+party dance dancing club|++.
+workout gym running run training exercise energetic energy pump hype|++.
+fast quick|.+.
+slow|.-.
+loud heavy hard aggressive angry intense|+..
+dark moody|..-
+bright|..+
+drive driving road trip roadtrip|+=.
+morning wake|==+";
+
+/// Words that people use, and what the genre can be called in tags.
+const KINDS: str = "rap rapping rapper|hip hop,rap
+hiphop|hip hop
+edm|electronic,dance,house,techno
+electro|electronic
+techno|techno,electronic
+house|house,electronic
+classic piano orchestra orchestral symphony|classical
+guitar|rock,guitar
+christmas xmas|christmas,holiday
+holiday|holiday,christmas
+rnb|r b,rhythm and blues
+movie film|soundtrack
+unplugged|acoustic,folk
+lofi|lo fi
+instrumental|instrumental,ambient,classical
+vocals vocal singing lyrics|vocal";
+
+fn understand(text: str, index: &Index) -> Plan {
+    let folded = text::fold(text);
+    let mut p = nothing();
+    p.title = title_of(text);
+    let mut rest = f" {folded} ";
+    // The longest names come first, so "The Band Camino" is not taken for "The Band".
+    for name in &index.names {
+        let f = text::fold(name);
+        if f.len() < 3 || !rest.contains(f" {f} ") { continue; }
+        let is_like = rest.contains(f" like {f} ") || rest.contains(f" similar to {f} ") || rest.contains(f" as {f} ");
+        // A name that is also a usual word, such as "Rain" or "Love", needs "by" or "like" before it.
+        if !is_like && !rest.contains(f" by {f} ") && !rest.contains(f" from {f} ") && is_usual(f) { continue; }
+        if is_like { p.like = name.clone(); } else { p.by = name.clone(); }
+        rest = rest.replace(f" {f} ", " ");
+        break;
+    }
+    years(&mut p, rest);
+    let words = text::words(rest);
+    let mut skips = 0;
+    for i in 0..words.len() {
+        let w = words[i];
+        let next = if i + 1 < words.len() { words[i + 1].clone() } else { str_new() };
+        if text::has("no not without except excluding avoid nothing never", w) && !(w == "never" && text::has("played heard", next)) {
+            skips = if w == "nothing" { 4 } else { 3 };
+            continue;
+        }
+        if w == "but" || w == "and" && skips < 2 { skips = 0; continue; }
+        let kinds = kinds_named(&words, i, index);
+        if skips > 0 {
+            skips -= 1;
+            if !kinds.is_empty() { for k in kinds { add(&mut p.avoid, k); } skips = 2; }
+            continue;
+        }
+        for k in kinds { add(&mut p.genres, k); }
+        feel(&mut p, w);
+    }
+    history(&mut p, f" {folded} ");
+    p
+}
+
+fn title_of(text: str) -> String {
+    let t = text.trim();
+    let cut = if t.len() > 60 { let mut n = 60; while n > 0 && t.byte(n) >= 128 && t.byte(n) < 192 { n -= 1; } t.slice(0, n) } else { str_from(t) };
+    if cut.len() > 0 && cut.byte(0) >= b'a' && cut.byte(0) <= b'z' { cut.slice(0, 1).upper() + cut.slice(1, cut.len()) } else { cut }
+}
+
+fn add(to: &mut Vec<String>, x: String) { if !to.contains(x) { to.push(x); } }
+
+fn is_usual(word: str) -> bool {
+    for line in FEELINGS.lines() { if text::has(line.split("|")[0], word) { return true; } }
+    for line in KINDS.lines() { if text::has(line.split("|")[0], word) { return true; } }
+    text::has("songs music the new old best play live", word)
+}
+
+/// The genres of the library that the words from `i` on name: "hip hop", or "rap" for one that is called so.
+fn kinds_named(words: &Vec<String>, i: i64, index: &Index) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut wanted: Vec<String> = Vec::new();
+    // "Hip hop" is one genre: neither all with "hop" are meant, nor is "hop" looked at again.
+    if i > 0 && index.is_kind(f"{words[i - 1]} {words[i]}") { return out; }
+    if i + 1 < words.len() && index.is_kind(f"{words[i]} {words[i + 1]}") { wanted.push(f"{words[i]} {words[i + 1]}"); } else { wanted.push(words[i].clone()); }
+    for line in KINDS.lines() {
+        let parts = line.split("|");
+        if text::has(parts[0], words[i]) { for k in parts[1].split(",") { wanted.push(k); } }
+    }
+    for kind in &index.kinds {
+        let f = text::fold(kind);
+        for w in &wanted { if w.len() > 2 && (f == w || text::has(f, w) && !is_feeling(w)) { add(&mut out, kind.clone()); } }
+    }
+    out
+}
+
+fn is_feeling(word: str) -> bool {
+    for line in FEELINGS.lines() { if text::has(line.split("|")[0], word) { return true; } }
+    false
+}
+
+fn feel(p: &mut Plan, word: str) {
+    for line in FEELINGS.lines() {
+        let parts = line.split("|");
+        if !text::has(parts[0], word) { continue; }
+        set(&mut p.energy, parts[1].byte(0));
+        set(&mut p.tempo, parts[1].byte(1));
+        set(&mut p.tone, parts[1].byte(2));
+        return;
+    }
+}
+
+/// The first word that says something about it counts.
+fn set(level: &mut Level, sign: u8) {
+    if !is_any(level) || sign == b'.' { return; }
+    level = if sign == b'-' { Level::Low } else if sign == b'+' { Level::High } else { Level::Middle };
+}
+
+fn years(p: &mut Plan, text: str) {
+    let named = "fifties|1950,sixties|1960,seventies|1970,eighties|1980,nineties|1990,noughties|2000".split(",");
+    for x in named { let parts = x.split("|"); if text::has(text, parts[0]) { span(p, parts[1].to_int(), parts[1].to_int() + 9); } }
+    let words = text::words(text);
+    for i in 0..words.len() {
+        let w = words[i];
+        let is_decade = w.len() > 2 && w.ends_with("s");
+        let digits = if is_decade { w.slice(0, w.len() - 1) } else { w.clone() };
+        let n = digits.try_to_int().unwrap_or(-1);
+        let mut from = 0;
+        let mut to = 0;
+        if is_decade && digits.len() == 2 && n >= 0 && n % 10 == 0 { from = if n >= 30 { 1900 + n } else { 2000 + n }; to = from + 9; }
+        else if is_decade && digits.len() == 4 && n >= 1900 && n < 2100 && n % 10 == 0 { from = n; to = n + 9; }
+        else if digits.len() == 4 && n >= 1900 && n < 2100 { from = n; to = n; }
+        if from == 0 { continue; }
+        let before = if i > 0 { words[i - 1].clone() } else { str_new() };
+        if text::has("before until till", before) { if p.to == 0 { p.to = if before == "before" { from - 1 } else { to }; } }
+        else if text::has("after since", before) { if p.from == 0 { p.from = if before == "after" { to + 1 } else { from }; } }
+        else { span(p, from, to); }
+    }
+}
+
+fn span(p: &mut Plan, from: i64, to: i64) {
+    p.from = if p.from == 0 { from } else { min(p.from, from) };
+    p.to = max(p.to, to);
+}
+
+fn history(p: &mut Plan, text: str) {
+    if text.contains(" recently added ") || text.contains(" newest ") || text.contains(" latest ") || text.contains(" just added ") { p.order = Order::Newest; }
+    else if text.contains(" most played ") || text.contains(" favourites ") || text.contains(" favorites ") || text.contains(" favourite ") || text.contains(" favorite ") { p.order = Order::MostPlayed; }
+    else if text.contains(" never played ") || text.contains(" never heard ") || text.contains(" least played ") { p.order = Order::LeastPlayed; }
+    else if text.contains(" forgotten ") || text.contains(" rediscover ") || text.contains(" not heard in ") { p.order = Order::Forgotten; }
+}
+
+/// What the model of the system said about how it should sound. Genres that the user named or excluded stay as they are,
+/// and what is no genre of this library is left out.
+struct Feeling { title: String, energy: Level, tempo: Level, tone: Level, genres: Vec<String> }
+
+fn improve(plan: &Plan, f: &Feeling) -> Plan {
+    let mut p = Plan { title: if is_name(f.title, plan.title) { f.title.clone() } else { plan.title.clone() }, energy: better(&f.energy, &plan.energy), tempo: better(&f.tempo, &plan.tempo),
+        tone: better(&f.tone, &plan.tone), genres: plan.genres.slice(0, plan.genres.len()), avoid: plan.avoid.slice(0, plan.avoid.len()), by: plan.by.clone(), like: plan.like.clone(),
+        from: plan.from, to: plan.to, order: plan.order };
+    // An artist says more about what is wanted than a guess at the genre.
+    if p.genres.is_empty() && p.by == "" && p.like == "" { for g in &f.genres { if !p.avoid.contains(g) { add(&mut p.genres, g.clone()); } } }
+    p
+}
+
+/// The model sometimes only says the request again, or one of the words for the other settings.
+fn is_name(title: str, asked: str) -> bool { let t = text::fold(title); t.len() > 2 && t != text::fold(asked) && !text::has("any low medium high none", t) }
+
+fn better(a: &Level, b: &Level) -> Level { if is_any(a) { b.clone() } else { a.clone() } }

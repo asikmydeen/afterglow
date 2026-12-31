@@ -1,0 +1,15 @@
+[package]
+name = "tunemind"
+version = "0.1.0"
+description = "Finds and mixes music on this computer: typo-tolerant search, how songs sound, and requests in plain words"
+license = "Apache-2.0"
+
+[dependencies]
+audio = "0.1.0"
+dsp = "0.1.0"
+
+[link]
+sources = ["interop/ai.c"]
+
+[link.macos]
+frameworks = ["CoreFoundation"]

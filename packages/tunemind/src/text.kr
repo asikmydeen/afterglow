@@ -1,0 +1,83 @@
+//! Texts as they are compared: small letters without accents, and single spaces.
+use std::vec::Vec;
+
+extern type Text { drop: CFRelease }
+extern fn CFStringCreateWithBytes(allocator: Ptr, bytes: Ptr, size: i64, encoding: u32, external: bool) -> Text;
+extern fn CFStringCreateMutableCopy(allocator: Ptr, most: i64, text: &Text) -> Text;
+extern fn CFStringFold(text: &Text, how: u64, locale: Ptr);
+extern fn CFStringGetCString(text: &Text, to: Ptr, room: i64, encoding: u32) -> bool;
+const UTF8: u32 = 0x08000100;
+/// Case (1), accents (128) and width (256).
+const FOLD: u64 = 385;
+
+/// Letters and digits stay, an apostrophe goes, and all else is a space: "AC/DC" is "ac dc", and "Don't" is "dont".
+fn fold(s: str) -> String {
+    let mut plain = true;
+    for i in 0..s.len() { if s.byte(i) >= 128 { plain = false; break; } }
+    if plain { return tidy(s); }
+    let bytes = s.bytes();
+    let text = CFStringCreateWithBytes(null_ptr(), buffer_ptr(bytes.buf), s.len(), UTF8, false);
+    if ptr_is_null(text as Ptr) { return tidy(s); }
+    let copy = CFStringCreateMutableCopy(null_ptr(), 0, &text);
+    CFStringFold(&copy, FOLD, null_ptr());
+    let room = s.len() * 4 + 8;
+    let to: Buffer<u8> = buffer_filled(room, 0);
+    if !CFStringGetCString(&copy, buffer_ptr(to), room, UTF8) { return tidy(s); }
+    tidy(ptr_read_str(buffer_ptr(to)))
+}
+
+fn tidy(s: str) -> String {
+    let out: Buffer<u8> = buffer_filled(s.len() + 1, 0);
+    let mut n = 0;
+    let mut i = 0;
+    while i < s.len() {
+        let b = s.byte(i);
+        // The curly apostrophe is E2 80 98 or 99, and other signs of that block separate words.
+        if b == 0xE2 && i + 2 < s.len() && s.byte(i + 1) == 0x80 {
+            if s.byte(i + 2) != 0x98 && s.byte(i + 2) != 0x99 && n > 0 && buffer_get(out, n - 1) != 32 { buffer_set(out, n, 32); n += 1; }
+            i += 3;
+            continue;
+        }
+        if b >= b'A' && b <= b'Z' { buffer_set(out, n, b + 32); n += 1; }
+        else if b >= b'a' && b <= b'z' || b >= b'0' && b <= b'9' || b >= 128 { buffer_set(out, n, b); n += 1; }
+        else if b != b'\'' && n > 0 && buffer_get(out, n - 1) != 32 { buffer_set(out, n, 32); n += 1; }
+        i += 1;
+    }
+    if n > 0 && buffer_get(out, n - 1) == 32 { n -= 1; }
+    str_from_bytes(out, n)
+}
+
+/// Of a folded text.
+fn words(folded: str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in folded.split(" ") { if w != "" { out.push(w); } }
+    out
+}
+
+/// Whether these words are in the text, one after the other. Both are folded.
+fn has(text: str, part: str) -> bool { part != "" && f" {text} ".contains(f" {part} ") }
+
+/// How many letters to add, take away, change or swap with the next one make `b` of `a`, or more than `most`.
+fn distance(a: str, b: str, most: i64) -> i64 {
+    let n = b.len();
+    if abs(a.len() - n) > most { return most + 1; }
+    let mut before: [i64; 33] = [0; 33];
+    let mut last: [i64; 33] = [0; 33];
+    let mut row: [i64; 33] = [0; 33];
+    for j in 0..n + 1 { last[j] = j; }
+    for i in 1..a.len() + 1 {
+        row[0] = i;
+        let mut least = i;
+        for j in 1..n + 1 {
+            let same = a.byte(i - 1) == b.byte(j - 1);
+            let mut d = min(min(last[j] + 1, row[j - 1] + 1), last[j - 1] + if same { 0 } else { 1 });
+            if i > 1 && j > 1 && a.byte(i - 1) == b.byte(j - 2) && a.byte(i - 2) == b.byte(j - 1) { d = min(d, before[j - 2] + 1); }
+            row[j] = d;
+            least = min(least, d);
+        }
+        if least > most { return most + 1; }
+        before = last;
+        last = row;
+    }
+    last[n]
+}
