@@ -3,6 +3,7 @@
 #import <ImageIO/ImageIO.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <complex.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -186,6 +187,7 @@ static NSDictionary *waveTags(NSURL *file) {
                 if (!memcmp(bytes + field, "INAM", 4)) key = @"title";
                 if (!memcmp(bytes + field, "IART", 4)) key = @"artist";
                 if (!memcmp(bytes + field, "IPRD", 4)) key = @"album";
+                if (!memcmp(bytes + field, "ITRK", 4) || !memcmp(bytes + field, "IPRT", 4)) key = @"track";
                 if (key && size) {
                     size_t length = strnlen((const char *)(bytes + body), size);
                     NSString *text = [[[NSString alloc] initWithBytes:bytes + body length:length encoding:NSUTF8StringEncoding] autorelease];
@@ -208,8 +210,74 @@ static NSString *infoTag(NSDictionary *info, NSString *key) {
     return [value isKindOfClass:NSString.class] ? [value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : nil;
 }
 
+// "3/12" and "03" mean 3. Anything else, such as a vinyl side "A1", is no number.
+static int64_t leadingNumber(NSString *text) {
+    long long number = 0;
+    if (![text isKindOfClass:NSString.class] || ![[NSScanner scannerWithString:text] scanLongLong:&number]) return 0;
+    return number > 0 && number < 1000000 ? number : 0;
+}
+
+static int64_t itemNumber(AVMetadataItem *item) {
+    // iTunes stores the number and the total as big-endian 16-bit integers after two reserved bytes.
+    NSData *data = item.dataValue;
+    if ([item.keySpace isEqualToString:AVMetadataKeySpaceiTunes] && data.length >= 4) {
+        const uint8_t *bytes = data.bytes;
+        return bytes[2] << 8 | bytes[3];
+    }
+    return leadingNumber(item.stringValue);
+}
+
+static bool isWave(NSString *filename) {
+    NSString *ext = filename.pathExtension.lowercaseString;
+    return [ext isEqualToString:@"wav"] || [ext isEqualToString:@"wave"];
+}
+
+typedef struct { int64_t track, disc; bool complete; } TrackNumbers;
+
+// Zero stands for a number that the file does not say. `complete` is false when the format needs ffprobe and it gave nothing.
+static TrackNumbers trackNumbers(AVURLAsset *asset, NSURL *file, NSString *filename) {
+    static NSDictionary *fields;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        fields = [@{@"itsk/trkn": @1, @"id3/trck": @1, @"id3/trk": @1, @"vorb/tracknumber": @1,
+                    @"itsk/disk": @2, @"id3/tpos": @2, @"id3/tpa": @2, @"vorb/discnumber": @2} copy];
+    });
+    TrackNumbers found = { 0, 0, true };
+    for (AVMetadataItem *item in asset.metadata) {
+        int field = [fields[item.identifier.lowercaseString ?: @""] intValue];
+        if (field == 1 && !found.track) found.track = itemNumber(item);
+        if (field == 2 && !found.disc) found.disc = itemNumber(item);
+    }
+    if (!found.track && isWave(filename)) found.track = leadingNumber(waveTags(file)[@"track"]);
+    if (!found.track && !found.disc && inputDemuxer(filename) &&
+        ![asset.availableMetadataFormats containsObject:@"org.xiph.vorbis-comment"]) {
+        NSDictionary *probe = probeCodec(filename, NULL);
+        NSDictionary *info = codecTags(probe);
+        found = (TrackNumbers){ leadingNumber(info[@"track"]), leadingNumber(info[@"disc"]), probe != nil };
+    }
+    return found;
+}
+
+// 0 fills in the track and disc numbers. 1 means that the file cannot be opened, 2 that its format needs FFmpeg and could not be read.
+int64_t afterglow_audio_numbers(const char *path, int64_t numbers[2]) {
+    @autoreleasepool {
+        struct stat st;
+        if (stat(path, &st) || !S_ISREG(st.st_mode)) return 1;
+        int descriptor = open(path, O_RDONLY | O_CLOEXEC);
+        if (descriptor < 0) return 1;
+        close(descriptor);
+        NSString *filename = [NSString stringWithUTF8String:path];
+        NSURL *file = [NSURL fileURLWithPath:filename];
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:file options:@{AVURLAssetReferenceRestrictionsKey: @(AVAssetReferenceRestrictionForbidAll)}];
+        TrackNumbers found = trackNumbers(asset, file, filename);
+        numbers[0] = found.track;
+        numbers[1] = found.disc;
+        return found.complete ? 0 : 2;
+    }
+}
+
 // Krait copies the four UTF-8 views inside this synchronous callback.
-void afterglow_audio_tags(const char *path, void (*receive)(const char *, const char *, const char *, const char *)) {
+void afterglow_audio_tags(const char *path, void (*receive)(const char *, const char *, const char *, const char *, int64_t, int64_t)) {
     @autoreleasepool {
         NSString *filename = [NSString stringWithUTF8String:path];
         NSURL *file = [NSURL fileURLWithPath:filename];
@@ -227,8 +295,7 @@ void afterglow_audio_tags(const char *path, void (*receive)(const char *, const 
             albumArtist = tagValue(comments, @"vorb/ALBUMARTIST");
             if (!albumArtist.length) albumArtist = tagValue(comments, @"vorb/ALBUM_ARTIST");
         }
-        NSString *ext = filename.pathExtension.lowercaseString;
-        if ([ext isEqualToString:@"wav"] || [ext isEqualToString:@"wave"]) {
+        if (isWave(filename)) {
             NSDictionary *info = waveTags(file);
             if (!title.length) title = info[@"title"];
             if (!artist.length) artist = info[@"artist"];
@@ -248,7 +315,9 @@ void afterglow_audio_tags(const char *path, void (*receive)(const char *, const 
             if (!album.length) album = info[@"album"];
             if (!albumArtist.length) albumArtist = info[@"album_artist"];
         }
-        receive(title.UTF8String ?: "", artist.UTF8String ?: "", album.UTF8String ?: "", albumArtist.UTF8String ?: "");
+        TrackNumbers numbers = trackNumbers(asset, file, filename);
+        receive(title.UTF8String ?: "", artist.UTF8String ?: "", album.UTF8String ?: "", albumArtist.UTF8String ?: "",
+                numbers.track, numbers.disc);
     }
 }
 
