@@ -18,3 +18,8 @@ name = "media"
 version = "0.1.0"
 registry = "https://github.com/asikmydeen/krait#registry"
 sha256 = "5ec22e9f764a91dd9844be1a56fea94563e7f3de15f39765dce494fd5d6fb128"
+
+[[package]]
+name = "tunemind"
+version = "0.1.0"
+path = "packages/tunemind"

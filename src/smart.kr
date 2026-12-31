@@ -1,0 +1,294 @@
+//! Search, mixes and how songs sound, with the package `tunemind`. The whole library is in memory here, so a search answers
+//! while one types, and nothing leaves this Mac.
+use catalog::{Detail, Track};
+use client::Endpoint;
+use player::{Model, Msg};
+use std::map::Map;
+use std::result::{Maybe, Result};
+use std::task::on_thread;
+use std::ui::Inbox;
+use std::vec::Vec;
+use tunemind::{Index, Song};
+use tunemind::request::Plan;
+
+const FOUND: i64 = 200;
+const LONG: i64 = 40;
+/// Songs that are measured at the same time. They have a low priority, so playing and the window come first.
+const WORKERS: i64 = 4;
+const DAY: i64 = 86400000;
+
+extern fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
+const UTILITY: u32 = 0x11;
+
+/// A mix in the shelf.
+struct Card { name: String, about: String, plan: Plan, tracks: Vec<Track> }
+
+struct Snapshot { index: Index, tracks: Vec<Track>, silent: Vec<Track> }
+
+struct Mind {
+    index: Index, tracks: Vec<Track>, // in the same order
+    is_ready: bool, is_loading: bool, again: bool, // the library changed while it was read
+    model: tunemind::ai::Model, is_thinking: bool,
+    plan: Plan, is_mix: bool, seed: i64, // what `m.results` came from
+    cards: Vec<Card>,
+    silent: Vec<Track>, running: i64, measured: i64, total: i64, fresh: i64,
+}
+
+fn open() -> Mind {
+    let none: Vec<Song> = Vec::new();
+    Mind { index: Index::new(&none), tracks: Vec::new(), is_ready: false, is_loading: false, again: false, model: tunemind::ai::open(""), is_thinking: false,
+        plan: tunemind::request::nothing(), is_mix: false, seed: clock_ms() / DAY, cards: Vec::new(), silent: Vec::new(), running: 0, measured: 0, total: 0, fresh: 0 }
+}
+
+/// Reads the library again, after each change of it.
+fn load(m: &mut Model, inbox: &Inbox<Msg>) {
+    if m.mind.is_loading { m.mind.again = true; return; }
+    m.mind.is_loading = true;
+    let endpoint = m.endpoint.clone();
+    inbox.send_later(async { Msg::Indexed(read(&endpoint)) });
+}
+
+fn read(e: &Endpoint) -> Result<Snapshot, String> {
+    let tracks = client::all_tracks(e)?;
+    let mut titles: Map<i64, String> = Map::new();
+    for a in client::albums(e)? { titles.insert(a.id, a.title); }
+    let mut details: Map<i64, Detail> = Map::new();
+    for d in client::details(e)? { details.insert(d.id, d); }
+    let mut songs: Vec<Song> = Vec::new();
+    let mut silent: Vec<Track> = Vec::new();
+    for t in &tracks {
+        let known = details.try_get(t.id);
+        let d = match known { Maybe::Yes(x) => x, Maybe::No => Detail { id: t.id, genre: str_new(), year: 0, added: 0, plays: 0, played: 0, features: str_new() } };
+        if !tunemind::sound::is_current(d.features) { silent.push(t.clone()); }
+        songs.push(Song { id: t.id, title: t.title.clone(), artist: t.artist.clone(), album: titles.try_get(t.album).unwrap_or(str_new()), genre: d.genre, year: d.year,
+            added: d.added, plays: d.plays, played: d.played, sound: d.features });
+    }
+    Result::Ok(Snapshot { index: Index::new(&songs), tracks: tracks, silent: silent })
+}
+
+fn indexed(m: &mut Model, result: Result<Snapshot, String>, inbox: &Inbox<Msg>) {
+    m.mind.is_loading = false;
+    if m.mind.again { m.mind.again = false; load(m, inbox); return; }
+    match result {
+        Result::Err(why) => { if m.searching { m.searching = false; m.search_error = why; } }
+        Result::Ok(s) => {
+            m.mind.index = s.index;
+            m.mind.tracks = s.tracks;
+            m.mind.silent = s.silent;
+            m.mind.measured = 0;
+            m.mind.total = m.mind.silent.len();
+            m.mind.is_ready = true;
+            deal(m);
+            if m.query != "" && !m.mind.is_mix { find(m, inbox); }
+            if m.library.kind == "mix" && m.library.tracks.is_empty() { let i = max(m.library.id - 1, 0); open_card(m, i); }
+            listen(m, inbox);
+        }
+    }
+}
+
+fn tracks_of(m: &Model, ids: &Vec<i64>) -> Vec<Track> {
+    let mut out: Vec<Track> = Vec::new();
+    for id in ids { let i = m.mind.index.place(id); if i >= 0 { out.push(m.mind.tracks[i].clone()); } }
+    out
+}
+
+fn picked(m: &Model, plan: &Plan) -> Vec<Track> { tracks_of(m, &tunemind::mix::pick(&m.mind.index, plan, LONG, m.mind.seed, clock_ms())) }
+
+/// Only mixes that this library has enough songs for.
+fn deal(m: &mut Model) {
+    let mut cards: Vec<Card> = Vec::new();
+    for r in tunemind::mix::ready(&m.mind.index) {
+        let tracks = picked(m, &r.plan);
+        if tracks.len() >= 5 { cards.push(Card { name: r.name, about: r.about, plan: r.plan, tracks: tracks }); }
+    }
+    m.mind.cards = cards;
+}
+
+/// While one types: what is in the texts, and for "calm piano for reading", which is in none, what fits.
+fn find(m: &mut Model, inbox: &Inbox<Msg>) {
+    m.mind.is_mix = false;
+    m.mind.is_thinking = false;
+    m.search_error = str_new();
+    if !m.mind.is_ready { m.searching = true; load(m, inbox); return; }
+    m.searching = false;
+    let ids = m.mind.index.search(m.query, FOUND).map(|h: &tunemind::Hit| -> i64 { h.id });
+    m.results = tracks_of(m, &ids);
+    m.mind.plan = tunemind::request::understand(m.query, &m.mind.index);
+    if m.results.is_empty() && (!m.mind.plan.is_empty() || m.query.trim().contains(" ")) { make(m, 600, inbox); }
+}
+
+/// Whether what was typed can also be meant as a request.
+fn can_make(m: &Model) -> bool { m.mind.is_ready && !m.mind.is_mix && m.query.trim() != "" && (!m.mind.plan.is_empty() || m.mind.model.is_ready()) }
+
+/// The rules answer at once. The model of the system gets a moment later, when nothing more is typed.
+fn make(m: &mut Model, wait: i64, inbox: &Inbox<Msg>) {
+    if !m.mind.is_ready || m.query.trim() == "" { return; }
+    m.mind.plan = tunemind::request::understand(m.query, &m.mind.index);
+    let plan = m.mind.plan.clone();
+    let fits = if plan.is_empty() { Vec::new() } else { picked(m, &plan) };
+    if m.mind.model.is_ready() {
+        m.mind.is_thinking = true;
+        let id = m.search_id;
+        inbox.send_later(async { sleep_ms(wait); Msg::AskModel(id) });
+    } else if fits.is_empty() { return; }
+    m.mind.is_mix = true;
+    m.results = fits;
+}
+
+fn ask(m: &mut Model, id: i64) {
+    if id != m.search_id || !m.mind.is_thinking { return; }
+    let asked = m.mind.model.ask(id, m.query, &m.mind.index);
+    m.mind.is_thinking = asked;
+}
+
+fn thought(m: &mut Model, line: str) {
+    let reply = tunemind::ai::answer(line);
+    if reply.0 != m.search_id || !m.mind.is_thinking { return; }
+    m.mind.is_thinking = false;
+    // Without an answer the songs that the rules found stay.
+    if let Result::Ok(feeling) = reply.1 {
+        let plan = tunemind::request::improve(&m.mind.plan, &feeling);
+        m.results = picked(m, &plan);
+        m.mind.plan = plan;
+    }
+}
+
+fn open_card(m: &mut Model, i: i64) {
+    m.library.kind = str_from("mix");
+    m.library.id = i + 1;
+    m.library.artist = str_new();
+    m.library.tracks = Vec::new();
+    if i < m.mind.cards.len() {
+        let tracks = queue::copy(&m.mind.cards[i].tracks);
+        let plan = m.mind.cards[i].plan.clone();
+        m.library.tracks = tracks;
+        m.mind.plan = plan;
+    }
+}
+
+/// Other songs for the same request.
+fn again(m: &mut Model) {
+    m.mind.seed += 1;
+    let plan = m.mind.plan.clone();
+    let tracks = picked(m, &plan);
+    if m.query != "" { m.results = tracks; } else if m.library.kind == "mix" {
+        let i = m.library.id - 1;
+        if i < m.mind.cards.len() { m.mind.cards[i].tracks = queue::copy(&tracks); }
+        m.library.tracks = tracks;
+    }
+}
+
+/// Measures songs in the background, a few at a time, until all are known.
+fn listen(m: &mut Model, inbox: &Inbox<Msg>) {
+    while m.mind.running < WORKERS && !m.mind.silent.is_empty() {
+        let t = m.mind.silent.pop();
+        m.mind.running += 1;
+        let id = t.id;
+        let path = t.path.clone();
+        inbox.send_later({
+            let file = path.clone();
+            let task = on_thread(|| -> String { features(file) });
+            async { Msg::Measured(id, path, task.await) }
+        });
+    }
+}
+
+/// Empty when the file is not there now, and so is tried again another time.
+fn features(path: str) -> String {
+    pthread_set_qos_class_self_np(UTILITY, 0);
+    if !is_file(path) { return str_new(); }
+    match tunemind::sound::measure(path) { Result::Ok(s) => tunemind::sound::encode(&s), Result::Err(_) => tunemind::sound::unmeasurable() }
+}
+
+fn heard(m: &mut Model, id: i64, path: String, features: String, inbox: &Inbox<Msg>) {
+    m.mind.running -= 1;
+    m.mind.measured += 1;
+    if features != "" {
+        let endpoint = m.endpoint.clone();
+        // One that was removed or changed meanwhile is refused, which is right.
+        inbox.send_later(async { client::set_features(&endpoint, id, path, features); Msg::Nothing });
+        m.mind.fresh += 1;
+    }
+    if m.mind.silent.is_empty() && m.mind.running == 0 {
+        // Songs that are not there would come again at once, so only what is new makes another round.
+        if m.mind.fresh > 0 { m.mind.fresh = 0; load(m, inbox); }
+        return;
+    }
+    listen(m, inbox);
+}
+
+/// A window with this library, of which each line is title, artist, genre, year, loudness and tempo.
+fn sample(lines: str) -> std::ui::test::Window<Model, Msg> {
+    let mut m = player::fixture(0);
+    let mut songs: Vec<Song> = Vec::new();
+    let mut tracks: Vec<Track> = Vec::new();
+    for line in lines.lines() {
+        let f = line.split("|");
+        let id = tracks.len() + 1;
+        let s = tunemind::sound::Sound { loudness: f[4].to_float(), brightness: 1000.0, beat: 0.5, tempo: f[5].to_float(), bass: 0.1 };
+        tracks.push(Track { id: id, album: 7, number: 0, disc: 0, title: f[0].clone(), artist: f[1].clone(), path: str_from("/nowhere.wav"), duration: 60000, art: 0, cover: str_new() });
+        songs.push(Song { id: id, title: f[0].clone(), artist: f[1].clone(), album: str_from("Album"), genre: f[2].clone(), year: f[3].to_int(), added: id, plays: 0, played: 0, sound: tunemind::sound::encode(&s) });
+    }
+    m.library.tracks = queue::copy(&tracks);
+    let inbox = Inbox::new<Msg>();
+    let none: Vec<Track> = Vec::new();
+    indexed(&mut m, Result::Ok(Snapshot { index: Index::new(&songs), tracks: tracks, silent: none }), &inbox);
+    player::window(m)
+}
+
+const LIBRARY: str = "Weightless|Marconi Union|Ambient|2011|-30|60
+Nocturne|Chopin|Classical|1832|-32|62
+Thunderstruck|AC/DC|Rock|1990|-7|134
+Eye of the Tiger|Survivor|Rock|1982|-8|109
+Around the World|Daft Punk|Electronic|1997|-9|121
+Teardrop|Massive Attack|Trip Hop|1998|-18|77
+Holocene|Bon Iver|Folk|2011|-22|74
+Lose Yourself|Eminem|Hip Hop|2002|-9|171
+Wonderwall|Oasis|Rock|1995|-10|87
+Airbag|Radiohead|Rock|1997|-11|88
+Smells Like Teen Spirit|Nirvana|Rock|1991|-8|117
+Glory Box|Portishead|Trip Hop|1994|-17|60";
+
+fn test_search_and_mixes_in_the_window() {
+    let mut w = sample(LIBRARY);
+    w.type_into("Search library", "nocturn");
+    assert(!w.model.searching && w.model.results.len() == 1 && w.has_text("Search results"), "it answers at once, while one types");
+    w.type_into("Search library", "thunderstrukc");
+    assert(w.model.results[0].title == "Thunderstruck", "also with a mistake");
+    w.type_into("Search library", "calm music to fall asleep");
+    assert(w.model.mind.is_mix && w.has_text("Calm music to fall asleep") && w.model.results.map(|t: &Track| -> String { t.title }).join(",").contains("Weightless"), "a mood is no text, so what fits is shown");
+    for t in &w.model.results { assert(t.title != "Thunderstruck" && t.title != "Lose Yourself", t.title.clone()); }
+    w.click("Other songs");
+    assert(w.model.mind.is_mix && !w.model.results.is_empty(), "again");
+    w.type_into("Search library", "90s rock");
+    for t in &w.model.results { assert("Thunderstruck,Wonderwall,Airbag,Smells Like Teen Spirit".split(",").contains(t.title), t.title.clone()); }
+    assert(w.model.results.len() == 4, "years and genre together");
+    w.type_into("Search library", "rock");
+    assert(!w.model.mind.is_mix && w.model.results.len() == 5, "a genre is found as a text");
+    w.click("Make a mix");
+    assert(w.model.mind.is_mix, "and can be a request");
+    w.type_into("Search library", "xqzzk");
+    assert(w.has_text("No matching tracks"), "nothing there");
+    w.click("Clear search");
+    w.click("Browse mixes");
+    assert(w.has_text("The 90s") && !w.has_text("Most played"), "only mixes that this library is enough for");
+    w.click("Open The 90s");
+    assert(w.model.library.kind == "mix" && w.model.library.tracks.len() == 7, int_to_str(w.model.library.tracks.len()));
+}
+
+fn test_the_answer_of_the_model() {
+    let mut w = sample(LIBRARY);
+    w.type_into("Search library", "music for my train to work in the 90s");
+    w.model.mind.is_thinking = true;
+    let inbox = w.inbox.clone();
+    let id = w.model.search_id;
+    player::update(&mut w.model, Msg::Thought(f"{id - 1}\tOld\tlow\tlow\tany\tClassical"), &inbox);
+    assert(w.model.mind.is_thinking, "an answer to an earlier request does not count");
+    player::update(&mut w.model, Msg::Thought(f"{id}\tTrain Tunes\tlow\tlow\tany\tTrip Hop"), &inbox);
+    w.refresh();
+    assert(w.has_text("Train Tunes") && w.model.results[0].artist != "Chopin" && w.model.results.map(|t: &Track| -> String { t.title }).join(",").contains("Teardrop"), "the feeling of the model, and the years of the request");
+    for t in &w.model.results { assert(t.title != "Weightless" && t.title != "Nocturne", t.title.clone()); }
+    w.model.mind.is_thinking = true;
+    player::update(&mut w.model, Msg::Thought(f"{id}\terror\tbusy"), &inbox);
+    assert(!w.model.results.is_empty() && !w.model.mind.is_thinking, "without an answer the songs stay");
+}

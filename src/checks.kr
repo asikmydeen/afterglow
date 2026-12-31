@@ -49,14 +49,14 @@ fn exercise_window(e: &Endpoint) -> Result<(), String> {
     w.click("Add transport to playlist");
     w.type_into("Playlist name", "Train home");
     w.click("Save playlist");
-    w.wait();
+    while w.model.busy { w.wait(); }
     assert(w.value("Playlist") == "Train home" && w.has_text("transport"), "save updates the SQLite-backed playlist");
     w.click("Remove transport from playlist");
     w.answer(true);
-    w.wait();
+    while w.model.busy { w.wait(); }
     assert(w.has_text("No tracks on this playlist"), "confirmed removal reaches the database");
     w.click("Browse albums");
-    w.wait();
+    while w.model.busy { w.wait(); }
     w.click("Mute output");
     w.click("Play");
     while w.model.pending { w.wait(); }

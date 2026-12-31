@@ -11,6 +11,9 @@ category = "music"
 # The formats of `extensions()` in src/sound.kr.
 opens = ["mp3", "m4a", "m4b", "mp4", "aac", "adts", "flac", "wav", "wave", "aif", "aiff", "aifc", "caf", "ogg", "oga", "opus", "wma", "wv", "ape", "mp2", "ac3", "au", "snd"]
 
+# Apple's on-device model for requests in plain words. build-app.sh makes it; without it all else works.
+resources = ["resources/ai"]
+
 [app.macos]
 minimum = "14.0"
 
@@ -28,3 +31,4 @@ styles = ["src/app.css", "src/stage.css"]
 audio = "0.1.0"
 dsp = "0.1.0"
 media = "0.1.0"
+tunemind = "packages/tunemind"
