@@ -129,6 +129,8 @@ fn exercise_browsing(e: &Endpoint) -> Result<(), String> {
     w.answer(true);
     while w.model.busy { w.wait(); }
     assert(w.model.library.kind == "song" && w.model.library.tracks.len() == 4 && file_exists("tests/formats/native/05.flac"), "it left the library, not the disk");
+    w.open_files(&"/tmp/library.sqlite3".split("|"));
+    assert(!w.model.busy && w.model.error == "", "other files are not imported");
     w.open_files(&spectrum.split("|"));
     while w.model.busy || !w.model.playing { w.wait(); }
     assert(w.model.queue[w.model.at].path == spectrum, "a file that was opened with Afterglow plays");

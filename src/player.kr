@@ -266,7 +266,9 @@ fn handle(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
             inbox.send_later(async { Msg::Ready(album_removed_page(&endpoint, id)) });
         }
         Msg::Dropped(paths) => { if !m.busy && m.editor == "" { import(m, paths, false, inbox); } }
-        Msg::Opened(paths) => {
+        Msg::Opened(what) => {
+            // macOS also hands over the arguments of the command line, such as the path after --db.
+            let paths = what.filter(|path: &String| -> bool { sound::supported_extension(std::path::extension(path).to_lower()) || is_dir(path) });
             // The system can hand over files while something else is going on.
             if m.busy || m.editor != "" { inbox.send_later(async { sleep_ms(250); Msg::Opened(paths) }); }
             else { import(m, paths, true, inbox); }
