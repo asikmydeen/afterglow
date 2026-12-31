@@ -118,7 +118,7 @@ static NSDictionary *probeCodec(NSString *file, NSError **error) {
     NSString *json = [scratch stringByAppendingPathComponent:@"probe.json"];
     [NSFileManager.defaultManager createFileAtPath:json contents:nil attributes:nil];
     NSFileHandle *dest = [NSFileHandle fileHandleForWritingAtPath:json];
-    NSArray *args = [input arrayByAddingObjectsFromArray:@[@"-show_entries", @"format=duration:format_tags=title,artist,album,album_artist,albumartist,WM/AlbumArtist,track,tracknumber,disc,discnumber:stream=index,codec_type,codec_name,duration:stream_tags=title,artist,album,album_artist,track,tracknumber,disc,discnumber:stream_disposition=attached_pic", @"-of", @"json"]];
+    NSArray *args = [input arrayByAddingObjectsFromArray:@[@"-show_entries", @"format=duration:format_tags=title,artist,album,album_artist,albumartist,WM/AlbumArtist,track,tracknumber,disc,discnumber,genre,date,year,WM/Year,compilation,WM/IsCompilation:stream=index,codec_type,codec_name,duration:stream_tags=title,artist,album,album_artist,albumartist,track,tracknumber,disc,discnumber,genre,date,year,compilation:stream_disposition=attached_pic", @"-of", @"json"]];
     NSDictionary *info = nil;
     if (dest && runCodec(probe, args, dest, 30, nil, error)) {
         [dest closeFile];
@@ -155,6 +155,8 @@ static NSDictionary *codecTags(NSDictionary *info) {
             if ([key isEqual:@"albumartist"] || [key isEqual:@"wm/albumartist"]) key = @"album_artist";
             if ([key isEqual:@"tracknumber"]) key = @"track";
             if ([key isEqual:@"discnumber"]) key = @"disc";
+            if ([key isEqual:@"year"] || [key isEqual:@"wm/year"]) key = @"date";
+            if ([key isEqual:@"wm/iscompilation"]) key = @"compilation";
             NSString *value = [tags[raw] isKindOfClass:NSString.class] ? [tags[raw] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : nil;
             if (value.length && !result[key]) result[key] = value;
         }

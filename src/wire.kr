@@ -1,5 +1,5 @@
 // One record per line. Percent encoding keeps tabs, newlines and percent signs in names and paths.
-use catalog::{Album, Artist, Playlist, Track};
+use catalog::{Album, Artist, Detail, Playlist, Track};
 use std::result::Result;
 use std::vec::Vec;
 
@@ -31,6 +31,11 @@ fn track(t: &Track) -> String {
 }
 
 fn artist(a: &Artist) -> String { format("{}\t{}", [std::http::encode(a.name), int_to_str(a.count)]) }
+
+fn detail(d: &Detail) -> String {
+    format("{}\t{}\t{}\t{}\t{}\t{}\t{}", [int_to_str(d.id), std::http::encode(d.genre), int_to_str(d.year), int_to_str(d.added),
+        int_to_str(d.plays), int_to_str(d.played), std::http::encode(d.features)])
+}
 
 fn number(s: str) -> Result<i64, String> {
     s.try_to_int().ok_or(str_from("Invalid number in a service response."))
@@ -79,6 +84,29 @@ fn artists(body: str) -> Result<Vec<Artist>, String> {
         out.push(Artist { name: std::http::decode(f[0]), count: number(f[1])? });
     }
     Result::Ok(out)
+}
+
+fn details(body: str) -> Result<Vec<Detail>, String> {
+    let mut out: Vec<Detail> = Vec::new();
+    for line in body.lines() {
+        let f = line.split("\t");
+        if f.len() != 7 { return Result::Err(str_from("Invalid detail record.")); }
+        out.push(Detail { id: number(f[0])?, genre: std::http::decode(f[1]), year: number(f[2])?, added: number(f[3])?,
+            plays: number(f[4])?, played: number(f[5])?, features: std::http::decode(f[6]) });
+    }
+    Result::Ok(out)
+}
+
+fn test_detail_wire_roundtrip() {
+    let d = Detail { id: 3, genre: str_from("R&B\t/ Soul 100%"), year: 1999, added: 1790000000123, plays: 4, played: 1790000000999, features: str_from("a=1 b=%09~") };
+    let mut body = detail(&d);
+    str_push(body, "\n");
+    str_push(body, detail(&Detail { id: 4, genre: str_new(), year: 0, added: 0, plays: 0, played: 0, features: str_new() }));
+    let both = details(body).unwrap();
+    assert(both.len() == 2 && both[0].id == 3 && both[0].genre == d.genre && both[0].year == 1999 && both[0].added == d.added && both[0].plays == 4 &&
+        both[0].played == d.played && both[0].features == d.features, "all fields");
+    assert(both[1].id == 4 && both[1].genre == "" && both[1].features == "", "empty fields at the end stay");
+    assert(details("").unwrap().is_empty() && details("1\tx").is_err() && details("1\tx\ty\t0\t0\t0\t").is_err(), "malformed records are refused");
 }
 
 fn test_track_numbers_and_artists_wire_roundtrip() {

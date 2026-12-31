@@ -4,8 +4,8 @@ use std::vec::Vec;
 
 struct Endpoint { url: String, token: String }
 struct FolderImport { album: i64, imported: i64, existing: i64, skipped: i64 }
-/// `updated` tracks have a number now, and `unchanged` files say none. Both are done. `missing` files cannot be opened,
-/// and `unreadable` ones need FFmpeg; the next rescan tries these again.
+/// Files that are new to a rescan or have changed were read: `updated` ones changed something in the library, `unchanged` ones did not.
+/// `missing` files cannot be opened, and `unreadable` ones need FFmpeg or are damaged; the next rescan tries these again.
 struct Rescan { updated: i64, unchanged: i64, missing: i64, unreadable: i64 }
 
 fn request(endpoint: &Endpoint, method: str, path: str, body: str) -> Result<std::http::Reply, String> {
@@ -63,8 +63,8 @@ fn remove_album(e: &Endpoint, id: i64) -> Result<(), String> {
     Result::Ok(())
 }
 
-/// Reads track and disc numbers for tracks imported before the library had them. Each request handles some files,
-/// so an interrupted rescan keeps its progress and the next one goes on from there.
+/// Looks for files that have changed since the library read them, or that an earlier release imported, and takes over their tags and albums.
+/// Each request handles some files, so an interrupted rescan keeps its progress and the next one goes on from there.
 fn rescan(e: &Endpoint) -> Result<Rescan, String> {
     let mut total = Rescan { updated: 0, unchanged: 0, missing: 0, unreadable: 0 };
     let mut after = 0;
@@ -144,6 +144,7 @@ fn import_report(body: str) -> Result<FolderImport,String> {
 fn import_selection(e: &Endpoint, paths: &Vec<String>) -> Result<FolderImport,String> {
     let mut total = FolderImport { album: 0, imported: 0, existing: 0, skipped: 0 };
     let mut first_error = str_new();
+    let mut last = 0;
     for path in paths {
         let body = format("path={}", [std::http::encode(path)]);
         let reply = request(e, "POST", "/import?report=1", body)?;
@@ -157,10 +158,14 @@ fn import_selection(e: &Endpoint, paths: &Vec<String>) -> Result<FolderImport,St
         total.imported += report.imported;
         total.existing += report.existing;
         total.skipped += report.skipped;
+        last = report.album;
     }
     if total.album == 0 {
         return Result::Err(if first_error == "" { str_from("No playable music found in this selection") } else { first_error });
     }
+    // A later file can have shown that the first one belongs to another album.
+    let first = total.album;
+    if last != first && !albums(e)?.any(|a: &Album| -> bool { a.id == first }) { total.album = last; }
     Result::Ok(total)
 }
 

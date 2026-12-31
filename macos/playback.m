@@ -187,6 +187,8 @@ static NSDictionary *waveTags(NSURL *file) {
                 if (!memcmp(bytes + field, "IART", 4)) key = @"artist";
                 if (!memcmp(bytes + field, "IPRD", 4)) key = @"album";
                 if (!memcmp(bytes + field, "ITRK", 4) || !memcmp(bytes + field, "IPRT", 4)) key = @"track";
+                if (!memcmp(bytes + field, "IGNR", 4)) key = @"genre";
+                if (!memcmp(bytes + field, "ICRD", 4)) key = @"date";
                 if (key && size) {
                     size_t length = strnlen((const char *)(bytes + body), size);
                     NSString *text = [[[NSString alloc] initWithBytes:bytes + body length:length encoding:NSUTF8StringEncoding] autorelease];
@@ -231,34 +233,65 @@ static bool isWave(NSString *filename) {
     return [ext isEqualToString:@"wav"] || [ext isEqualToString:@"wave"];
 }
 
-typedef struct { int64_t track, disc; bool complete; } TrackNumbers;
+// The first four digits in a row: "2003-05-01" and "05/01/2003" mean 2003.
+static int64_t yearOf(NSString *text) {
+    if (![text isKindOfClass:NSString.class]) return 0;
+    int64_t year = 0;
+    int digits = 0;
+    for (NSUInteger i = 0; i < text.length && digits < 4; i++) {
+        unichar c = [text characterAtIndex:i];
+        bool digit = c >= '0' && c <= '9';
+        year = digit ? year * 10 + c - '0' : 0;
+        digits = digit ? digits + 1 : 0;
+    }
+    return digits == 4 ? year : 0;
+}
 
-// Zero stands for a number that the file does not say. `complete` is false when the format needs ffprobe and it gave nothing.
-static TrackNumbers trackNumbers(AVURLAsset *asset, NSURL *file, NSString *filename) {
+static bool isYes(NSString *text) {
+    if (![text isKindOfClass:NSString.class]) return false;
+    return leadingNumber(text) > 0 || [text caseInsensitiveCompare:@"true"] == NSOrderedSame || [text caseInsensitiveCompare:@"yes"] == NSOrderedSame;
+}
+
+static bool itemIsYes(AVMetadataItem *item) {
+    NSData *data = item.dataValue;
+    return item.stringValue ? isYes(item.stringValue) : data.length == 1 && *(const uint8_t *)data.bytes != 0;
+}
+
+// A crafted tag can have many megabytes, and then no list of the library fits into a reply any more.
+static NSString *shortTag(NSString *text) {
+    return text.length <= 1024 ? text : [text substringToIndex:[text rangeOfComposedCharacterSequenceAtIndex:1024].location];
+}
+
+typedef void (*TagReceiver)(const char *title, const char *artist, const char *album, const char *albumArtist, const char *genre,
+                            int64_t track, int64_t disc, int64_t year, bool compilation);
+
+// Core Audio normalizes the common Vorbis fields. These are the ones that it leaves out, and those of the other containers.
+// A TXXX frame, which FFmpeg writes for a compilation, has its name in the attributes.
+static NSString *tagField(AVMetadataItem *item) {
     static NSDictionary *fields;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        fields = [@{@"itsk/trkn": @1, @"id3/trck": @1, @"id3/trk": @1, @"vorb/tracknumber": @1,
-                    @"itsk/disk": @2, @"id3/tpos": @2, @"id3/tpa": @2, @"vorb/discnumber": @2} copy];
+        fields = [@{@"itsk/trkn": @"track", @"id3/trck": @"track", @"id3/trk": @"track", @"vorb/tracknumber": @"track",
+                    @"itsk/disk": @"disc", @"id3/tpos": @"disc", @"id3/tpa": @"disc", @"vorb/discnumber": @"disc",
+                    @"itsk/aart": @"albumArtist", @"id3/tpe2": @"albumArtist", @"id3/tp2": @"albumArtist", @"vorb/albumartist": @"albumArtist",
+                    @"vorb/album_artist": @"albumArtist", @"vorb/album%20artist": @"albumArtist",
+                    @"itsk/%a9gen": @"genre", @"id3/tcon": @"genre", @"id3/tco": @"genre", @"vorb/genre": @"genre",
+                    @"itsk/%a9day": @"date", @"id3/tdrc": @"date", @"id3/tyer": @"date", @"id3/tye": @"date", @"vorb/date": @"date", @"vorb/year": @"date",
+                    @"id3/tdrl": @"released", @"itsk/cpil": @"compilation", @"id3/tcmp": @"compilation", @"id3/tcp": @"compilation",
+                    @"vorb/compilation": @"compilation"} copy];
     });
-    TrackNumbers found = { 0, 0, true };
-    for (AVMetadataItem *item in asset.metadata) {
-        int field = [fields[item.identifier.lowercaseString ?: @""] intValue];
-        if (field == 1 && !found.track) found.track = itemNumber(item);
-        if (field == 2 && !found.disc) found.disc = itemNumber(item);
+    NSString *name = item.identifier.lowercaseString ?: @"";
+    if ([name isEqualToString:@"id3/txxx"] || [name isEqualToString:@"id3/txx"]) {
+        id info = item.extraAttributes[AVMetadataExtraAttributeInfoKey];
+        return [info isKindOfClass:NSString.class] && [@[@"compilation", @"tcmp"] containsObject:[info lowercaseString]] ? @"compilation" : nil;
     }
-    if (!found.track && isWave(filename)) found.track = leadingNumber(waveTags(file)[@"track"]);
-    if (!found.track && !found.disc && inputDemuxer(filename) &&
-        ![asset.availableMetadataFormats containsObject:@"org.xiph.vorbis-comment"]) {
-        NSDictionary *probe = probeCodec(filename, NULL);
-        NSDictionary *info = codecTags(probe);
-        found = (TrackNumbers){ leadingNumber(info[@"track"]), leadingNumber(info[@"disc"]), probe != nil };
-    }
-    return found;
+    return fields[name];
 }
 
-// 0 fills in the track and disc numbers. 1 means that the file cannot be opened, 2 that its format needs FFmpeg and could not be read.
-int64_t afterglow_audio_numbers(const char *path, int64_t numbers[2]) {
+// Krait copies the UTF-8 views inside this synchronous callback, which gets "" and 0 for what the file does not say.
+// Returns 0, or 1 without a call when no file can be opened, or 2 when its format needs FFmpeg and that could not read it.
+// Safe to call from several threads.
+int64_t afterglow_audio_tags(const char *path, TagReceiver receive) {
     @autoreleasepool {
         struct stat st;
         if (stat(path, &st) || !S_ISREG(st.st_mode)) return 1;
@@ -268,62 +301,73 @@ int64_t afterglow_audio_numbers(const char *path, int64_t numbers[2]) {
         NSString *filename = [NSString stringWithUTF8String:path];
         NSURL *file = [NSURL fileURLWithPath:filename];
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:file options:@{AVURLAssetReferenceRestrictionsKey: @(AVAssetReferenceRestrictionForbidAll)}];
-        TrackNumbers found = trackNumbers(asset, file, filename);
-        numbers[0] = found.track;
-        numbers[1] = found.disc;
-        return found.complete ? 0 : 2;
-    }
-}
-
-// A crafted tag can have many megabytes, and then no list of the library fits into a reply any more.
-static NSString *shortTag(NSString *text) {
-    return text.length <= 1024 ? text : [text substringToIndex:[text rangeOfComposedCharacterSequenceAtIndex:1024].location];
-}
-
-// Krait copies the four UTF-8 views inside this synchronous callback.
-void afterglow_audio_tags(const char *path, void (*receive)(const char *, const char *, const char *, const char *, int64_t, int64_t)) {
-    @autoreleasepool {
-        NSString *filename = [NSString stringWithUTF8String:path];
-        NSURL *file = [NSURL fileURLWithPath:filename];
-        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:file options:@{AVURLAssetReferenceRestrictionsKey: @(AVAssetReferenceRestrictionForbidAll)}];
         NSArray<AVMetadataItem *> *common = asset.commonMetadata;
         NSString *title = tagValue(common, AVMetadataCommonIdentifierTitle);
         NSString *artist = tagValue(common, AVMetadataCommonIdentifierArtist);
         NSString *album = tagValue(common, AVMetadataCommonIdentifierAlbumName);
-        NSArray<AVMetadataItem *> *all = asset.metadata;
-        NSString *albumArtist = tagValue(all, AVMetadataIdentifieriTunesMetadataAlbumArtist);
-        if (!albumArtist.length) albumArtist = tagValue(all, AVMetadataIdentifierID3MetadataBand);
-        // Core Audio normalizes Vorbis artist and album, but omits album artist.
-        if (!albumArtist.length && [asset.availableMetadataFormats containsObject:@"org.xiph.vorbis-comment"]) {
-            NSArray *comments = [asset metadataForFormat:@"org.xiph.vorbis-comment"];
-            albumArtist = tagValue(comments, @"vorb/ALBUMARTIST");
-            if (!albumArtist.length) albumArtist = tagValue(comments, @"vorb/ALBUM_ARTIST");
+        NSString *albumArtist = nil, *genre = nil;
+        int64_t track = 0, disc = 0, year = 0, released = 0;
+        bool compilation = false;
+        for (AVMetadataItem *item in asset.metadata) {
+            NSString *field = tagField(item);
+            if (!field) continue;
+            NSString *text = [item.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if ([field isEqual:@"track"] && !track) track = itemNumber(item);
+            else if ([field isEqual:@"disc"] && !disc) disc = itemNumber(item);
+            else if ([field isEqual:@"albumArtist"] && !albumArtist.length) albumArtist = text;
+            else if ([field isEqual:@"genre"] && !genre.length) genre = text;
+            else if ([field isEqual:@"date"] && !year) year = yearOf(text);
+            else if ([field isEqual:@"released"] && !released) released = yearOf(text);
+            else if ([field isEqual:@"compilation"] && itemIsYes(item)) compilation = true;
         }
+        if (!year) year = released;
         if (isWave(filename)) {
             NSDictionary *info = waveTags(file);
             if (!title.length) title = info[@"title"];
             if (!artist.length) artist = info[@"artist"];
             if (!album.length) album = info[@"album"];
+            if (!genre.length) genre = info[@"genre"];
+            if (!track) track = leadingNumber(info[@"track"]);
+            if (!year) year = yearOf(info[@"date"]);
         }
-        if (!title.length || !artist.length || !album.length || !albumArtist.length) {
+        if (!title.length || !artist.length || !album.length || !albumArtist.length || !genre.length || !year) {
             NSDictionary *info = audioFileProperty(file, kAudioFilePropertyInfoDictionary);
             if (!title.length) title = infoTag(info, @"title");
             if (!artist.length) artist = infoTag(info, @"artist");
             if (!album.length) album = infoTag(info, @"album");
             if (!albumArtist.length) albumArtist = infoTag(info, @"album artist") ?: infoTag(info, @"albumartist") ?: infoTag(info, @"album_artist");
+            if (!genre.length) genre = infoTag(info, @"genre"); // also the numbered genres of iTunes
+            if (!year) year = yearOf(info[@"year"]) ?: yearOf(info[@"recorded date"]);
         }
-        if (inputDemuxer(filename) && (!title.length || !artist.length || !album.length || !albumArtist.length)) {
-            NSDictionary *info = codecTags(probeCodec(filename, NULL));
+        bool complete = true;
+        if (inputDemuxer(filename) && ![asset.availableMetadataFormats containsObject:@"org.xiph.vorbis-comment"]) {
+            NSDictionary *probe = probeCodec(filename, NULL);
+            NSDictionary *info = codecTags(probe);
+            complete = probe != nil;
             if (!title.length) title = info[@"title"];
             if (!artist.length) artist = info[@"artist"];
             if (!album.length) album = info[@"album"];
             if (!albumArtist.length) albumArtist = info[@"album_artist"];
+            if (!genre.length) genre = info[@"genre"];
+            if (!track) track = leadingNumber(info[@"track"]);
+            if (!disc) disc = leadingNumber(info[@"disc"]);
+            if (!year) year = yearOf(info[@"date"]);
+            if (isYes(info[@"compilation"])) compilation = true;
         }
-        TrackNumbers numbers = trackNumbers(asset, file, filename);
-        title = shortTag(title); artist = shortTag(artist); album = shortTag(album); albumArtist = shortTag(albumArtist);
-        receive(title.UTF8String ?: "", artist.UTF8String ?: "", album.UTF8String ?: "", albumArtist.UTF8String ?: "",
-                numbers.track, numbers.disc);
+        if (!complete) return 2;
+        receive(shortTag(title).UTF8String ?: "", shortTag(artist).UTF8String ?: "", shortTag(album).UTF8String ?: "",
+                shortTag(albumArtist).UTF8String ?: "", shortTag(genre).UTF8String ?: "", track, disc, year, compilation);
+        return 0;
     }
+}
+
+// The modification time in nanoseconds and the size of a file. False when there is none.
+bool afterglow_file_stamp(const char *path, int64_t stamp[2]) {
+    struct stat st;
+    if (stat(path, &st) || !S_ISREG(st.st_mode)) return false;
+    stamp[0] = (int64_t)st.st_mtimespec.tv_sec * 1000000000 + st.st_mtimespec.tv_nsec;
+    stamp[1] = st.st_size;
+    return true;
 }
 
 // Decoding for playback. Only the track that is heard and the one after it are wanted; a decoder
