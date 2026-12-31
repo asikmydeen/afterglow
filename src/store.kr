@@ -1,6 +1,6 @@
 //! Local music library. Prepared statements release their SQLite handle when their Krait scope ends.
 use catalog::{Album, Artist, Detail, Playlist, Track};
-use std::result::Result;
+use std::result::{Maybe, Result};
 use std::vec::Vec;
 
 extern type Statement { drop: sqlite3_finalize }
@@ -159,6 +159,11 @@ CREATE INDEX albums_by_title_key ON albums(title_key);
 CREATE TABLE playlist_files(path TEXT PRIMARY KEY NOT NULL, playlist INTEGER NOT NULL UNIQUE REFERENCES playlists(id) ON DELETE CASCADE);
 INSERT INTO library_migrations(name) VALUES('describe_tracks_v1');";
 
+// The words of a recording, and where they came from: `lrc` beside its file, `tags` inside it, or `lrclib` over the network.
+// `tried` is when the network last had nothing, so that it is not asked again at once.
+const LYRICS: str = "CREATE TABLE lyrics(track INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE, synced TEXT NOT NULL, plain TEXT NOT NULL, source TEXT NOT NULL, tried INTEGER NOT NULL);
+INSERT INTO library_migrations(name) VALUES('lyrics_v1');";
+
 /// SQLite cannot compare names as Afterglow does. Of several albums that are the same now, the first gets the identity;
 /// a rescan moves the tracks of the others there.
 fn identify_albums(db: Ptr) -> Result<(), String> {
@@ -198,6 +203,7 @@ fn migrate_library(db: Ptr) -> Result<(),String> {
     migrate(db, "number_tracks_v1", NUMBER_TRACKS)?;
     migrate(db, "shorten_tags_v1", SHORTEN_TAGS)?;
     migrate(db, "describe_tracks_v1", DESCRIBE_TRACKS)?;
+    migrate(db, "lyrics_v1", LYRICS)?;
     identify_albums(db)?;
     commit(db)
 }
@@ -1215,6 +1221,38 @@ fn set_features(db: Ptr, id: i64, path: str, features: str) -> Result<(), String
     Result::Ok(())
 }
 
+/// The track with this ID, or `Maybe::No` when it is gone.
+fn track_with_id(db: Ptr, id: i64) -> Result<Maybe<Track>, String> {
+    let q = prepare(db, track_query("tracks t", "WHERE t.id=?"))?;
+    bind_int(db, &q, 1, id)?;
+    let mut found = track_rows(db, &q)?;
+    if found.is_empty() { return Result::Ok(Maybe::No); }
+    Result::Ok(Maybe::Yes(found[0].clone()))
+}
+
+/// What is kept about the words of a track.
+struct Lyrics { synced: String, plain: String, source: String, tried: i64 }
+
+/// What is kept about the words of a track, or `Maybe::No` when nothing is.
+fn lyrics(db: Ptr, track: i64) -> Result<Maybe<Lyrics>, String> {
+    let q = prepare(db, "SELECT synced,plain,source,tried FROM lyrics WHERE track=?")?;
+    bind_int(db, &q, 1, track)?;
+    if !next_row(db, &q)? { return Result::Ok(Maybe::No); }
+    Result::Ok(Maybe::Yes(Lyrics { synced: column_text(db, &q, 0)?, plain: column_text(db, &q, 1)?, source: column_text(db, &q, 2)?,
+                              tried: sqlite3_column_int64(&q, 3) }))
+}
+
+/// Keeps what was found, or that there was nothing to be found for now.
+fn save_lyrics(db: Ptr, track: i64, found: &Lyrics) -> Result<(), String> {
+    let q = prepare(db, "INSERT OR REPLACE INTO lyrics(track,synced,plain,source,tried) VALUES(?,?,?,?,?)")?;
+    bind_int(db, &q, 1, track)?;
+    bind_text(db, &q, 2, found.synced)?;
+    bind_text(db, &q, 3, found.plain)?;
+    bind_text(db, &q, 4, found.source)?;
+    bind_int(db, &q, 5, found.tried)?;
+    finish(db, &q)
+}
+
 /// A new playlist with these tracks in this order, or none at all. A repeated track is on it once.
 fn save_playlist(db: Ptr, title: str, tracks: &Vec<i64>) -> Result<i64, String> {
     let mut id = 0;
@@ -1542,7 +1580,7 @@ fn test_number_migration_keeps_an_existing_library() {
         assert(mine.len() == 2 && mine[0].id == 9 && mine[1].id == 4, "the playlist keeps its members and their order");
         assert(folder_album(db, "/Music/Folder", "Folder", "Local files").unwrap() == 5, "the folder keeps its album");
         assert(unread(db) == 3, "every earlier import awaits a rescan");
-        assert(count_rows(db, "SELECT count(*) FROM library_migrations") == 5, "each migration ran once");
+        assert(count_rows(db, "SELECT count(*) FROM library_migrations") == 6, "each migration ran once");
         close(db);
     }
     let db = open(path).unwrap();

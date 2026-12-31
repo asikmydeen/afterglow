@@ -1,6 +1,6 @@
 // The loopback API serves one local music library.
 use std::http::{Request, Response, Server};
-use std::result::Result;
+use std::result::{Maybe, Result};
 use std::vec::Vec;
 
 fn problem(code: i64, message: str) -> Response {
@@ -135,18 +135,23 @@ fn fill_cover(db: Ptr, path: str, album: i64) -> Result<(), String> {
     store::set_cover(db, album, cover, true)
 }
 
-fn import_one(db: Ptr, path: str) -> Result<Imported,ImportError> {
+fn import_one(db: Ptr, path: str, progress: &std::task::Shared<Progress>) -> Result<Imported,ImportError> {
     let library = |e: String| -> ImportError { ImportError::Library(e) };
     let existing = store::imported_album(db, path).map_err(library)?;
     let imported = if existing > 0 { Imported { album: existing, added: false } } else {
-        let song = prepare_song(path).map_err(|e: String| -> ImportError { ImportError::Unplayable(e) })?;
+        let song = match prepare_song(path) {
+            Result::Ok(prepared) => prepared,
+            // Nothing can play it, so it is behind the import as well.
+            Result::Err(e) => { stepped(progress, false, true); return Result::Err(ImportError::Unplayable(e)); }
+        };
         save_song(db, path, &song).map_err(library)?
     };
+    stepped(progress, imported.added, false);
     fill_cover(db, path, imported.album).map_err(library)?;
     Result::Ok(imported)
 }
 
-fn import_file(db: Ptr, path: str, report: bool) -> Response {
+fn import_file(db: Ptr, path: str, report: bool, progress: &std::task::Shared<Progress>) -> Response {
     if !text_ok(path) || !path.starts_with("/") || path.starts_with("//") || (!report && path.ends_with("/")) {
         return problem(400, "Choose a local file or folder by its absolute path");
     }
@@ -155,12 +160,13 @@ fn import_file(db: Ptr, path: str, report: bool) -> Response {
     let known = match store::imported_album(db, path) { Result::Ok(id) => id, Result::Err(e) => { return failure(e); } };
     let file = if known > 0 { str_from(path) } else {
         let absolute = match desktop::absolute(path) { Result::Ok(p) => p, Result::Err(e) => { return problem(422, e); } };
-        if report && is_dir(absolute) { return import_tree(db, absolute); }
-        if report && sound::is_playlist(absolute) { return import_playlist(db, absolute); }
+        if report && is_dir(absolute) { return import_tree(db, absolute, progress); }
+        if report && sound::is_playlist(absolute) { return import_playlist(db, absolute, progress); }
         if !is_file(absolute) { return problem(422, "Choose a playable audio file"); }
         absolute
     };
-    match import_one(db, file) {
+    expect(progress, 1);
+    match import_one(db, file, progress) {
         Result::Ok(song) => {
             let status = if song.added { 201 } else { 200 };
             if !report { return Response::text(int_to_str(song.album)).with_status(status); }
@@ -178,7 +184,7 @@ extern fn CFURLEnumeratorGetNextURL(entries: &FolderObject, entry: &mut Ptr, err
 extern fn CFURLGetFileSystemRepresentation(url: Ptr, absolute: bool, path: Ptr, size: i64) -> bool;
 extern fn readlink(path: CStr, result: Ptr, size: i64) -> i64;
 
-struct Folder { songs: Vec<String>, playlists: Vec<String>, covers: Vec<String>, directories: Vec<String>, skipped: i64 }
+struct Folder { path: String, songs: Vec<String>, playlists: Vec<String>, covers: Vec<String>, directories: Vec<String>, skipped: i64 }
 struct FolderCover { directory: String, images: Vec<String> }
 
 fn cover_name(name: str) -> bool {
@@ -198,7 +204,7 @@ fn read_folder(path: str) -> Result<Folder,String> {
     if ptr_is_null(url as Ptr) { return Result::Err(str_from("Cannot open this folder")); }
     let entries = CFURLEnumeratorCreateForDirectoryURL(null_ptr(), &url, 2, null_ptr()); // Skip invisible entries; no recursion.
     if ptr_is_null(entries as Ptr) { return Result::Err(str_from("Cannot read this folder")); }
-    let mut found = Folder { songs: Vec::new(), playlists: Vec::new(), covers: Vec::new(), directories: Vec::new(), skipped: 0 };
+    let mut found = Folder { path: str_from(path), songs: Vec::new(), playlists: Vec::new(), covers: Vec::new(), directories: Vec::new(), skipped: 0 };
     let buffer: Buffer<u8> = buffer_filled(4096, 0);
     let link: Buffer<u8> = buffer_filled(1, 0);
     loop {
@@ -235,17 +241,47 @@ fn folder_contents(path: str) -> Result<Folder,String> {
     result
 }
 
-fn import_folder(db: Ptr, raw: str) -> Response {
+fn import_folder(db: Ptr, raw: str, progress: &std::task::Shared<Progress>) -> Response {
     if !text_ok(raw) || !raw.starts_with("/") || raw.starts_with("//") {
         return problem(400, "Choose a local folder by its absolute path");
     }
     let root = match desktop::absolute(raw) { Result::Ok(path) => path, Result::Err(e) => { return problem(422, e); } };
-    import_tree(db, root)
+    import_tree(db, root, progress)
 }
 
 fn import_report(result: &client::FolderImport) -> Response {
     Response::text(format("{}\t{}\t{}\t{}", [int_to_str(result.album), int_to_str(result.imported),
         int_to_str(result.existing), int_to_str(result.skipped)]))
+}
+
+/// What an import has done so far. The window reads it while the import runs, to say how far it is.
+/// `total` counts the recordings and playlist entries that are coming, `done` those behind it.
+struct Progress { total: i64, done: i64, imported: i64, existing: i64, skipped: i64, started: i64 }
+
+fn new_progress() -> Progress { Progress { total: 0, done: 0, imported: 0, existing: 0, skipped: 0, started: 0 } }
+
+/// `n` recordings more are coming. The clock starts with the first.
+fn expect(progress: &std::task::Shared<Progress>, n: i64) {
+    let mut record = progress.get();
+    record.total += n;
+    if record.started == 0 { record.started = clock_ms(); }
+    progress.set(record);
+}
+
+/// One recording is behind the import: added, already in the library, or left out.
+fn stepped(progress: &std::task::Shared<Progress>, added: bool, skipped: bool) {
+    let mut record = progress.get();
+    record.done += 1;
+    if skipped { record.skipped += 1; } else if added { record.imported += 1; } else { record.existing += 1; }
+    progress.set(record);
+}
+
+fn progress_reply(progress: &std::task::Shared<Progress>) -> Response {
+    let record = progress.get();
+    // The service and the window agree on one clock: how long it has been going is said here.
+    let elapsed = if record.started == 0 { 0 } else { clock_ms() - record.started };
+    Response::text(format("{}\t{}\t{}\t{}\t{}\t{}", [int_to_str(record.total), int_to_str(record.done), int_to_str(record.imported),
+        int_to_str(record.existing), int_to_str(record.skipped), int_to_str(elapsed)]))
 }
 
 /// What one import has done so far. `seen` has the paths that are counted, and `failed` those that nothing can play:
@@ -271,35 +307,47 @@ fn tally_reply(db: Ptr, tally: &Tally, nothing: str) -> Response {
     import_report(&report)
 }
 
-fn import_tree(db: Ptr, root: str) -> Response {
+fn import_tree(db: Ptr, root: str, progress: &std::task::Shared<Progress>) -> Response {
+    // Every folder is listed before any recording is read. Listing is quick, and so the import knows from the start
+    // how many recordings are coming. The folders come in the order the stack gives them, as they are read below.
     let mut pending: Vec<String> = Vec::new();
     pending.push(str_from(root));
+    let mut folders: Vec<Folder> = Vec::new();
+    let mut unreadable = 0;
+    while !pending.is_empty() {
+        let path = pending.pop();
+        match folder_contents(path) {
+            Result::Ok(f) => {
+                let mut i = f.directories.len();
+                while i > 0 { i -= 1; pending.push(f.directories[i].clone()); }
+                folders.push(f);
+            }
+            Result::Err(e) => { if path == root { return problem(422, e); } unreadable += 1; }
+        }
+    }
+    let mut coming: i64 = 0;
+    for f in &folders { coming += f.songs.len() as i64; }
+    expect(progress, coming);
     let mut sidecars: Vec<FolderCover> = Vec::new();
     let mut playlists: Vec<String> = Vec::new();
     let mut tally = new_tally();
-    while !pending.is_empty() {
-        let path = pending.pop();
-        let folder = match folder_contents(path) {
-            Result::Ok(f) => f,
-            Result::Err(e) => { if path == root { return problem(422, e); } tally.report.skipped += 1; continue; }
-        };
+    tally.report.skipped += unreadable;
+    for folder in &folders {
         tally.report.skipped += folder.skipped;
         for file in &folder.songs {
-            match import_one(db, file) {
+            match import_one(db, file, progress) {
                 Result::Ok(song) => { count(&mut tally, file, song.added); }
                 Result::Err(error) => {
                     match error { ImportError::Unplayable(_) => { tally.failed.insert(file, true); tally.report.skipped += 1; }, ImportError::Library(e) => { return failure(e); } }
                 }
             }
         }
-        if !folder.songs.is_empty() && !folder.covers.is_empty() { sidecars.push(FolderCover { directory: path, images: folder.covers }); }
+        if !folder.songs.is_empty() && !folder.covers.is_empty() { sidecars.push(FolderCover { directory: folder.path.clone(), images: folder.covers.clone() }); }
         playlists.extend(&folder.playlists);
-        let mut i = folder.directories.len();
-        while i > 0 { i -= 1; pending.push(folder.directories[i].clone()); }
     }
     // After the folders, so that a playlist finds their recordings in the library.
     for file in playlists {
-        match read_playlist(db, file, &mut tally) {
+        match read_playlist(db, file, &mut tally, progress) {
             Result::Ok(_) => {}
             Result::Err(error) => { match error { ImportError::Unplayable(_) => { tally.report.skipped += 1; }, ImportError::Library(e) => { return failure(e); } } }
         }
@@ -375,7 +423,7 @@ fn playlist_entries(file: str) -> Result<Entries, String> {
 }
 
 /// Imports what a playlist file lists, and makes or updates its playlist when any of it is there.
-fn read_playlist(db: Ptr, file: str, tally: &mut Tally) -> Result<(), ImportError> {
+fn read_playlist(db: Ptr, file: str, tally: &mut Tally, progress: &std::task::Shared<Progress>) -> Result<(), ImportError> {
     let library = |e: String| -> ImportError { ImportError::Library(e) };
     let source = str_from(file);
     let entries = std::task::on_thread(|| -> Result<Entries, String> { playlist_entries(source) }).await
@@ -387,7 +435,8 @@ fn read_playlist(db: Ptr, file: str, tally: &mut Tally) -> Result<(), ImportErro
         if i % 64 == 63 { std::task::pause(); }
         if store::track_at(db, path).map_err(library)? > 0 { count(tally, path, false); found.push(path); continue; }
         if !sound::supported_extension(std::path::extension(path).to_lower()) || tally.failed.contains(path) || !is_file(path) { skipped += 1; continue; }
-        match import_one(db, path) {
+        expect(progress, 1);
+        match import_one(db, path, progress) {
             Result::Ok(song) => { count(tally, path, song.added); found.push(path); }
             Result::Err(error) => { match error { ImportError::Unplayable(_) => { tally.failed.insert(path, true); skipped += 1; }, ImportError::Library(e) => { return Result::Err(ImportError::Library(e)); } } }
         }
@@ -402,9 +451,9 @@ fn read_playlist(db: Ptr, file: str, tally: &mut Tally) -> Result<(), ImportErro
     store::save_playlist_file(db, file, if title == "" { str_from("Playlist") } else { str_from(title) }, &tracks).map_err(library)
 }
 
-fn import_playlist(db: Ptr, file: str) -> Response {
+fn import_playlist(db: Ptr, file: str, progress: &std::task::Shared<Progress>) -> Response {
     let mut tally = new_tally();
-    match read_playlist(db, file, &mut tally) {
+    match read_playlist(db, file, &mut tally, progress) {
         Result::Ok(_) => tally_reply(db, &tally, "No recording of this playlist is on this Mac"),
         Result::Err(error) => match error { ImportError::Unplayable(e) => problem(422, e), ImportError::Library(e) => failure(e) },
     }
@@ -552,8 +601,63 @@ fn features_ok(text: str) -> bool {
     true
 }
 
-fn library(db: Ptr, path: str, r: &Request) -> Response {
+/// The words of a track, with where they came from and whether there are none.
+fn lyrics_line(found: &store::Lyrics, missing: bool) -> String {
+    format("{}\t{}\t{}\t{}", [std::http::encode(found.synced), std::http::encode(found.plain), found.source.clone(), str_from(if missing { "1" } else { "0" })])
+}
+
+/// The words of a recording: the file beside it, then what is inside it, then LRCLIB when the window allows the network.
+/// What is found is kept with the track. Reading what is inside and asking the network take time, and run apart, so that
+/// the window is served meanwhile.
+fn words(db: Ptr, id: i64, online: bool) -> Result<String, String> {
+    let known = store::track_with_id(db, id)?;
+    let track = match known { Maybe::Yes(t) => t, Maybe::No => return Result::Err(str_from("Track not found")) };
+    let kept = store::lyrics(db, id)?;
+    if let Maybe::Yes(found) = &kept { if found.synced != "" || found.plain != "" { return Result::Ok(lyrics_line(&found, false)); } }
+    let mut found = store::Lyrics { synced: str_new(), plain: str_new(), source: str_new(), tried: 0 };
+    // What is inside takes a moment, and so is read apart from the service; the file beside the recording is read here.
+    let beside = lyrics::sidecar(track.path);
+    let inside = if beside != "" { str_new() } else {
+        let path = track.path.clone();
+        std::task::on_thread(|| -> String { sound::embedded_lyrics(path) }).await
+    };
+    let from_beside = beside != "";
+    let text = if from_beside { beside } else { inside };
+    if text != "" {
+        if lyrics::parse_lrc(text.clone()).is_empty() { found.plain = text.clone(); } else { found.synced = text.clone(); }
+        found.source = str_from(if from_beside { "lrc" } else { "tags" });
+    }
+    if found.synced == "" && found.plain == "" {
+        // The network is asked again after a week, and only when the window allows it.
+        let tried = match kept { Maybe::Yes(old) => old.tried, Maybe::No => 0 };
+        if !online || clock_ms() - tried < lyrics::WEEK { return Result::Ok(lyrics_line(&found, true)); }
+        let title = track.title.clone();
+        let artist = track.artist.clone();
+        let seconds = track.duration;
+        let asked = std::task::on_thread(|| -> Result<Maybe<(String, String)>, String> { lyrics::fetch(title, artist, seconds) }).await;
+        match asked {
+            Result::Ok(Maybe::Yes(answer)) => { found.synced = answer.0; found.plain = answer.1; found.source = str_from("lrclib"); }
+            Result::Ok(Maybe::No) => { found.tried = clock_ms(); }
+            // Not reached now: nothing is kept, and the next time asks again.
+            Result::Err(_) => return Result::Ok(lyrics_line(&found, true)),
+        }
+    }
+    store::save_lyrics(db, id, &found)?;
+    Result::Ok(lyrics_line(&found, found.synced == "" && found.plain == ""))
+}
+
+fn library(db: Ptr, path: str, r: &Request, progress: &std::task::Shared<Progress>) -> Response {
     match path {
+        "/progress" => {
+            if r.is_method("POST") {
+                let mut record = new_progress();
+                record.started = clock_ms();
+                progress.set(record);
+                return Response::status(204);
+            }
+            if !r.is_method("GET") { return method("GET, POST"); }
+            return progress_reply(progress);
+        }
         "/albums" => {
             if !r.is_method("GET") { return method("GET"); }
             reply(albums(db))
@@ -601,6 +705,12 @@ fn library(db: Ptr, path: str, r: &Request) -> Response {
         "/artists" => {
             if !r.is_method("GET") { return method("GET"); }
             reply(artists(db))
+        }
+        "/lyrics" => {
+            if !r.is_method("GET") { return method("GET"); }
+            let id = query_id(r, "id");
+            if id <= 0 { return problem(400, "Provide a positive track ID"); }
+            reply(words(db, id, r.query("online").unwrap_or(str_new()) == "1"))
         }
         "/details" => {
             if !r.is_method("GET") { return method("GET"); }
@@ -657,11 +767,11 @@ fn library(db: Ptr, path: str, r: &Request) -> Response {
         }
         "/import-folder" => {
             if !r.is_method("POST") { return method("POST"); }
-            import_folder(db, r.form("path").unwrap_or(str_new()))
+            import_folder(db, r.form("path").unwrap_or(str_new()), progress)
         }
         "/import" => {
             if !r.is_method("POST") { return method("POST"); }
-            import_file(db, r.form("path").unwrap_or(str_new()), r.query("report").unwrap_or(str_new()) == "1")
+            import_file(db, r.form("path").unwrap_or(str_new()), r.query("report").unwrap_or(str_new()) == "1", progress)
         }
         _ => problem(404, "Route not found"),
     }
@@ -669,9 +779,12 @@ fn library(db: Ptr, path: str, r: &Request) -> Response {
 
 fn server(db: Ptr, token: str) -> Server {
     let auth = format("Bearer {}", [str_from(token)]);
+    // Every request has the same progress, as each attends to the same import.
+    let progress = std::task::Shared::new(new_progress());
+    let shared = progress.clone();
     Server::new("127.0.0.1:0", |r: &Request| -> Response {
         if r.header("Authorization").unwrap_or(str_new()) != auth { return problem(401, "Authorization required"); }
-        library(db, r.path(), r)
+        library(db, r.path(), r, &shared)
     })
 }
 

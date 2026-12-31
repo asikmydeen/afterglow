@@ -4,6 +4,8 @@ use std::vec::Vec;
 
 struct Endpoint { url: String, token: String }
 struct FolderImport { album: i64, imported: i64, existing: i64, skipped: i64 }
+/// What an import has done so far. `total` and `done` count recordings and playlist entries; `elapsed` is in milliseconds.
+struct ImportProgress { total: i64, done: i64, imported: i64, existing: i64, skipped: i64, elapsed: i64 }
 /// Files that are new to a rescan or have changed were read: `updated` ones changed something in the library, `unchanged` ones did not.
 /// `missing` files cannot be opened, and `unreadable` ones need FFmpeg or are damaged; the next rescan tries these again.
 struct Rescan { updated: i64, unchanged: i64, missing: i64, unreadable: i64 }
@@ -85,6 +87,13 @@ fn rescan(e: &Endpoint) -> Result<Rescan, String> {
 /// Genre, year and history of every track, in the order of their IDs.
 fn details(e: &Endpoint) -> Result<Vec<Detail>, String> { wire::details(call(e, "GET", "/details", "")?) }
 
+/// The words of a track as the service keeps them: beside its file, inside it, and over the network when `online`.
+fn lyrics(e: &Endpoint, id: i64, online: bool) -> Result<lyrics::Record, String> {
+    let fields = call(e, "GET", format("/lyrics?id={}&online={}", [int_to_str(id), str_from(if online { "1" } else { "0" })]), "")?.split("\t");
+    if fields.len() != 4 { return Result::Err(str_from("Invalid lyrics record")); }
+    Result::Ok(lyrics::Record { synced: std::http::decode(fields[0]), plain: std::http::decode(fields[1]), source: fields[2], missing: fields[3] == "1" })
+}
+
 /// Counts one more time that a track was played, now.
 fn mark_played(e: &Endpoint, id: i64) -> Result<(), String> {
     call(e, "POST", format("/played?id={}", [int_to_str(id)]), "")?;
@@ -162,9 +171,21 @@ fn import_report(body: str) -> Result<FolderImport,String> {
         existing: wire::number(fields[2])?, skipped: wire::number(fields[3])? })
 }
 
+/// How far the import is while it runs. The window asks this every half second.
+fn import_progress(e: &Endpoint) -> Result<ImportProgress, String> {
+    let fields = call(e, "GET", "/progress", "")?.split("\t");
+    if fields.len() != 6 { return Result::Err(str_from("Invalid import progress")); }
+    Result::Ok(ImportProgress { total: wire::number(fields[0])?, done: wire::number(fields[1])?, imported: wire::number(fields[2])?,
+        existing: wire::number(fields[3])?, skipped: wire::number(fields[4])?, elapsed: wire::number(fields[5])? })
+}
+
+/// Counts the next import from zero. A failure is no reason to stop the import: the window then only says that it is importing.
+fn restart_progress(e: &Endpoint) { call(e, "POST", "/progress", ""); }
+
 // A bad selection does not prevent importing valid siblings. A service or database
 // failure still reaches the window, and previously committed tracks survive a retry.
 fn import_selection(e: &Endpoint, paths: &Vec<String>) -> Result<FolderImport,String> {
+    restart_progress(e);
     let mut total = FolderImport { album: 0, imported: 0, existing: 0, skipped: 0 };
     let mut first_error = str_new();
     let mut last = 0;

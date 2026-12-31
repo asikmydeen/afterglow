@@ -6,7 +6,7 @@ Afterglow is a local macOS music player built with Krait 0.5.0. Your library sta
 
 ## Your library
 
-Choose **Import** (⌘O), then select files, folders, or a mix of both. You can also drop them on the window, or open a recording with Afterglow from Finder to import and play it. Afterglow searches every selected folder and its subfolders for music. It skips hidden entries, symlinks encountered inside folders, and unreadable recordings. The import summary shows how many recordings were added, already in the library, or skipped. Afterglow references the original files, so leave them in place. Re-importing a folder picks up new recordings without duplicating existing ones.
+Choose **Import** (⌘O), then select files, folders, or a mix of both. You can also drop them on the window, or open a recording with Afterglow from Finder to import and play it. Afterglow searches every selected folder and its subfolders for music. It skips hidden entries, symlinks encountered inside folders, and unreadable recordings. While it reads the recordings, the status line says how many have come, how fast, and how long the rest takes; the import summary shows how many recordings were added, already in the library, or skipped. Afterglow references the original files, so leave them in place. Re-importing a folder picks up new recordings without duplicating existing ones.
 
 MP3, AAC, M4A (AAC or Apple Lossless), M4B, audio MP4, WAV, AIFF, FLAC, CAF, Ogg Vorbis and Opus are supported. Afterglow uses the Mac’s native decoder where available. For WMA, WavPack, Monkey’s Audio (APE), and Ogg files the native decoder cannot play, it can use a local installation of FFmpeg with ffprobe. Homebrew’s `ffmpeg` package supplies both. These formats are decoded to temporary audio for playback.
 
@@ -24,11 +24,13 @@ Choose **Playlists** or **New playlist** (⌘N). The **+** on a track adds it to
 
 Or say what you want to hear: “calm music for reading”, “90s rock, no metal”, “something like Bon Iver”. Afterglow picks songs that fit from your whole library. Years, artists and exclusions are taken literally. On macOS 26 with Apple Intelligence, Apple’s on-device model judges the mood and the genres. It reads only your request and the names of your genres, and nothing leaves your Mac. **Save** keeps the result as a playlist.
 
-**Mixes** has ready ones, such as Calm, Energetic, The 90s and Most Played. To know how your songs sound, Afterglow listens to them once in the background after an import.
+**Mixes** has ready ones, such as Calm, Energetic, The 90s and Most Played. To know how your songs sound, Afterglow listens to them once in the background after an import, and the status line says how far it is and how long the rest takes.
 
 ## Playing music
 
-**Turntable** (⌘1) shows the active album sleeve and spinning record in perspective. **Spectrum** (⌘2) displays twelve frequency bands measured from the current recording. The levels follow the playhead even with the output muted. The system’s Reduce Motion preference makes the visualizer static.
+**Turntable** (⌘1) shows the active album sleeve and spinning record in perspective. **Spectrum** (⌘2) displays twelve frequency bands measured from the current recording. The levels follow the playhead even with the output muted. The system’s Reduce Motion preference makes the visualizer static. **Lyrics** (⌘3) shows the words of the song with the line being sung in the middle. The words come from a `.lrc` file beside the recording, from the file itself, or from [LRCLIB](https://lrclib.net), which is asked once per song and keeps no record. Words with times follow the playhead; others are shown to read at your own pace. **Look Up Lyrics Online** in the Playback menu turns the network off, and Afterglow remembers that.
+
+When more than one device can play, a menu at the lower right names the one that does, as AirPods or a HomePod, and sends the sound to another. The track goes on where it was, the choice is remembered, and a device that goes away gives the sound back to the one of the system.
 
 Tracks follow each other without a gap. Drag the position slider to seek, or use the ±10 s buttons. A recording that cannot be played is named above the player and left out.
 

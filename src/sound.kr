@@ -70,6 +70,17 @@ fn tags(path: str) -> Tags {
 }
 
 extern fn afterglow_playlist_text(path: CStr, limit: i64, receive: fn(Ptr, Ptr));
+extern fn afterglow_lyrics(path: CStr, receive: fn(Ptr));
+
+/// The words a file carries inside it, with their times when it has them, and "" when it has none.
+fn embedded_lyrics(path: str) -> String {
+    let mut words = str_new();
+    {
+        let out = &mut words;
+        afterglow_lyrics(cstr_from(path), |found: Ptr| { out = str_from(ptr_read_str(found)); });
+    }
+    words
+}
 
 /// The text of a playlist file of at most `limit` bytes, in whatever encoding it has.
 fn playlist_text(path: str, limit: i64) -> Result<String, String> {

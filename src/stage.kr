@@ -1,11 +1,15 @@
-use player::Msg;
+use player::{Msg, Stage};
 use std::ui::Ui;
 
 fn level(bands: &[i64; 12], i: i64) -> i64 {
     min(100, max(0, bands[i]))
 }
 
-fn view(title: str, artist: str, cover: str, art: i64, state: str, playing: bool, spectrum: bool, bands: &[i64; 12]) -> Ui<Msg> {
+fn view(title: str, artist: str, cover: str, art: i64, state: str, playing: bool, stage: &Stage, bands: &[i64; 12], words: &lyrics::Words, elapsed: i64) -> Ui<Msg> {
+    let spectrum = match stage { Stage::Spectrum => true, _ => false };
+    let lyrics = match stage { Stage::Lyrics => true, _ => false };
+    let turntable = match stage { Stage::Turntable => true, _ => false };
+    let name = match stage { Stage::Spectrum => "Spectrum", Stage::Lyrics => "Lyrics", Stage::Turntable => "Turntable" };
     ui {
         row(label = "Listening stage", class = match art {
             1 => "ag-stage ag-soft",
@@ -22,15 +26,18 @@ fn view(title: str, artist: str, cover: str, art: i64, state: str, playing: bool
                 }
                 text(title, class = "ag-title", line_clamp = 2)
                 if artist != "" { text(artist, class = "ag-artist", line_clamp = 1) }
-                row(label = if spectrum { "Visualizer mode, Spectrum selected" } else { "Visualizer mode, Turntable selected" }, class = "ag-modes") {
-                    button(label = "Turntable", on_click = Msg::StageMode(false), class = if spectrum { "ag-mode" } else { "ag-mode ag-selected" }) {
+                row(label = format("Visualizer mode, {} selected", [str_from(name)]), class = "ag-modes") {
+                    button(label = "Turntable", on_click = Msg::StageMode(Stage::Turntable), class = if turntable { "ag-mode ag-selected" } else { "ag-mode" }) {
                         row(class = "ag-mode-face") { column(class = "ag-disc-icon") { column(class = "ag-disc-hole") {} } text("Turntable") }
                     }
-                    button(label = "Spectrum", on_click = Msg::StageMode(true), class = if spectrum { "ag-mode ag-selected" } else { "ag-mode" }) {
+                    button(label = "Spectrum", on_click = Msg::StageMode(Stage::Spectrum), class = if spectrum { "ag-mode ag-selected" } else { "ag-mode" }) {
                         row(class = "ag-mode-face") {
                             row(class = "ag-meter-icon") { column(class = "ag-tick short-tick") {} column(class = "ag-tick tall-tick") {} column(class = "ag-tick middle-tick") {} }
                             text("Spectrum")
                         }
+                    }
+                    button(label = "Lyrics", on_click = Msg::StageMode(Stage::Lyrics), class = if lyrics { "ag-mode ag-selected" } else { "ag-mode" }) {
+                        row(class = "ag-mode-face") { text("Lyrics") }
                     }
                 }
             }
@@ -38,7 +45,7 @@ fn view(title: str, artist: str, cover: str, art: i64, state: str, playing: bool
                 if spectrum {
                     spectrum_scene(playing, bands)
                 } else {
-                    turntable_scene(cover, art, playing, bands)
+                    if lyrics { lyrics::scene(words, elapsed) } else { turntable_scene(cover, art, playing, bands) }
                 }
             }
         }

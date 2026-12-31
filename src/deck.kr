@@ -2,7 +2,7 @@
 //! and queue edits only ever change what comes next, and tracks still follow without a gap.
 use audio::Event;
 use catalog::Track;
-use player::{Model, Msg, Repeat};
+use player::{Model, Msg, Repeat, Stage};
 use std::result::{Maybe, Result};
 use std::task::on_thread;
 use std::ui::Inbox;
@@ -29,9 +29,15 @@ fn open() -> Deck {
         ended: false, wanted: false, failed: Vec::new(), copies: Vec::new(), tickets: 0, is_counted: false, listened: 0, last: 0 }
 }
 
-fn connect(m: &Model, inbox: &Inbox<Msg>) {
+fn connect(m: &mut Model, inbox: &Inbox<Msg>) {
     inbox.send_later_all(m.deck.player.events(), |e: Event| -> Msg { Msg::Sound(e) });
+    // The device of the last time, when it is there; else the one of the system.
+    if m.output != "" && m.deck.player.set_output(m.output.clone()).is_err() { m.output = str_new(); }
+    devices(m);
 }
+
+/// The devices that sound can come out of now, with the one that plays marked.
+fn devices(m: &mut Model) { m.outputs = m.deck.player.outputs(); }
 
 /// The place `by` steps away, for the buttons.
 fn adjacent(m: &Model, by: i64) -> i64 {
@@ -123,6 +129,7 @@ fn start(m: &mut Model, index: i64, from: i64, inbox: &Inbox<Msg>) {
     m.deck.handed = Vec::new();
     tidy(m, -1);
     announce(m);
+    lyrics::load(m, inbox);
     // It goes on where it was left, and was counted then.
     if from >= min(30000, m.duration / 2) { m.deck.is_counted = true; }
     let path = m.queue[index].path.clone();
@@ -207,7 +214,7 @@ fn arm(m: &mut Model, inbox: &Inbox<Msg>) {
 }
 
 /// The player went on by itself. The queue may have changed since it was handed this track.
-fn advance(m: &mut Model, number: i64) -> bool {
+fn advance(m: &mut Model, number: i64, inbox: &Inbox<Msg>) -> bool {
     let mut id = 0;
     for pair in m.deck.handed { if pair.0 == number { id = pair.1; } }
     if id == 0 { return false; }
@@ -220,6 +227,7 @@ fn advance(m: &mut Model, number: i64) -> bool {
             m.deck.next = 0;
             m.elapsed = 0;
             announce(m);
+            lyrics::load(m, inbox);
             return true;
         }
     }
@@ -229,7 +237,7 @@ fn advance(m: &mut Model, number: i64) -> bool {
 fn heard(m: &mut Model, e: Event, inbox: &Inbox<Msg>) {
     match e {
         Event::Started(n) => {
-            if n != m.deck.now && !advance(m, n) {
+            if n != m.deck.now && !advance(m, n, inbox) {
                 // It was taken from the queue just as it began.
                 if m.deck.wanted && m.deck.handed.position(|pair: &(i64, i64)| -> bool { pair.0 == n }).is_yes() { go_on(m, inbox); }
                 return;
@@ -258,7 +266,7 @@ fn heard(m: &mut Model, e: Event, inbox: &Inbox<Msg>) {
                 if next >= 0 { failed(m, next, why, inbox); }
             }
         }
-        Event::Device(_) => {}
+        Event::Device(_) => { devices(m); }
     }
 }
 
@@ -344,7 +352,7 @@ fn playing(m: &mut Model, inbox: &Inbox<Msg>) {
 /// The spectrum moves with the sound, and nothing runs while it is quiet.
 fn later(m: &Model, inbox: &Inbox<Msg>) {
     let generation = m.generation;
-    let wait = if m.spectrum { 33 } else { 80 };
+    let wait = if let Stage::Spectrum = m.stage { 33 } else { 80 };
     inbox.send_later(async { sleep_ms(wait); Msg::Tick(generation) });
 }
 

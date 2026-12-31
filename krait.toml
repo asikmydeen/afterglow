@@ -28,7 +28,7 @@ sources = ["macos/playback.m"]
 styles = ["src/app.css", "src/stage.css"]
 
 [dependencies]
-audio = "0.1.1"
+audio = "0.1.2"
 dsp = "0.1.0"
 media = "0.1.0"
 tunemind = "packages/tunemind"

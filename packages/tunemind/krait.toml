@@ -5,7 +5,7 @@ description = "Finds and mixes music on this computer: typo-tolerant search, how
 license = "Apache-2.0"
 
 [dependencies]
-audio = "0.1.1"
+audio = "0.1.2"
 dsp = "0.1.0"
 
 [link]

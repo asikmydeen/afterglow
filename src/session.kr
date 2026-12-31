@@ -1,6 +1,6 @@
 //! What Afterglow remembers from one start to the next: the queue, the place in it, and how it plays.
 use catalog::Track;
-use player::{Model, Repeat};
+use player::{Model, Repeat, Stage};
 use std::map::Map;
 use std::result::{Maybe, Result};
 use std::settings::Settings;
@@ -29,7 +29,9 @@ fn write(s: &mut Settings, m: &Model) {
     s.set_int("elapsed", m.elapsed);
     s.set_int("volume", if m.volume > 0 { m.volume } else { m.previous_volume });
     s.set("repeat", match m.repeat { Repeat::Off => "off", Repeat::All => "all", Repeat::One => "one" });
-    s.set_bool("spectrum", m.spectrum);
+    s.set("stage", match m.stage { Stage::Turntable => "turntable", Stage::Spectrum => "spectrum", Stage::Lyrics => "lyrics" });
+    s.set_bool("lyrics_online", m.online);
+    s.set("output", m.output);
 }
 
 /// Tracks that are no longer in the library are left out. Nothing plays until the user wants it.
@@ -37,7 +39,13 @@ fn restore(m: &mut Model, s: &Settings, tracks: &Vec<Track>) {
     let volume = s.get_int("volume").unwrap_or(m.volume);
     deck::volume(m, volume);
     m.previous_volume = m.volume;
-    m.spectrum = s.get_bool("spectrum").unwrap_or(false);
+    // The first release only said whether the spectrum was shown.
+    m.stage = match s.get("stage").unwrap_or(str_new()) {
+        "lyrics" => Stage::Lyrics, "spectrum" => Stage::Spectrum, "turntable" => Stage::Turntable,
+        _ => if s.get_bool("spectrum").unwrap_or(false) { Stage::Spectrum } else { Stage::Turntable },
+    };
+    m.online = s.get_bool("lyrics_online").unwrap_or(true);
+    m.output = s.get("output").unwrap_or(str_new());
     m.repeat = match s.get("repeat").unwrap_or(str_new()) { "all" => Repeat::All, "one" => Repeat::One, _ => Repeat::Off };
     let mut places: Map<i64, i64> = Map::new();
     for i in 0..tracks.len() { places.insert(tracks[i].id, i); }

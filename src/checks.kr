@@ -40,7 +40,7 @@ fn exercise_window(e: &Endpoint) -> Result<(), String> {
     assert(w.has_text("Your music library") && w.has_text("No tracks yet") && !w.spoken().contains("Album artwork"), "the empty window has no title or artwork from a recording");
     w.click("Import");
     while w.model.busy { w.wait(); }
-    assert(w.value("Album") == "audio" && w.model.library.tracks.len() == 1 && w.model.library.tracks[0].path == audio_path, "Import keeps the selected recording and its containing album");
+    assert(player::collection_title(&w.model.library) == "audio" && w.model.library.tracks.len() == 1 && w.model.library.tracks[0].path == audio_path, "Import keeps the selected recording and its containing album");
     assert(w.has_text("1 imported · 0 already in library · 0 skipped") && w.has_text("transport") && !w.spoken().contains("Album artwork"), "the summary and generic sleeve describe the import");
     w.choose_menu("File/Import");
     while w.model.busy { w.wait(); }
@@ -50,7 +50,7 @@ fn exercise_window(e: &Endpoint) -> Result<(), String> {
     w.type_into("Playlist name", "Train home");
     w.click("Save playlist");
     while w.model.busy { w.wait(); }
-    assert(w.value("Playlist") == "Train home" && w.has_text("transport"), "save updates the SQLite-backed playlist");
+    assert(player::collection_title(&w.model.library) == "Train home" && w.has_text("transport"), "save updates the SQLite-backed playlist");
     w.click("Remove transport from playlist");
     w.answer(true);
     while w.model.busy { w.wait(); }
@@ -80,8 +80,8 @@ fn exercise_library_controls(e: &Endpoint) -> Result<(), String> {
     while w.model.searching { w.wait(); }
     assert(w.model.results.len() == 1 && w.has_text("spectrum") && w.has_text("Search results"), "search reaches an imported recording");
     w.click("Clear search");
-    assert(w.has_text("transport") && w.value("Album") == "audio", "clearing search restores the selected album");
-    w.click("Change album artwork");
+    assert(w.has_text("transport") && player::collection_title(&w.model.library) == "audio", "clearing search restores the selected album");
+    w.choose_menu("Library/Change Album Artwork");
     assert(w.question() == "Choose album artwork", "the cover action opens a native image picker");
     w.answer(false);
     assert(!w.model.busy, "canceling the cover selection keeps browsing available");
@@ -89,16 +89,16 @@ fn exercise_library_controls(e: &Endpoint) -> Result<(), String> {
     w.type_into("Playlist name", "Evening set");
     w.click("Save playlist");
     while w.model.busy { w.wait(); }
-    w.click("Rename playlist");
+    w.choose_menu("Library/Rename Playlist");
     assert(w.value("Playlist name") == "Evening set", "the editor starts with the current name");
     w.type_into("Playlist name", "Night set");
     w.click("Save playlist");
     while w.model.busy { w.wait(); }
-    assert(w.value("Playlist") == "Night set", "renaming updates the selected playlist");
-    w.click("Delete playlist");
+    assert(player::collection_title(&w.model.library) == "Night set", "renaming updates the selected playlist");
+    w.choose_menu("Library/Delete Playlist");
     w.answer(false);
-    assert(w.value("Playlist") == "Night set", "canceling deletion preserves the playlist");
-    w.click("Delete playlist");
+    assert(player::collection_title(&w.model.library) == "Night set", "canceling deletion preserves the playlist");
+    w.choose_menu("Library/Delete Playlist");
     w.answer(true);
     while w.model.busy { w.wait(); }
     assert(client::playlists(e)?.is_empty(), "confirmed removal reached SQLite");
@@ -116,6 +116,8 @@ fn exercise_browsing(e: &Endpoint) -> Result<(), String> {
     w.drop_on("No tracks yet", &desktop::absolute("tests/formats/native")?.split("|"));
     while w.model.busy { w.wait(); }
     assert(w.has_text("5 imported · 0 already in library · 0 skipped"), "a dropped folder is imported");
+    let counted = client::import_progress(e)?;
+    assert(counted.total == 5 && counted.done == 5 && counted.imported == 5 && counted.elapsed >= 0, "the whole folder was counted, before the first recording was read");
     w.click("Browse artists");
     while w.model.busy { w.wait(); }
     w.click("Open Afterglow test");
@@ -144,6 +146,40 @@ fn exercise_browsing(e: &Endpoint) -> Result<(), String> {
 }
 
 fn test_browsing_drops_and_removal() { with_database(":memory:", exercise_browsing).unwrap(); }
+
+fn test_import_progress_is_live() {
+    let template = "/tmp/afterglow-ui-progress-XXXXXX";
+    let bytes: Buffer<u8> = buffer_filled(template.len() + 1, 0);
+    for i in 0..template.len() { buffer_set(bytes, i, template.byte(i)); }
+    let created = sound::mkdtemp(buffer_ptr(bytes));
+    assert(!ptr_is_null(created), "create a private test folder");
+    let folder = desktop::absolute(ptr_read_str(created)).unwrap();
+    let recording = file_read("tests/audio/spectrum.wav");
+    for i in 0..200 { assert(file_write(std::path::join(folder, format("song {}.wav", [int_to_str(i)])), recording.clone()), "copy a recording into the folder"); }
+    let chosen = folder.clone();
+    let result = with_database(":memory:", |e: &Endpoint| -> Result<(), String> {
+        let mut w = player::window(player::start(e, client::albums(e)?, client::playlists(e)?));
+        w.drop_on("No tracks yet", &chosen.split("|"));
+        // Asks at once, and keeps asking, as the timer of the window does.
+        let mut seen = false;
+        while w.model.busy {
+            let inbox = w.inbox.clone();
+            let id = w.model.import_id;
+            player::update(&mut w.model, Msg::Poll(id), &inbox);
+            w.wait();
+            if w.model.notice.contains(" of 200") { seen = true; }
+        }
+        assert(seen, "while the recordings are read, the window says how many of them are done");
+        assert(w.has_text("200 imported · 0 already in library · 0 skipped"), "and the summary comes as before");
+        let counted = client::import_progress(e)?;
+        assert(counted.total == 200 && counted.done == 200 && counted.imported == 200, "every recording was counted");
+        assert(client::call(e, "DELETE", "/progress", "").is_err(), "progress is read, or started over, in no other way");
+        Result::Ok(())
+    });
+    for i in 0..200 { remove_file(std::path::join(folder, format("song {}.wav", [int_to_str(i)]))); }
+    sound::rmdir(cstr_from(folder));
+    result.unwrap();
+}
 
 fn test_import_file_and_folder_in_one_selection() {
     let template = "/tmp/afterglow-ui-import-XXXXXX";

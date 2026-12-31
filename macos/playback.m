@@ -362,6 +362,27 @@ int64_t afterglow_audio_tags(const char *path, TagReceiver receive) {
     }
 }
 
+// The words a file carries: an ID3 USLT frame, the iTunes lyrics tag, or a Vorbis comment. The synchronized frames of ID3
+// (SYLT) are not read. Krait copies the UTF-8 view inside this synchronous callback, which gets "" when there are none.
+int64_t afterglow_lyrics(const char *path, void (*receive)(const char *)) {
+    @autoreleasepool {
+        struct stat st;
+        if (stat(path, &st) || !S_ISREG(st.st_mode)) { receive(""); return 1; }
+        NSURL *file = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:file options:@{AVURLAssetReferenceRestrictionsKey: @(AVAssetReferenceRestrictionForbidAll)}];
+        NSString *words = nil;
+        for (AVMetadataItem *item in asset.metadata) {
+            NSString *name = item.identifier.lowercaseString ?: @"";
+            if (![name isEqualToString:@"id3/uslt"] && ![name isEqualToString:@"id3/ult"] && ![name isEqualToString:@"itsk/%a9lyr"] &&
+                ![name isEqualToString:@"vorb/lyrics"] && ![name isEqualToString:@"vorb/unsyncedlyrics"]) continue;
+            NSString *text = item.stringValue;
+            if (text.length) { words = shortText(text, 20000); break; } // a song is some thousands of letters
+        }
+        receive(words.UTF8String ?: "");
+        return 0;
+    }
+}
+
 // The modification time in nanoseconds and the size of a file. False when there is none.
 bool afterglow_file_stamp(const char *path, int64_t stamp[2]) {
     struct stat st;

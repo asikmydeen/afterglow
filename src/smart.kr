@@ -32,6 +32,7 @@ struct Mind {
     plan: Plan, is_mix: bool, seed: i64, // what `m.results` came from
     cards: Vec<Card>,
     silent: Vec<Track>, running: i64, measured: i64, total: i64, fresh: i64,
+    started: i64, // when this round of measuring began, to say how fast it goes and how long is left
     is_apart: bool, // another process measures
     damaged: Map<i64, bool>, // tracks that no decoder should touch
     tried: Map<String, bool>, // each file once in a run, whatever became of it
@@ -40,7 +41,7 @@ struct Mind {
 fn open() -> Mind {
     let none: Vec<Song> = Vec::new();
     Mind { index: Index::new(&none), tracks: Vec::new(), is_ready: false, is_loading: false, again: false, model: tunemind::ai::open(""), is_thinking: false,
-        plan: tunemind::request::nothing(), is_mix: false, seed: clock_ms() / DAY, cards: Vec::new(), silent: Vec::new(), running: 0, measured: 0, total: 0, fresh: 0, tried: Map::new(), is_apart: false, damaged: Map::new() }
+        plan: tunemind::request::nothing(), is_mix: false, seed: clock_ms() / DAY, cards: Vec::new(), silent: Vec::new(), running: 0, measured: 0, total: 0, fresh: 0, tried: Map::new(), started: 0, is_apart: false, damaged: Map::new() }
 }
 
 /// Reads the library again, after each change of it.
@@ -83,7 +84,7 @@ fn indexed(m: &mut Model, result: Result<Snapshot, String>, inbox: &Inbox<Msg>) 
             let mut silent: Vec<Track> = Vec::new();
             for t in s.silent { if !m.mind.tried.contains(try_of(&t)) { silent.push(t); } }
             m.mind.silent = silent;
-            if m.mind.running == 0 { m.mind.measured = 0; }
+            if m.mind.running == 0 { m.mind.measured = 0; m.mind.started = if m.mind.silent.is_empty() { 0 } else { clock_ms() }; }
             m.mind.total = m.mind.measured + m.mind.running + m.mind.silent.len();
             m.mind.is_ready = true;
             deal(m);

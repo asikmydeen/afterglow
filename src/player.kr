@@ -17,24 +17,32 @@ struct Model {
     choose_import: fn() -> Result<Vec<String>, String>, choosing: bool,
     queue: Vec<Track>, at: i64, elapsed: i64, scrub: i64, duration: i64, volume: i64, previous_volume: i64, loaded: bool, playing: bool, pending: bool, generation: i64, deck: deck::Deck,
     busy: bool, error: String, notice: String, editor: String, name: String, add_track: i64, destination: i64,
-    spectrum: bool, bands: [i64; 12], repeat: Repeat,
+    stage: Stage, bands: [i64; 12], repeat: Repeat,
+    lyrics: lyrics::Words, online: bool, // the words of the current track, and whether the network may be asked for them
+    outputs: Vec<audio::Output>, output: String, // the devices that sound can come out of, and the one chosen, or "" for the one of the system
     query: String, search_id: i64, searching: bool, results: Vec<Track>, search_error: String, show_queue: bool,
     settings: Maybe<std::settings::Settings>, unsaved: bool, saving: bool, mind: smart::Mind,
+    import_id: i64, // each import has its own, so a late answer about the last one changes nothing
+    listening: String, // what the status bar says about the measuring of songs; empty when none runs
 }
 
 enum Repeat { Off, All, One }
+
+/// What the stage shows: the record, the frequency levels, or the words of the song.
+enum Stage { Turntable, Spectrum, Lyrics }
 
 enum Msg {
     Browse(String, i64), Ready(Result<Library, String>), Import, PickedImport(Result<Vec<String>, String>),
     Choose(i64), Toggle, Skip(i64), Seek(i64), SeekTo(i64), Scrub(i64), Volume(i64), SetVolume(i64), Mute, Tick(i64),
     Sound(audio::Event), Decoded(i64, Result<String, String>), Pressed(media::Command),
     NewPlaylist, AddTo(i64), Name(String), Destination(i64), Commit, Dismiss, Remove(i64), ConfirmRemove(i64), Nothing,
-    StageMode(bool), CycleRepeat, ShowQueue, Shuffle, Query(String), Indexed(Result<smart::Snapshot, String>), MakeMix, AskModel(i64), Thought(String), AnotherMix, SaveMix, OpenMix(String), Measured(i64, String, String),
+    StageMode(Stage), CycleRepeat, ShowQueue, Shuffle, Query(String), Indexed(Result<smart::Snapshot, String>), MakeMix, AskModel(i64), Thought(String), AnotherMix, SaveMix, OpenMix(String), Measured(i64, String, String),
+    Lyrics(i64, Result<lyrics::Record, String>), OnlineLyrics, Output(String), Outputs,
     ChooseCover, PickedCover(i64, Maybe<String>), RenamePlaylist, DeletePlaylist, ConfirmDelete(i64),
     ImportReady(Result<ImportPage, String>), ClearNotice, BrowseArtist(String), Refresh, Rescanned(Result<client::Rescan, String>),
     PlayNext(Track), Enqueue(Track), Dequeue(i64), MoveInQueue(i64, i64), ClearQueue,
     RemoveTrack(Track), ConfirmRemoveTrack(i64), RemoveAlbum(i64), ConfirmRemoveAlbum(i64), Removed(i64, i64, Result<Library, String>),
-    Dropped(Vec<String>), Opened(Vec<String>), Save,
+    Dropped(Vec<String>), Opened(Vec<String>), Save, Poll(i64), Polled(i64, Result<client::ImportProgress, String>),
 }
 
 fn start(endpoint: &Endpoint, albums: Vec<Album>, playlists: Vec<Playlist>) -> Model {
@@ -46,9 +54,9 @@ fn start(endpoint: &Endpoint, albums: Vec<Album>, playlists: Vec<Playlist>) -> M
         queue: Vec::new(), at: -1, elapsed: 0, scrub: -1, duration: 0,
         volume: 65, previous_volume: 65, loaded: false, playing: false, pending: false, generation: 0, deck: deck::open(), busy: false, error: str_from(""), notice: str_from(""),
         editor: str_from(""), name: str_from(""), add_track: 0, destination: 0,
-        spectrum: false, bands: [0; 12], repeat: Repeat::Off,
+        stage: Stage::Turntable, bands: [0; 12], repeat: Repeat::Off, lyrics: lyrics::nothing(), online: true, outputs: Vec::new(), output: str_new(),
         query: str_new(), search_id: 0, searching: false, results: Vec::new(), search_error: str_new(), show_queue: false,
-        settings: Maybe::No, unsaved: false, saving: false, mind: smart::open(),
+        settings: Maybe::No, unsaved: false, saving: false, mind: smart::open(), import_id: 0, listening: str_new(),
     }
 }
 
@@ -168,6 +176,15 @@ fn repeat_label(mode: &Repeat) -> str {
     match mode { Repeat::Off => "Repeat off", Repeat::All => "Repeat all", Repeat::One => "Repeat one" }
 }
 
+/// Whether the stage shows this scene, for the marks in the View menu.
+fn shown(m: &Model, stage: Stage) -> bool {
+    match m.stage {
+        Stage::Turntable => match stage { Stage::Turntable => true, _ => false },
+        Stage::Spectrum => match stage { Stage::Spectrum => true, _ => false },
+        Stage::Lyrics => match stage { Stage::Lyrics => true, _ => false },
+    }
+}
+
 fn shuffle_from(m: &mut Model, first: i64) {
     // Only choose from the unshuffled suffix. Each queued song keeps one slot.
     for i in first..m.queue.len() {
@@ -212,8 +229,62 @@ fn rescan(m: &Model, inbox: &Inbox<Msg>) {
 fn import(m: &mut Model, paths: Vec<String>, opens: bool, inbox: &Inbox<Msg>) {
     if paths.is_empty() { return; }
     begin(m, "Importing music…");
+    m.import_id += 1;
+    poll(m, inbox);
     let endpoint = m.endpoint.clone();
     inbox.send_later(async { Msg::ImportReady(import_page(&endpoint, &paths, opens)) });
+}
+
+/// Asks the service every half second how far the import is, as long as this one runs.
+fn poll(m: &Model, inbox: &Inbox<Msg>) {
+    let id = m.import_id;
+    inbox.send_later(async { sleep_ms(500); Msg::Poll(id) });
+}
+
+/// How much longer, as people say it.
+fn remaining(seconds: i64) -> String {
+    if seconds < 60 { return format("{} s", [int_to_str(seconds)]); }
+    if seconds < 3600 { return format("{} min", [int_to_str((seconds + 30) / 60)]); }
+    format("{} h {} min", [int_to_str(seconds / 3600), int_to_str((seconds % 3600 + 30) / 60)])
+}
+
+/// The speed and the time left, once there is enough to measure: `done` of `total` in `elapsed` milliseconds.
+fn pace(done: i64, total: i64, elapsed: i64, thing: str) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if elapsed >= 2000 && done > 0 {
+        let per_second = done * 1000 / elapsed;
+        if per_second > 0 {
+            parts.push(format("{} {}", [int_to_str(per_second), str_from(thing)]));
+            if total > done { parts.push(format("{} left", [remaining((total - done) / per_second)])); }
+        }
+    }
+    parts
+}
+
+/// What the window says while the service reads recordings.
+fn importing(p: &client::ImportProgress) -> String {
+    if p.total == 0 { return str_from("Importing music…"); }
+    let mut parts: Vec<String> = Vec::new();
+    parts.push(if p.done < p.total { format("Importing music: {} of {}", [int_to_str(p.done), int_to_str(p.total)]) } else { str_from("Finishing import: playlists and artwork…") });
+    let mut counts: Vec<String> = Vec::new();
+    counts.push(format("{} imported", [int_to_str(p.imported)]));
+    if p.existing > 0 { counts.push(format("{} already in library", [int_to_str(p.existing)])); }
+    if p.skipped > 0 { counts.push(format("{} skipped", [int_to_str(p.skipped)])); }
+    parts.push(counts.join(" · "));
+    for part in pace(p.done, p.total, p.elapsed, "files/s") { parts.push(part); }
+    parts.join(" · ")
+}
+
+/// What the window says while songs are measured for the mixes. The clock is read here, in `update`, as the view only shows.
+fn listen_line(m: &mut Model) {
+    m.listening = if m.mind.running > 0 { listening_text(m) } else { str_new() };
+}
+
+fn listening_text(m: &Model) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    parts.push(format("Listening to your music: {} of {}", [int_to_str(m.mind.measured), int_to_str(m.mind.total)]));
+    if m.mind.started > 0 { for part in pace(m.mind.measured, m.mind.total, clock_ms() - m.mind.started, "songs/s") { parts.push(part); } }
+    parts.join(" · ")
 }
 
 fn handle(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
@@ -284,7 +355,22 @@ fn handle(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
             if m.busy || m.editor != "" { inbox.send_later(async { sleep_ms(250); Msg::Opened(paths) }); }
             else { import(m, paths, true, inbox); }
         }
-        Msg::StageMode(spectrum) => { m.spectrum = spectrum; m.unsaved = true; }
+        Msg::StageMode(stage) => { m.stage = stage; m.unsaved = true; }
+        Msg::OnlineLyrics => {
+            m.online = !m.online;
+            m.unsaved = true;
+            // What the network knows may be what the current song was missing.
+            if m.online { m.lyrics = lyrics::nothing(); lyrics::load(m, inbox); }
+        }
+        Msg::Lyrics(id, answer) => { if m.at >= 0 && m.queue[m.at].id == id { lyrics::show(&mut m.lyrics, id, answer); } }
+        Msg::Output(id) => {
+            match m.deck.player.set_output(id.clone()) {
+                Result::Ok(()) => { m.output = id.clone(); m.unsaved = true; m.error = str_new(); }
+                Result::Err(why) => { m.error = format("The sound cannot go to that device: {}", [why]); }
+            }
+            deck::devices(m);
+        }
+        Msg::Outputs => { deck::devices(m); }
         Msg::CycleRepeat => {
             m.repeat = match m.repeat { Repeat::Off => Repeat::All, Repeat::All => Repeat::One, Repeat::One => Repeat::Off };
             deck::arm(m, inbox);
@@ -334,8 +420,8 @@ fn handle(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
             begin(m, "Saving playlist…");
             inbox.send_later(async { Msg::Ready(saved_page(&endpoint, title, ids)) });
         }
-        Msg::Indexed(result) => { smart::indexed(m, result, inbox); }
-        Msg::Measured(id, path, features) => { smart::heard(m, id, path, features, inbox); }
+        Msg::Indexed(result) => { smart::indexed(m, result, inbox); listen_line(m); }
+        Msg::Measured(id, path, features) => { smart::heard(m, id, path, features, inbox); listen_line(m); }
         Msg::ChooseCover => {
             if !m.busy && m.editor == "" && m.library.kind == "album" && m.library.id > 0 {
                 let album = m.library.id;
@@ -407,6 +493,7 @@ fn handle(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
             }
         }
         Msg::ImportReady(result) => {
+            m.import_id += 1;
             m.busy = false;
             m.notice = str_new();
             match result {
@@ -423,6 +510,17 @@ fn handle(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
             }
         }
         Msg::ClearNotice => { if !m.busy { m.notice = str_new(); } }
+        Msg::Poll(id) => {
+            if id == m.import_id && m.busy {
+                let endpoint = m.endpoint.clone();
+                inbox.send_later(async { Msg::Polled(id, client::import_progress(&endpoint)) });
+            }
+        }
+        Msg::Polled(id, result) => {
+            if id != m.import_id || !m.busy { return; }
+            if let Result::Ok(p) = result { m.notice = importing(&p); }
+            poll(m, inbox);
+        }
         Msg::Choose(i) => {
             let rows = tracks_in_view(m);
             if i >= 0 && i < rows.len() {
@@ -557,10 +655,13 @@ fn view(m: &Model) -> Ui<Msg> {
             item("Volume Up", shortcut = "cmd+up", disabled = m.volume == 100, on_click = Msg::Volume(5))
             item("Volume Down", shortcut = "cmd+down", disabled = m.volume == 0, on_click = Msg::Volume(-5))
             item(if m.volume == 0 { "Unmute" } else { "Mute" }, shortcut = "cmd+shift+m", on_click = Msg::Mute)
+            separator()
+            item("Look Up Lyrics Online", checked = m.online, on_click = Msg::OnlineLyrics)
         }
         menu("View") {
-            item("Turntable", shortcut = "cmd+1", checked = !m.spectrum, on_click = Msg::StageMode(false))
-            item("Spectrum", shortcut = "cmd+2", checked = m.spectrum, on_click = Msg::StageMode(true))
+            item("Turntable", shortcut = "cmd+1", checked = shown(m, Stage::Turntable), on_click = Msg::StageMode(Stage::Turntable))
+            item("Spectrum", shortcut = "cmd+2", checked = shown(m, Stage::Spectrum), on_click = Msg::StageMode(Stage::Spectrum))
+            item("Lyrics", shortcut = "cmd+3", checked = shown(m, Stage::Lyrics), on_click = Msg::StageMode(Stage::Lyrics))
         }
         menu("Library") {
             item("Change Album Artwork", disabled = blocked || m.library.kind != "album" || m.library.id == 0 || m.show_queue || m.query != "", on_click = Msg::ChooseCover)
@@ -594,9 +695,10 @@ fn view(m: &Model) -> Ui<Msg> {
                 text(m.notice, class = "notice-text")
                 button(label = "Dismiss import summary", class = "clear-search", on_click = Msg::ClearNotice) { icon("x") }
             } }
+            if !m.busy && m.notice == "" && m.editor == "" && m.listening != "" { text(m.listening, class = "status") }
             if m.error != "" && m.editor == "" { row(class = "failure") { text(m.error, class = "error-copy")
                 button(on_click = back(m), disabled = blocked, class = "quiet-button") { text("Reload library") } } }
-            stage::view(featured.title, featured.artist, featured.cover, if featured.id == 0 { -1 } else { palette(featured.art, featured.album) }, state, m.playing, m.spectrum, &m.bands)
+            stage::view(featured.title, featured.artist, featured.cover, if featured.id == 0 { -1 } else { palette(featured.art, featured.album) }, state, m.playing, &m.stage, &m.bands, &m.lyrics, m.elapsed)
             row(class = "library-body") {
                 shelf(m, blocked)
                 track_browser(m, &rows)
@@ -702,7 +804,6 @@ fn shelf(m: &Model, blocked: bool) -> Ui<Msg> {
                 list(label = "Mixes", row_height = 50, class = "shelf-scroll") {
                     for i in 0..m.mind.cards.len() key m.mind.cards[i].name { mix_card(&m.mind.cards[i], here && m.library.artist == m.mind.cards[i].name, blocked) }
                 }
-                if m.mind.running > 0 { text(format("Listening to your music: {} of {}", [int_to_str(m.mind.measured), int_to_str(m.mind.total)]), class = "muted listening") }
             } else {
                 list(label = "Albums", row_height = 50, class = "shelf-scroll") {
                     for i in 0..m.library.albums.len() key m.library.albums[i].id { album_card(&m.library.albums[i], here && m.library.kind == "album" && m.library.albums[i].id == m.library.id, blocked) }
@@ -735,19 +836,7 @@ fn track_browser(m: &Model, rows: &Vec<Track>) -> Ui<Msg> {
                         }
                     }
                 }
-                if collection && m.library.kind == "album" && m.library.albums.len() > 0 {
-                    select(label = "Album", disabled = blocked, class = "collection-select") {
-                        for a in m.library.albums key a.id { item(a.title, checked = a.id == m.library.id, on_click = Msg::Browse(str_from("album"), a.id)) }
-                    }
-                    button(label = "Change album artwork", class = "track-action", disabled = blocked, on_click = Msg::ChooseCover) { icon("image") }
-                }
-                if collection && m.library.kind == "playlist" && m.library.playlists.len() > 0 {
-                    select(label = "Playlist", disabled = blocked, class = "collection-select") {
-                        for p in m.library.playlists key p.id { item(p.title, checked = p.id == m.library.id, on_click = Msg::Browse(str_from("playlist"), p.id)) }
-                    }
-                    button(label = "Rename playlist", class = "track-action", disabled = blocked, on_click = Msg::RenamePlaylist) { icon("pencil") }
-                    button(label = "Delete playlist", class = "track-action", disabled = blocked, on_click = Msg::DeletePlaylist) { icon("trash") }
-                }
+                // Albums and playlists are chosen in the shelf at the left; their artwork and names are changed from the Library menu.
                 if search && smart::can_make(m) { button(label = "Make a mix", class = "queue-button", disabled = blocked, on_click = Msg::MakeMix) { row(class = "inline") { icon("star") text("Make a mix") } } }
                 if is_mix && !rows.is_empty() {
                     if smart::has_others(m) { button(label = "Other songs", tip = "Other songs for the same mix", class = "track-action", disabled = blocked || m.mind.is_thinking, on_click = Msg::AnotherMix) { icon("refresh") } }
@@ -756,7 +845,7 @@ fn track_browser(m: &Model, rows: &Vec<Track>) -> Ui<Msg> {
                 if queue { button(label = "Clear queue", disabled = m.queue.len() <= 1, class = "queue-button", on_click = Msg::ClearQueue) { text("Clear") } }
                 button(label = if queue { "Back to collection" } else { "Show queue" }, disabled = blocked, class = "queue-button",
                        on_click = if queue { back(m) } else { Msg::ShowQueue }) {
-                    row(class = "inline") { icon(if queue { "arrow-left" } else { "menu" }) text(if queue { "Collection" } else { "Queue" }) }
+                    row(class = "inline") { icon(if queue { "arrow-left" } else { "menu" }) text(if queue { "Back to collection" } else { "Show queue" }) }
                 }
             }
             if !rows.is_empty() {
@@ -782,6 +871,8 @@ fn track_browser(m: &Model, rows: &Vec<Track>) -> Ui<Msg> {
 fn transport(m: &Model, active: bool, available: bool, preview_duration: i64) -> Ui<Msg> {
     let duration = if active { m.duration } else { preview_duration };
     let shown = if m.scrub >= 0 { m.scrub } else { m.elapsed };
+    // What the picker shows: the device that was chosen, and else the one of the system.
+    let chosen = m.outputs.any(|d: &audio::Output| -> bool { d.chosen });
     ui {
         row(class = "transport") {
             row(class = "controls") {
@@ -806,6 +897,14 @@ fn transport(m: &Model, active: bool, available: bool, preview_duration: i64) ->
             row(class = "volume") {
                 button(label = if m.volume == 0 { "Unmute output" } else { "Mute output" }, on_click = Msg::Mute, class = "level") { text(format("{}%", [int_to_str(m.volume)])) }
                 slider(label = "Volume", value = m.volume, max = 100, step = 1, on_input = Msg::SetVolume, class = "volume-slider")
+            }
+            // Only when there is a choice to make: one device needs no picker.
+            if m.outputs.len() > 1 {
+                select(label = "Output device", class = "output-select") {
+                    for i in 0..m.outputs.len() key m.outputs[i].id {
+                        item(m.outputs[i].name, checked = if chosen { m.outputs[i].chosen } else { m.outputs[i].is_default }, on_click = Msg::Output(m.outputs[i].id.clone()))
+                    }
+                }
             }
         }
     }
@@ -879,8 +978,10 @@ fn playlist_editor(m: &Model) -> Ui<Msg> {
     }
 }
 
-fn listen(m: &Model, inbox: &Inbox<Msg>) {
+fn listen(m: &mut Model, inbox: &Inbox<Msg>) {
     deck::connect(m, inbox);
+    // AirPods and the like come and go on their own.
+    inbox.every(2000, || -> Msg { Msg::Outputs });
     std::ui::app::on_open(inbox, |what: Vec<String>| -> Msg { Msg::Opened(what) });
 }
 
@@ -900,7 +1001,8 @@ fn run(endpoint: &Endpoint, albums: Vec<Album>, playlists: Vec<Playlist>, rememb
         }
     }
     let inbox = Inbox::new<Msg>();
-    listen(&model, &inbox);
+    listen(&mut model, &inbox);
+    lyrics::load(&mut model, &inbox);
     rescan(&model, &inbox);
     model.mind.model = tunemind::ai::open(std::ui::app::resource("ai/libtunemind-ai.dylib"));
     model.mind.model.warm();
@@ -920,8 +1022,9 @@ fn run(endpoint: &Endpoint, albums: Vec<Album>, playlists: Vec<Playlist>, rememb
 
 fn window(m: Model) -> std::ui::test::Window<Model, Msg> {
     let inbox = Inbox::new<Msg>();
-    listen(&m, &inbox);
-    std::ui::test::open_with(m, inbox, update, view)
+    let mut model = m;
+    listen(&mut model, &inbox);
+    std::ui::test::open_with(model, inbox, update, view)
 }
 
 fn fixture(count: i64) -> Model {
@@ -951,6 +1054,38 @@ fn test_virtual_track_library() {
     assert(w.value("Playlist name") == "Late hours", "the new playlist keeps its name");
     w.close("Playlist editor");
     assert(w.model.editor == "" && w.model.library.tracks.len() == 10000, "dismiss leaves the collection intact");
+}
+
+fn progress(total: i64, done: i64, imported: i64, existing: i64, skipped: i64, elapsed: i64) -> client::ImportProgress {
+    client::ImportProgress { total: total, done: done, imported: imported, existing: existing, skipped: skipped, elapsed: elapsed }
+}
+
+fn test_import_and_listening_progress() {
+    assert(remaining(45) == "45 s" && remaining(59) == "59 s" && remaining(60) == "1 min" && remaining(3599) == "60 min" && remaining(3900) == "1 h 5 min", "time as people say it");
+    // The service has not listed the folders yet.
+    assert(importing(&progress(0, 0, 0, 0, 0, 900)) == "Importing music…", "nothing to count yet");
+    // Under two seconds there is nothing to measure a speed from.
+    assert(importing(&progress(26450, 120, 118, 0, 2, 900)) == "Importing music: 120 of 26450 · 118 imported · 2 skipped", "counts come at once, and only those that are not zero");
+    // 800 recordings in 4 s are 200 a second, and 25650 more take 128 s.
+    let steady = importing(&progress(26450, 800, 700, 90, 10, 4000));
+    assert(steady == "Importing music: 800 of 26450 · 700 imported · 90 already in library · 10 skipped · 200 files/s · 2 min left", steady);
+    // The recordings are read; playlists and artwork are left, so there is nothing to count down.
+    assert(importing(&progress(40, 40, 40, 0, 0, 20000)) == "Finishing import: playlists and artwork… · 40 imported · 2 files/s", "the last phase");
+    // One recording in a long time is not a speed of zero with a division to follow.
+    assert(importing(&progress(2, 1, 1, 0, 0, 6000)) == "Importing music: 1 of 2 · 1 imported", "a slow start has no speed yet");
+    let mut m = fixture(0);
+    m.mind.running = 4; m.mind.measured = 3000; m.mind.total = 26450; m.mind.started = clock_ms() - 299000;
+    assert(listening_text(&m) == "Listening to your music: 3000 of 26450 · 10 songs/s · 39 min left", "measuring has a speed and a time left");
+    m.mind.started = clock_ms() - 500;
+    assert(listening_text(&m) == "Listening to your music: 3000 of 26450", "none from half a second");
+    let mut w = window(fixture(0));
+    w.model.mind.running = 1; w.model.mind.measured = 1; w.model.mind.total = 2;
+    listen_line(&mut w.model);
+    w.refresh();
+    assert(w.has_text("Listening to your music: 1 of 2"), "the line is in the window, on any tab");
+    w.model.mind.running = 0;
+    listen_line(&mut w.model);
+    assert(w.model.listening == "", "and gone when the last song is measured");
 }
 
 fn test_picker_and_volume() {
@@ -987,9 +1122,13 @@ fn test_queue_order_and_modes() {
     let playing = m.queue[2].id;
     let mut w = window(m);
     w.click("Spectrum");
-    assert(w.model.spectrum && w.has_text("Treble"), "spectrum selector changes the native scene");
+    assert(shown(&w.model, Stage::Spectrum) && w.has_text("Treble"), "spectrum selector changes the native scene");
     w.choose_menu("View/Turntable");
-    assert(!w.model.spectrum, "keyboard menu switches back to the turntable");
+    assert(shown(&w.model, Stage::Turntable), "keyboard menu switches back to the turntable");
+    w.choose_menu("View/Lyrics");
+    assert(shown(&w.model, Stage::Lyrics) && w.has_text("Play a track to see its words"), "the words of the song have a scene of their own");
+    w.click("Turntable");
+    assert(shown(&w.model, Stage::Turntable), "and the turntable is one click away");
     w.click("Show queue");
     w.click("Shuffle");
     let mut ids: Vec<i64> = Vec::new();
@@ -1100,7 +1239,7 @@ fn test_repeat_and_queue_changes_reach_the_player() {
 fn test_system_commands() {
     let mut w = window(recordings(&"tests/audio/transport.wav|tests/audio/spectrum.wav".split("|")));
     let inbox = Inbox::new<Msg>();
-    deck::connect(&w.model, &inbox);
+    deck::connect(&mut w.model, &inbox);
     update(&mut w.model, Msg::Pressed(media::Command::Toggle), &inbox);
     assert(!w.model.pending, "without a queue a key does nothing");
     w.click("Play Cut 1");
@@ -1232,6 +1371,25 @@ fn test_queue_edits_are_heard() {
     deck::close(&mut w.model);
 }
 
+fn test_the_output_picker() {
+    let mut w = window(fixture(1));
+    // A test plays nowhere, so a device cannot be chosen: that is said, and nothing is remembered.
+    let inbox = w.inbox.clone();
+    update(&mut w.model, Msg::Output(str_from("a device that is not there")), &inbox);
+    assert(w.model.error.contains("cannot go to that device") && w.model.output == "", "what is not there is refused");
+    // One device is no choice: the picker comes with a second, and names the device that plays.
+    w.model.outputs = Vec::new();
+    w.model.outputs.push(audio::Output { id: str_from("BuiltInSpeakerDevice"), name: str_from("MacBook Pro Speakers"), kind: audio::BUILTIN, is_default: true, chosen: false });
+    w.refresh();
+    assert(!w.has_text("MacBook Pro Speakers"), "one device shows no picker");
+    w.model.outputs.push(audio::Output { id: str_from("AirPods"), name: str_from("Ammy's AirPods"), kind: audio::BLUETOOTH, is_default: false, chosen: false });
+    w.refresh();
+    assert(w.value("Output device") == "MacBook Pro Speakers", "the device of the system is shown by name");
+    w.model.outputs[1].chosen = true;
+    w.refresh();
+    assert(w.value("Output device") == "Ammy's AirPods", "and the one that was chosen");
+}
+
 fn test_space_and_session() {
     let mut m = recordings(&"tests/audio/transport.wav|tests/audio/spectrum.wav|tests/formats/native/05.flac".split("|"));
     let tracks = m.library.tracks.clone();
@@ -1244,13 +1402,34 @@ fn test_space_and_session() {
     w.slide("Volume", 40);
     w.click("Cycle repeat");
     w.click("Spectrum");
+    w.model.output = str_from("AirPods of the user");
     let mut s = std::settings::Settings { app: str_from("Afterglow test"), names: Vec::new(), values: Vec::new(), problem: str_new(), is_broken: false };
     session::write(&mut s, &w.model);
     deck::close(&mut w.model);
 
     let mut later = fixture(0);
     session::restore(&mut later, &s, &tracks);
-    assert(queue_ids(&later) == "1,2,3" && later.at == 0 && abs(later.elapsed - 12000) < 300 && later.volume == 40 && later.spectrum && !later.playing, "all is back, and quiet");
+    assert(queue_ids(&later) == "1,2,3" && later.at == 0 && abs(later.elapsed - 12000) < 300 && later.volume == 40 && shown(&later, Stage::Spectrum) && !later.playing &&
+        later.output == "AirPods of the user", "all is back, and quiet");
+    // The scene is remembered by name, and the first release kept it as a yes or no.
+    let mut words = s.clone();
+    words.set("stage", "lyrics");
+    words.set_bool("lyrics_online", false);
+    let mut sung = fixture(0);
+    session::restore(&mut sung, &words, &tracks);
+    assert(shown(&sung, Stage::Lyrics) && !sung.online, "the scene and the network choice are remembered");
+    // A setting that names the scene wins over the old one, which only said whether it was the spectrum.
+    let mut named = s.clone();
+    named.set("stage", "turntable");
+    named.set_bool("spectrum", true);
+    let mut earlier = fixture(0);
+    session::restore(&mut earlier, &named, &tracks);
+    assert(shown(&earlier, Stage::Turntable), "the named scene");
+    let mut legacy = std::settings::Settings { app: str_from("Afterglow test"), names: Vec::new(), values: Vec::new(), problem: str_new(), is_broken: false };
+    legacy.set_bool("spectrum", true);
+    let mut first = fixture(0);
+    session::restore(&mut first, &legacy, &tracks);
+    assert(shown(&first, Stage::Spectrum) && first.online, "a library of the first release still opens on the spectrum");
     let mut second = window(later);
     assert(second.has_text("Repeat all") && second.has_text("Paused"), "the window shows it");
     second.click("Play");
