@@ -640,13 +640,15 @@ fn shelf(m: &Model, blocked: bool) -> Ui<Msg> {
     let here = m.query == "" && !m.show_queue;
     ui {
         column(class = "shelf") {
-            row(class = "shelf-tabs") {
-                shelf_tab(m, "Albums", "album", blocked)
-                shelf_tab(m, "Artists", "artist", blocked)
-            }
-            row(class = "shelf-tabs") {
-                shelf_tab(m, "Songs", "song", blocked)
-                shelf_tab(m, "Playlists", "playlist", blocked)
+            column(class = "shelf-tabs") {
+                row(class = "tab-row") {
+                    shelf_tab(m, "Albums", "album", blocked)
+                    shelf_tab(m, "Artists", "artist", blocked)
+                }
+                row(class = "tab-row") {
+                    shelf_tab(m, "Songs", "song", blocked)
+                    shelf_tab(m, "Playlists", "playlist", blocked)
+                }
             }
             if m.library.kind == "artist" {
                 list(label = "Artists", row_height = 50, class = "shelf-scroll") {
