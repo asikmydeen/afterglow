@@ -518,6 +518,12 @@ fn test_reimport_prepares_no_cover_for_an_album_that_has_one() {
             assert(import_track(e, song)? == album && import_track(e, copy)? == album && !is_dir(unused), "neither a repeat nor another track of the album prepares it again");
             setenv(cstr_from(key), cstr_from(cache), 1);
             assert(remove_file(cover) && import_track(e, song)? == album && file_exists(cover) && albums(e)?[0].cover == cover, "a cover whose file is gone is saved again");
+            let picture = std::path::join(folder, "other.ppm");
+            assert(file_write(picture, "P3\n1 1\n255\n30 140 90\n"), "create another picture");
+            set_cover(e, album, picture)?;
+            let chosen = albums(e)?[0].cover.clone();
+            assert(chosen != cover && import_track(e, song)? == album && albums(e)?[0].cover == chosen, "a chosen cover stays");
+            assert(remove_file(chosen) && import_track(e, song)? == album && albums(e)?[0].cover == cover, "the embedded cover replaces a chosen one whose file is gone");
             Result::Ok(())
         })
     });

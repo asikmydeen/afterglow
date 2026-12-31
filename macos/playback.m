@@ -209,7 +209,7 @@ static NSString *infoTag(NSDictionary *info, NSString *key) {
     return [value isKindOfClass:NSString.class] ? [value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : nil;
 }
 
-// "3/12" and "03" mean 3. Anything else, such as a vinyl side "A1", is no number.
+// The number a text begins with: "3/12" and "03" mean 3. A vinyl side such as "A1" gives none.
 static int64_t leadingNumber(NSString *text) {
     long long number = 0;
     if (![text isKindOfClass:NSString.class] || ![[NSScanner scannerWithString:text] scanLongLong:&number]) return 0;

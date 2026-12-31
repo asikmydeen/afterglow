@@ -136,9 +136,9 @@ fn save_song(db: Ptr, path: str, song: &PreparedSong, directory: str) -> Result<
 fn fill_cover(db: Ptr, path: str, album: i64) -> Result<(), String> {
     if !store::lacks_cover(db, album)? { return Result::Ok(()); }
     let cover = prepare_cover(path, true).unwrap_or(str_new());
-    // The track can have been removed while its picture was read.
-    if cover == "" || store::imported_album(db, path)? != album { return Result::Ok(()); }
-    store::set_cover(db, album, cover, false)
+    // While the picture was read, the track can have been removed, or the user can have chosen a cover.
+    if cover == "" || store::imported_album(db, path)? != album || !store::lacks_cover(db, album)? { return Result::Ok(()); }
+    store::set_cover(db, album, cover, true)
 }
 
 fn import_one(db: Ptr, path: str, directory: str) -> Result<Imported,ImportError> {
