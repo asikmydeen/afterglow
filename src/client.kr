@@ -502,3 +502,23 @@ fn test_rescan_covers_many_files_and_lets_other_requests_through() {
     store::close(db);
     result.unwrap();
 }
+
+fn test_reimport_prepares_no_cover_for_an_album_that_has_one() {
+    with_private_music("reimport", |folder: str| -> Result<(), String> {
+        let song = copy_fixture("tests/audio/embedded-cover.mp3", folder, "song.mp3");
+        let copy = copy_fixture("tests/audio/embedded-cover.mp3", folder, "same album.mp3");
+        let unused = std::path::join(folder, "unused");
+        with_database(":memory:", |e: &Endpoint| -> Result<(), String> {
+            let album = import_track(e, song)?;
+            let cover = albums(e)?[0].cover.clone();
+            assert(file_exists(cover), "the first import saves the embedded cover");
+            let key = "AFTERGLOW_ARTWORK_DIR";
+            let cache = env(key);
+            setenv(cstr_from(key), cstr_from(unused), 1);
+            assert(import_track(e, song)? == album && import_track(e, copy)? == album && !is_dir(unused), "neither a repeat nor another track of the album prepares it again");
+            setenv(cstr_from(key), cstr_from(cache), 1);
+            assert(remove_file(cover) && import_track(e, song)? == album && file_exists(cover) && albums(e)?[0].cover == cover, "a cover whose file is gone is saved again");
+            Result::Ok(())
+        })
+    });
+}

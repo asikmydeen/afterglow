@@ -376,6 +376,14 @@ fn delete_playlist(db: Ptr, id: i64) -> Result<(), String> {
     Result::Ok(())
 }
 
+/// Whether an album has no cover, or one whose file is gone.
+fn lacks_cover(db: Ptr, album: i64) -> Result<bool, String> {
+    let q = prepare(db, "SELECT path FROM album_covers WHERE album=?")?;
+    bind_int(db, &q, 1, album)?;
+    if !next_row(db, &q)? { return Result::Ok(true); }
+    Result::Ok(!file_exists(column_text(db, &q, 0)?))
+}
+
 /// Imported embedded art fills an empty sleeve. An explicit choice replaces the stored cover.
 fn set_cover(db: Ptr, album: i64, path: str, replace: bool) -> Result<(), String> {
     has_album(db, album)?;
