@@ -136,7 +136,7 @@ fn test_audio_tags_read_track_and_disc_numbers() {
     }
     let info = tags("tests/formats/numbered/info.wav");
     assert(info.track == 7 && info.disc == 0, "RIFF INFO has a track number and no disc");
-    if formats_test::codec_test_tools_present() {
+    if codec_test_tools_present() {
         for name in ["asf.wma", "pack.wv", "apev2.ape"] {
             let found = tags(desktop::absolute(std::path::join("tests/formats/numbered", name)).unwrap());
             assert(found.track == 7 && found.disc == 2, format("ffprobe reads the numbers in {}", [str_from(name)]));
@@ -146,4 +146,18 @@ fn test_audio_tags_read_track_and_disc_numbers() {
     assert(silent.track == 0 && silent.disc == 0, "a file without numbers gives zeros");
     assert(read_numbers("tests/audio/spectrum.wav") == [0, 0] && read_numbers("/afterglow-missing-file.mp3") == [-1, -1] &&
         read_numbers("tests/audio") == [-1, -1], "a file without numbers differs from one that is missing");
+}
+
+fn codec_test_tools_present() -> bool {
+    let mut paths = str_from("/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:");
+    str_push(paths, env("PATH"));
+    let mut encoder = false;
+    let mut probe = false;
+    for directory in paths.split(":") {
+        if directory.starts_with("/") {
+            if desktop::access(cstr_from(std::path::join(directory, "ffmpeg")), 1) == 0 { encoder = true; }
+            if desktop::access(cstr_from(std::path::join(directory, "ffprobe")), 1) == 0 { probe = true; }
+        }
+    }
+    encoder && probe
 }

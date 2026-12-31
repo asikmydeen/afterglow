@@ -73,7 +73,8 @@ def native(directory, database, count, snapshot):
             if snapshot:
                 snapshot.parent.mkdir(parents=True, exist_ok=True)
                 subprocess.run(["/usr/sbin/screencapture", "-x", "-o", "-l", window, snapshot], check=True)
-            action("close")
+            # The app can be gone before it answers. How it exits is checked below.
+            subprocess.run([*command, "close"], capture_output=True, timeout=15)
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
                 pid, status, usage = os.wait4(process.pid, os.WNOHANG)

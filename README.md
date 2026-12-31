@@ -1,14 +1,18 @@
 # Afterglow
 
-Afterglow is a local macOS music player built with Krait 0.4.0. Your library starts empty. Choose **Import** to add your music, then select a track and press Play. You can browse another collection while the current track plays.
+Afterglow is a local macOS music player built with Krait 0.5.0. Your library starts empty. Choose **Import** to add your music, then select a track and press Play. You can browse another collection while the current track plays.
 
 [Build the application](#build-and-test) · [Turntable](docs/player.jpg) · [Spectrum](docs/spectrum.jpg)
 
 ## Your library
 
-Choose **Import** (⌘O), then select files, folders, or a mix of both. Afterglow searches every selected folder and its subfolders for music. It skips hidden entries, symlinks encountered inside folders, and unreadable recordings. The import summary shows how many recordings were added, already in the library, or skipped. Afterglow references the original files, so leave them in place. Re-importing a folder picks up new recordings without duplicating existing ones.
+Choose **Import** (⌘O), then select files, folders, or a mix of both. You can also drop them on the window, or open a recording with Afterglow from Finder to import and play it. Afterglow searches every selected folder and its subfolders for music. It skips hidden entries, symlinks encountered inside folders, and unreadable recordings. The import summary shows how many recordings were added, already in the library, or skipped. Afterglow references the original files, so leave them in place. Re-importing a folder picks up new recordings without duplicating existing ones.
 
 MP3, AAC, M4A (AAC or Apple Lossless), M4B, audio MP4, WAV, AIFF, FLAC, CAF, Ogg Vorbis and Opus are supported. Afterglow uses the Mac’s native decoder where available. For WMA, WavPack, Monkey’s Audio (APE), and Ogg files the native decoder cannot play, it can use a local installation of FFmpeg with ffprobe. Homebrew’s `ffmpeg` package supplies both. These formats are decoded to temporary audio for playback.
+
+Browse by **Albums**, **Artists**, **Songs** or **Playlists**. Albums play in the order of their disc and track numbers. Libraries from earlier versions have these numbers read in the background after an upgrade.
+
+Right-click a track or an album to remove it from the library. The files stay on your disk.
 
 Album and album-artist tags determine how tracks are grouped. Untagged tracks use their containing folder as the album. Two untagged folders with the same name stay separate.
 
@@ -22,11 +26,15 @@ Search by song, artist or album name across the active library. Search ignores c
 
 **Turntable** (⌘1) shows the active album sleeve and spinning record in perspective. **Spectrum** (⌘2) displays twelve frequency bands measured from the current recording. The levels follow the playhead even with the output muted. The system’s Reduce Motion preference makes the visualizer static.
 
-Use **⌘P** to play or pause, **⌘←** and **⌘→** to skip, and **⌘⇧M** to mute. Open **Queue** (⌘U) to see the playback order. **Shuffle** shuffles upcoming tracks, preserving the current song and its history. Before playback starts, it shuffles and plays the current view. **Repeat** cycles through off, all tracks and one track.
+Tracks follow each other without a gap. Drag the position slider to seek, or use the ±10 s buttons. A recording that cannot be played is named above the player and left out.
 
-The deck shows **Starting…** while AVFoundation prepares the recording on a background queue. You can browse, seek, pause or skip during startup. **Now playing** appears when the audio player confirms playback.
+Use **Space** or **⌘P** to play or pause, **⌘←** and **⌘→** to skip, **⌘↑** and **⌘↓** for the volume, and **⌘⇧M** to mute. Media keys, headphone buttons and Now Playing in Control Center work too.
 
-Library metadata and playlist membership live in `~/Library/Application Support/Afterglow/Library.sqlite3`. Cached covers live in the adjacent `Artwork` folder. On upgrade, Afterglow removes the original built-in recordings and untouched factory collections. Imported files, chosen covers and edited playlists are preserved. To open another database, run the bundle executable with `--db PATH`.
+Right-click a track for **Play Next** and **Add to Queue**. Open **Queue** (⌘U) to see the order, move tracks, or remove them. A track is in the queue once, so adding it again moves it. **Shuffle** shuffles upcoming tracks, preserving the current song and its history. **Repeat** cycles through off, all tracks and one track.
+
+Afterglow remembers the queue, the place in the track, the volume and the repeat mode. It starts paused.
+
+Library metadata and playlist membership live in `~/Library/Application Support/Afterglow/Library.sqlite3`. Cached covers live in the adjacent `Artwork` folder, and `settings.json` beside it holds the queue and playback settings. On upgrade, Afterglow removes the original built-in recordings and untouched factory collections. Imported files, chosen covers and edited playlists are preserved. To open another database, run the bundle executable with `--db PATH`. The queue is not remembered then.
 
 ## Build and test
 
@@ -50,7 +58,7 @@ From the project directory, run `python3 tools/profile_window.py --headless` to 
 
 ## How it works
 
-The `std::ui` window talks to its own `std::http` service on a kernel-assigned loopback port. The UI supplies a new bearer token on each launch. The backend accesses SQLite through its C API and uses prepared statements. The service stops when the window closes. A small Objective-C adapter connects Krait’s playback controls to AVFoundation.
+The `std::ui` window talks to its own `std::http` service on a kernel-assigned loopback port. The UI supplies a new bearer token on each launch. The backend accesses SQLite through its C API and uses prepared statements. The service stops when the window closes. Krait’s `audio` package plays, `dsp` measures the spectrum and `media` talks to the system’s media controls. `src/deck.kr` hands the player one track ahead. A small Objective-C adapter reads tags and artwork, and has FFmpeg decode what macOS cannot.
 
 ## Krait regression examples
 

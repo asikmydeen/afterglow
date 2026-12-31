@@ -2,20 +2,6 @@
 use std::result::Result;
 use std::vec::Vec;
 
-fn codec_test_tools_present() -> bool {
-    let mut paths = str_from("/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:");
-    str_push(paths, env("PATH"));
-    let mut encoder = false;
-    let mut probe = false;
-    for directory in paths.split(":") {
-        if directory.starts_with("/") {
-            if desktop::access(cstr_from(std::path::join(directory, "ffmpeg")), 1) == 0 { encoder = true; }
-            if desktop::access(cstr_from(std::path::join(directory, "ffprobe")), 1) == 0 { probe = true; }
-        }
-    }
-    encoder && probe
-}
-
 fn exercise_codec_set(e: &client::Endpoint, directory: str, names: &[str; 5], codecs: &[str; 5], artwork: str) -> Result<(),String> {
     let path = desktop::absolute(directory)?;
     let report = client::import_folder(e, path)?;
@@ -94,7 +80,7 @@ fn test_import_and_play_audio_formats() {
     let result = with_database(":memory:", |e: &client::Endpoint| -> Result<(),String> {
         exercise_codec_set(e, "tests/formats/native", &["01.mp3", "02.m4a", "03.m4a", "04.aac", "05.flac"],
             &["MP3", "AAC", "ALAC", "ADTS", "FLAC"], cache)?;
-        if codec_test_tools_present() {
+        if sound::codec_test_tools_present() {
             exercise_codec_set(e, "tests/formats/extended", &["06.ogg", "07.opus", "08.wma", "09.wv", "10.ape"],
                 &["Vorbis", "Opus", "WMA", "WavPack", "APE"], cache)?;
         }
