@@ -64,6 +64,11 @@ fn main() -> Result<(), String> {
         println("Afterglow [--db PATH]");
         return Result::Ok(());
     }
+    if arg_count() == 3 && arg(1) == "--measure" {
+        sound::afterglow_end_quietly();
+        println(smart::measure(arg(2)));
+        return Result::Ok(());
+    }
     if arg_count() == 3 && arg(1) == "--db" { return launch_afterglow(arg(2), false); }
     if arg_count() != 1 { return Result::Err(str_from("Usage: Afterglow [--db PATH]")); }
     let result = match desktop::database_path() {

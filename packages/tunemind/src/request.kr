@@ -139,8 +139,9 @@ fn kinds_named(words: &Vec<String>, i: i64, index: &Index) -> Vec<String> {
         let parts = line.split("|");
         if text::has(parts[0], words[i]) { for k in parts[1].split(",") { wanted.push(k); } }
     }
-    for kind in &index.kinds {
-        let f = text::fold(kind);
+    for k in 0..index.kinds.len() {
+        let kind = index.kinds[k].clone();
+        let f = index.kinds_folded[k].clone();
         for w in &wanted { if w.len() > 2 && (f == w || text::has(f, w) && !is_feeling(w)) { add(&mut out, kind.clone()); } }
     }
     out

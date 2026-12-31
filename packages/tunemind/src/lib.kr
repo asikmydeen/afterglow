@@ -39,6 +39,7 @@ struct Index {
     artists: Vec<String>, genres: Vec<String>, albums: Vec<String>, // folded, for each song
     names: Vec<String>,                 // of the artists as they are written, the longest first
     kinds: Vec<String>,                 // the genres as they are written, those of the most songs first
+    kinds_folded: Vec<String>,          // in the same order
     years: Buffer<i64>, added: Buffer<i64>, plays: Buffer<i64>, played: Buffer<i64>,
     has_sound: Buffer<bool>,
     energy: Buffer<f64>, tempo: Buffer<f64>, tone: Buffer<f64>, // 0 to 1: the place among all songs of the library
@@ -115,8 +116,10 @@ impl Index {
         let mut by_length: Vec<Vec<i64>> = Vec::new();
         for _ in 0..33 { by_length.push(Vec::new()); }
         for i in 0..vocabulary.len() { if vocabulary[i].len() <= 32 { by_length[vocabulary[i].len()].push(i); } }
+        let kinds = kinds_of(songs);
+        let kinds_folded = kinds.map(|k: &String| -> String { text::fold(k) });
         Index { ids: ids, places: places, text: bytes, size: at, starts: starts, artists: artists, genres: genres, albums: albums,
-            names: names_of(songs), kinds: kinds_of(songs), years: years, added: added, plays: plays, played: played,
+            names: names_of(songs), kinds: kinds, kinds_folded: kinds_folded, years: years, added: added, plays: plays, played: played,
             has_sound: has_sound, energy: energy, tempo: tempo, tone: tone, vocabulary: vocabulary, by_length: by_length }
     }
 
@@ -127,7 +130,7 @@ impl Index {
 
     /// Whether these words, folded, are in the name of a genre of this library.
     fn is_kind(&self, words: str) -> bool {
-        for k in &self.kinds { if text::has(text::fold(k), words) { return true; } }
+        for k in &self.kinds_folded { if text::has(k, words) { return true; } }
         false
     }
 

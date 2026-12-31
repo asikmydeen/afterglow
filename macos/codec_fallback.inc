@@ -184,7 +184,7 @@ static NSString *decodedFile(NSString *original, NSString *scratch, int seconds,
     }
     NSArray *args = [input arrayByAddingObjectsFromArray:@[@"-nostdin", @"-map", @"0:a:0", @"-vn", @"-sn", @"-dn",
         @"-map_metadata", @"-1", @"-c:a", @"pcm_f32le", @"-fs", [NSString stringWithFormat:@"%lld", (long long)limit]]];
-    if (seconds > 0) args = [args arrayByAddingObjectsFromArray:@[@"-t", [NSString stringWithFormat:@"%d", seconds]]];
+    if (seconds > 0) args = [args arrayByAddingObjectsFromArray:@[@"-t", [NSString stringWithFormat:@"%d", seconds], @"-ac", @"2", @"-ar", @"22050"]];
     args = [args arrayByAddingObjectsFromArray:@[@"-f", @"caf", output]];
     if (!runCodec(bin, args, nil, 1800, cancelled, error)) return nil;
     if ((int64_t)[[files attributesOfItemAtPath:output error:NULL] fileSize] > limit - (8 << 20)) {

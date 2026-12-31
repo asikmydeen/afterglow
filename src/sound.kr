@@ -20,6 +20,8 @@ extern fn afterglow_audio_cover(path: CStr, embedded: bool, directory: CStr, rec
 extern fn afterglow_decode(path: CStr, ticket: i64, receive: fn(Ptr, Ptr));
 extern fn afterglow_decode_start(path: CStr, receive: fn(Ptr, Ptr));
 extern fn afterglow_decode_stop();
+extern fn afterglow_measure(path: CStr, receive: fn(Ptr));
+extern fn afterglow_end_quietly();
 extern fn afterglow_decode_keep(now: i64, next: i64);
 extern fn afterglow_decode_remove(file: CStr);
 
@@ -148,6 +150,12 @@ fn decode_start(path: str) -> Result<String, String> {
     }
     if error != "" { return Result::Err(error); }
     Result::Ok(file)
+}
+/// What `afterglow --measure` says of a file, `damaged`, or nothing when it could not run.
+fn measured_apart(path: str) -> String {
+    let mut text = str_new();
+    { let out = &mut text; afterglow_measure(cstr_from(path), |said: Ptr| { out = str_from(ptr_read_str(said)); }); }
+    text
 }
 fn stop_decoding() { afterglow_decode_stop(); }
 fn keep_decoding(now: i64, next: i64) { afterglow_decode_keep(now, next); }

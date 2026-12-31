@@ -33,6 +33,9 @@ fn encode(s: &Sound) -> String {
 /// Says that this version could not measure the file, so that it is not tried at each start.
 fn unmeasurable() -> String { f"{VERSION} none" }
 
+/// Says that the file made a decoder fail so badly that no other should try.
+fn damaged() -> String { f"{VERSION} damaged" }
+
 /// Whether this version has seen the file.
 fn is_current(text: str) -> bool { text.starts_with(f"{VERSION} ") }
 
@@ -51,7 +54,8 @@ fn measure(path: str) -> Result<Sound, String> {
     player.play();
     player.render(64);
     let length = player.length();
-    if length <= 0 { return Result::Err(format("{} cannot be read", [str_from(path)])); }
+    // A damaged file can claim any length. A week is more than any recording.
+    if length <= 0 || length > 604800000 { return Result::Err(format("{} cannot be read", [str_from(path)])); }
     let analyzer = dsp::Spectrum::new(SIZE);
     let mut m = Meter { square: 0.0, count: 0, low: 0.0, all: 0.0, centers: 0.0, weights: 0.0, flux: Vec::new(), rises: 0.0, heights: 0.0, ends: Vec::new(), before: Vec::new() };
     let whole = length <= PIECE * 3000;
@@ -63,6 +67,9 @@ fn measure(path: str) -> Result<Sound, String> {
     Result::Ok(m.result())
 }
 
+/// Files with floats can have numbers that are none, or far beyond any sound.
+fn sane(x: f64) -> f64 { if x >= -8.0 && x <= 8.0 { x } else { 0.0 } }
+
 struct Meter { square: f64, count: i64, low: f64, all: f64, centers: f64, weights: f64, flux: Vec<f64>, rises: f64, heights: f64, ends: Vec<i64>, before: Vec<f64> }
 
 impl Meter {
@@ -70,8 +77,8 @@ impl Meter {
         let frames = both.len() / 2;
         let mut mono: Vec<f64> = Vec::new();
         for i in 0..frames {
-            let left = both[2 * i] as f64;
-            let right = both[2 * i + 1] as f64;
+            let left = sane(both[2 * i] as f64);
+            let right = sane(both[2 * i + 1] as f64);
             self.square += (left * left + right * right) / 2.0;
             mono.push((left + right) / 2.0);
         }

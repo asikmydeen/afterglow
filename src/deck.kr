@@ -127,6 +127,7 @@ fn start(m: &mut Model, index: i64, from: i64, inbox: &Inbox<Msg>) {
     // It goes on where it was left, and was counted then.
     if from >= min(30000, m.duration / 2) { m.deck.is_counted = true; }
     let path = m.queue[index].path.clone();
+    if m.mind.damaged.contains(m.queue[index].id) && copy_of(m, path) < 0 { failed(m, index, "the file is damaged", inbox); return; }
     match playable(m, path, -1, inbox) {
         Maybe::Yes(file) => { load(m, file); }
         Maybe::No => { m.deck.player.pause(); }
@@ -214,6 +215,7 @@ fn arm(m: &mut Model, inbox: &Inbox<Msg>) {
     tidy(m, next);
     if next < 0 { return; }
     let path = m.queue[next].path.clone();
+    if m.mind.damaged.contains(m.queue[next].id) && copy_of(m, path) < 0 { failed(m, next, "the file is damaged", inbox); return; }
     if let Maybe::Yes(file) = playable(m, path, next, inbox) {
         m.deck.next = m.deck.player.add(file);
         let id = m.queue[next].id;
@@ -384,7 +386,7 @@ fn tick(m: &mut Model, generation: i64, inbox: &Inbox<Msg>) {
     if !m.playing || generation != m.generation { return; }
     if !m.deck.ended { m.elapsed = place(m); }
     count(m, inbox);
-    m.bands = levels(&m.deck.analyzer.of(&m.deck.player.heard(WINDOW)), m.deck.player.sample_rate());
+    m.bands = levels(&m.deck.analyzer.of(&m.deck.player.heard(WINDOW).map(|x: &f64| -> f64 { tunemind::sound::sane(x) })), m.deck.player.sample_rate());
     later(m, inbox);
 }
 

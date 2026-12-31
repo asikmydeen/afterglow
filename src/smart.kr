@@ -23,7 +23,7 @@ const UTILITY: u32 = 0x11;
 /// A mix in the shelf.
 struct Card { name: String, about: String, plan: Plan, tracks: Vec<Track> }
 
-struct Snapshot { index: Index, tracks: Vec<Track>, silent: Vec<Track> }
+struct Snapshot { index: Index, tracks: Vec<Track>, silent: Vec<Track>, damaged: Map<i64, bool> }
 
 struct Mind {
     index: Index, tracks: Vec<Track>, // in the same order
@@ -32,13 +32,15 @@ struct Mind {
     plan: Plan, is_mix: bool, seed: i64, // what `m.results` came from
     cards: Vec<Card>,
     silent: Vec<Track>, running: i64, measured: i64, total: i64, fresh: i64,
+    is_apart: bool, // another process measures
+    damaged: Map<i64, bool>, // tracks that no decoder should touch
     tried: Map<String, bool>, // each file once in a run, whatever became of it
 }
 
 fn open() -> Mind {
     let none: Vec<Song> = Vec::new();
     Mind { index: Index::new(&none), tracks: Vec::new(), is_ready: false, is_loading: false, again: false, model: tunemind::ai::open(""), is_thinking: false,
-        plan: tunemind::request::nothing(), is_mix: false, seed: clock_ms() / DAY, cards: Vec::new(), silent: Vec::new(), running: 0, measured: 0, total: 0, fresh: 0, tried: Map::new() }
+        plan: tunemind::request::nothing(), is_mix: false, seed: clock_ms() / DAY, cards: Vec::new(), silent: Vec::new(), running: 0, measured: 0, total: 0, fresh: 0, tried: Map::new(), is_apart: false, damaged: Map::new() }
 }
 
 /// Reads the library again, after each change of it.
@@ -57,14 +59,16 @@ fn read(e: &Endpoint) -> Result<Snapshot, String> {
     for d in client::details(e)? { details.insert(d.id, d); }
     let mut songs: Vec<Song> = Vec::new();
     let mut silent: Vec<Track> = Vec::new();
+    let mut damaged: Map<i64, bool> = Map::new();
     for t in &tracks {
         let known = details.try_get(t.id);
         let d = match known { Maybe::Yes(x) => x, Maybe::No => Detail { id: t.id, genre: str_new(), year: 0, added: 0, plays: 0, played: 0, features: str_new() } };
         if !tunemind::sound::is_current(d.features) { silent.push(t.clone()); }
+        if d.features == tunemind::sound::damaged() { damaged.insert(t.id, true); }
         songs.push(Song { id: t.id, title: t.title.clone(), artist: t.artist.clone(), album: titles.try_get(t.album).unwrap_or(str_new()), genre: d.genre, year: d.year,
             added: d.added, plays: d.plays, played: d.played, sound: d.features });
     }
-    Result::Ok(Snapshot { index: Index::new(&songs), tracks: tracks, silent: silent })
+    Result::Ok(Snapshot { index: Index::new(&songs), tracks: tracks, silent: silent, damaged: damaged })
 }
 
 fn indexed(m: &mut Model, result: Result<Snapshot, String>, inbox: &Inbox<Msg>) {
@@ -75,6 +79,7 @@ fn indexed(m: &mut Model, result: Result<Snapshot, String>, inbox: &Inbox<Msg>) 
         Result::Ok(s) => {
             m.mind.index = s.index;
             m.mind.tracks = s.tracks;
+            m.mind.damaged = s.damaged;
             let mut silent: Vec<Track> = Vec::new();
             for t in s.silent { if !m.mind.tried.contains(try_of(&t)) { silent.push(t); } }
             m.mind.silent = silent;
@@ -218,9 +223,10 @@ fn listen(m: &mut Model, inbox: &Inbox<Msg>) {
         m.mind.tried.insert(try_of(&t), true);
         let id = t.id;
         let path = t.path.clone();
+        let is_apart = m.mind.is_apart;
         inbox.send_later({
             let file = path.clone();
-            let task = on_thread(|| -> String { features(file) });
+            let task = on_thread(|| -> String { features(file, is_apart) });
             async { Msg::Measured(id, path, task.await) }
         });
     }
@@ -230,25 +236,32 @@ fn listen(m: &mut Model, inbox: &Inbox<Msg>) {
 fn try_of(t: &Track) -> String { f"{t.id} {t.path}" }
 
 /// Empty when the file is not there now, and so is tried again another time.
-fn features(path: str) -> String {
+fn features(path: str, is_apart: bool) -> String {
     pthread_set_qos_class_self_np(UTILITY, 0);
     if !is_file(path) { return str_new(); }
     if !sound::needs_decoder(path) {
-        if let Result::Ok(s) = tunemind::sound::measure(path) { return tunemind::sound::encode(&s); }
-        if !sound::has_decoder(path) { return tunemind::sound::unmeasurable(); }
+        let text = if is_apart { named(sound::measured_apart(path)) } else { measure(path) };
+        if tunemind::sound::decode(text).is_yes() || text == "" || !sound::has_decoder(path) { return text; }
     }
     // FFmpeg can be installed later.
     if !sound::has_ffmpeg() { return str_new(); }
-    let result = match sound::decode_start(path) {
-        Result::Ok(copy) => { let r = tunemind::sound::measure(copy); sound::remove_decoded(copy); r }
-        Result::Err(why) => Result::Err(why),
-    };
-    match result { Result::Ok(s) => tunemind::sound::encode(&s), Result::Err(_) => tunemind::sound::unmeasurable() }
+    match sound::decode_start(path) {
+        Result::Ok(copy) => { let text = if is_apart { named(sound::measured_apart(copy)) } else { measure(copy) }; sound::remove_decoded(copy); text }
+        Result::Err(_) => tunemind::sound::unmeasurable(),
+    }
 }
+
+/// In this process: for `afterglow --measure`, and for tests.
+fn measure(path: str) -> String {
+    match tunemind::sound::measure(path) { Result::Ok(s) => tunemind::sound::encode(&s), Result::Err(_) => tunemind::sound::unmeasurable() }
+}
+
+fn named(said: String) -> String { if said == "damaged" { tunemind::sound::damaged() } else if said == "" || tunemind::sound::is_current(said) { said } else { tunemind::sound::unmeasurable() } }
 
 fn heard(m: &mut Model, id: i64, path: String, features: String, inbox: &Inbox<Msg>) {
     m.mind.running -= 1;
     m.mind.measured += 1;
+    if features == tunemind::sound::damaged() { m.mind.damaged.insert(id, true); }
     if features != "" {
         let endpoint = m.endpoint.clone();
         // One that was removed or changed meanwhile is refused, which is right.
@@ -278,7 +291,7 @@ fn sample(lines: str) -> std::ui::test::Window<Model, Msg> {
     m.library.tracks = queue::copy(&tracks);
     let inbox = Inbox::new<Msg>();
     let none: Vec<Track> = Vec::new();
-    indexed(&mut m, Result::Ok(Snapshot { index: Index::new(&songs), tracks: tracks, silent: none }), &inbox);
+    indexed(&mut m, Result::Ok(Snapshot { index: Index::new(&songs), tracks: tracks, silent: none, damaged: Map::new() }), &inbox);
     player::window(m)
 }
 
@@ -355,9 +368,10 @@ fn test_the_answer_of_the_model() {
 fn test_measuring_formats_that_need_ffmpeg() {
     if !sound::has_ffmpeg() { return; }
     for name in ["08.wma", "09.wv", "10.ape", "07.opus"] {
-        let text = features(desktop::absolute(f"tests/formats/extended/{name}").unwrap());
+        let text = features(desktop::absolute(f"tests/formats/extended/{name}").unwrap(), false);
         assert(tunemind::sound::decode(text).is_yes(), f"{name}: {text}");
     }
-    assert(features("/nowhere.mp3") == "", "tried again when it is there");
-    assert(features(desktop::absolute("README.md").unwrap()) == tunemind::sound::unmeasurable(), "never again");
+    assert(tunemind::sound::decode(features(desktop::absolute("tests/audio/not-a-number.wav").unwrap(), false)).is_yes(), "samples that are no numbers are silence");
+    assert(features("/nowhere.mp3", false) == "", "tried again when it is there");
+    assert(features(desktop::absolute("README.md").unwrap(), false) == tunemind::sound::unmeasurable(), "never again");
 }

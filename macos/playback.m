@@ -258,9 +258,10 @@ static bool itemIsYes(AVMetadataItem *item) {
 }
 
 // A crafted tag can have many megabytes, and then no list of the library fits into a reply any more.
-static NSString *shortTag(NSString *text) {
-    return text.length <= 1024 ? text : [text substringToIndex:[text rangeOfComposedCharacterSequenceAtIndex:1024].location];
+static NSString *shortText(NSString *text, NSUInteger most) {
+    return text.length <= most ? text : [text substringToIndex:[text rangeOfComposedCharacterSequenceAtIndex:most].location];
 }
+static NSString *shortTag(NSString *text) { return shortText(text, 1024); }
 
 typedef void (*TagReceiver)(const char *title, const char *artist, const char *album, const char *albumArtist, const char *genre,
                             int64_t track, int64_t disc, int64_t year, bool compilation);
@@ -356,7 +357,7 @@ int64_t afterglow_audio_tags(const char *path, TagReceiver receive) {
         }
         if (!complete) return 2;
         receive(shortTag(title).UTF8String ?: "", shortTag(artist).UTF8String ?: "", shortTag(album).UTF8String ?: "",
-                shortTag(albumArtist).UTF8String ?: "", shortTag(genre).UTF8String ?: "", track, disc, year, compilation);
+                shortTag(albumArtist).UTF8String ?: "", shortText(genre, 100).UTF8String ?: "", track, disc, year, compilation);
         return 0;
     }
 }
@@ -434,6 +435,47 @@ void afterglow_decode_start(const char *path, void (*receive)(const char *, cons
         if (!file) removeCodecScratch(scratch);
         receive(file.UTF8String ?: "", file ? "" : (error.localizedDescription ?: @"This audio file could not be decoded.").UTF8String);
     }
+}
+
+// Apple's decoders stop the whole program at some damaged files. So a song is measured by another process of Afterglow,
+// and only that one ends. `receive` gets what it wrote; "damaged" if it ended badly; or "" if it did not run.
+void afterglow_measure(const char *path, void (*receive)(const char *)) {
+    @autoreleasepool {
+        NSPipe *pipe = [NSPipe pipe];
+        NSTask *task = [[[NSTask alloc] init] autorelease];
+        task.executableURL = NSBundle.mainBundle.executableURL;
+        task.arguments = @[@"--measure", [NSString stringWithUTF8String:path]];
+        task.standardInput = NSFileHandle.fileHandleWithNullDevice;
+        task.standardOutput = pipe;
+        task.standardError = NSFileHandle.fileHandleWithNullDevice;
+        task.qualityOfService = NSQualityOfServiceUtility;
+        if (![task launchAndReturnError:NULL]) { receive(""); return; }
+        [pipe.fileHandleForWriting closeFile];
+        NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 60;
+        while (task.running) {
+            bool ends = atomic_load(&programEnds);
+            if (ends || NSProcessInfo.processInfo.systemUptime >= deadline) {
+                kill(task.processIdentifier, SIGKILL);
+                [task waitUntilExit];
+                receive(ends ? "" : "damaged");
+                return;
+            }
+            usleep(10000);
+        }
+        if (task.terminationReason != NSTaskTerminationReasonExit || task.terminationStatus != 0) { receive("damaged"); return; }
+        NSData *text = [pipe.fileHandleForReading readDataToEndOfFile];
+        NSString *line = [[[NSString alloc] initWithData:text encoding:NSUTF8StringEncoding] autorelease];
+        receive([line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].UTF8String ?: "");
+    }
+}
+
+static void endQuietly(int sign) { _exit(3); }
+static void endQuietlyAfter(NSException *exception) { _exit(3); }
+// For that process: the system shall not tell the user that Afterglow has quit.
+void afterglow_end_quietly(void) {
+    NSSetUncaughtExceptionHandler(endQuietlyAfter);
+    int signs[] = { SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP };
+    for (size_t i = 0; i < sizeof signs / sizeof *signs; i++) signal(signs[i], endQuietly);
 }
 
 // Only takes a file that `afterglow_decode` made.
