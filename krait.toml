@@ -3,6 +3,17 @@ name = "afterglow"
 version = "0.1.0"
 entry = "src/main.kr"
 
+[app]
+id = "app.afterglow.player"
+name = "Afterglow"
+icon = "macos/Afterglow.png"
+category = "music"
+# The formats of `extensions()` in src/sound.kr.
+opens = ["mp3", "m4a", "m4b", "mp4", "aac", "adts", "flac", "wav", "wave", "aif", "aiff", "aifc", "caf", "ogg", "oga", "opus", "wma", "wv", "ape", "mp2", "ac3", "au", "snd"]
+
+[app.macos]
+minimum = "14.0"
+
 [link]
 libs = ["sqlite3"]
 

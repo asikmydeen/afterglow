@@ -13,8 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BENCH = ROOT / "tools/bench"
-APP = ROOT / "dist/Afterglow.app/Contents/MacOS/Afterglow"
-LINK = "macos/playback.m -framework AVFoundation -framework AudioToolbox -framework Foundation -framework ImageIO -framework CoreGraphics"
+APP = ROOT / "dist/Afterglow.app/Contents/MacOS/afterglow"
 
 
 def create_fixture(directory, count):
@@ -24,7 +23,7 @@ def create_fixture(directory, count):
         wavefile.writeframes(bytes(8000 * 2 * 40))
     env = dict(os.environ, KRAIT_PATH=str(ROOT / "src"))
     exe = directory / "benchmark"
-    subprocess.run(["krait", "build", str(BENCH / "main.kr"), "--cc-flags", LINK, "-o", exe],
+    subprocess.run(["krait", "build", str(BENCH / "main.kr"), "-o", exe],
                    cwd=ROOT, env=env, check=True)
     subprocess.run([exe, "create", str(count), directory], cwd=ROOT, check=True)
     database = directory / "library.sqlite3"

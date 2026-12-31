@@ -1,3 +1,4 @@
 .krait/
 .claude/
 build/
+dist/

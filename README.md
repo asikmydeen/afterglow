@@ -2,7 +2,7 @@
 
 Afterglow is a local macOS music player built with Krait 0.4.0. Your library starts empty. Choose **Import** to add your music, then select a track and press Play. You can browse another collection while the current track plays.
 
-[Open the built application](dist/Afterglow.app) · [Turntable](docs/player.jpg) · [Spectrum](docs/spectrum.jpg)
+[Build the application](#build-and-test) · [Turntable](docs/player.jpg) · [Spectrum](docs/spectrum.jpg)
 
 ## Your library
 
@@ -30,23 +30,23 @@ Library metadata and playlist membership live in `~/Library/Application Support/
 
 ## Build and test
 
-Use macOS, Krait 0.4.0 and the Xcode command line tools. SQLite, AVFoundation, AudioToolbox, ImageIO and CoreGraphics come with macOS. The app reads recordings from the locations you import.
+Use macOS 14 or later, Krait 0.5.0 and the Xcode command line tools. SQLite and the frameworks come with macOS. [krait.toml](krait.toml) names the packages, the native sources and what the app bundle contains, so no command needs compiler flags.
 
 ```sh
-krait test src/main.kr --cc-flags "macos/playback.m -framework AVFoundation -framework AudioToolbox -framework Foundation -framework ImageIO -framework CoreGraphics"
+krait install
+krait check
+KRAIT_AUDIO=- krait test
 ./build-app.sh
 /usr/bin/open dist/Afterglow.app
 ```
 
-The build script invokes `krait build`, packages the executable and icon, and ad-hoc signs the application. To run the source directly, use the same native audio flags.
+`krait install` fetches the packages in `packages.lock`. `KRAIT_AUDIO=-` silences the `audio` package. To test one module, add `--filter store::`. The tests of Ogg, Opus, WMA, WavPack and APE only run with FFmpeg and ffprobe installed. `krait run` starts the app from source.
 
-```sh
-krait run src/main.kr --cc-flags "macos/playback.m -framework AVFoundation -framework AudioToolbox -framework Foundation -framework ImageIO -framework CoreGraphics"
-```
+`build-app.sh` runs `krait bundle` and prints the path of the app. It signs ad hoc and needs no certificate. `--universal` builds for Apple silicon and Intel. `--sign` and `--notarize` prepare the app for other Macs. [Releasing](docs/releasing.md) explains both and the GitHub workflows.
 
 ### Performance profiling
 
-From the project directory, run `python3 tools/profile_window.py --headless` to measure HTTP reads and virtual-list scrolling with 10,000 tracks. Run `python3 tools/profile_window.py` to profile scrolling during muted playback in the native window. Keep that window visible during the measurement. Both commands create a temporary SQLite library and audio fixture. For a quick functional check, use `--smoke`. [Earlier measurements](docs/performance.md)
+From the project directory, run `python3 tools/profile_window.py --headless` to measure HTTP reads and virtual-list scrolling with 10,000 tracks. Run `./build-app.sh`, then `python3 tools/profile_window.py`, to profile scrolling during muted playback in the native window. Keep that window visible during the measurement. Both commands create a temporary SQLite library and audio fixture. For a quick functional check, use `--smoke`. [Earlier measurements](docs/performance.md)
 
 ## How it works
 
