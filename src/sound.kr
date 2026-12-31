@@ -9,9 +9,13 @@ fn supported_extension(extension: str) -> bool {
     false
 }
 
+/// Files that list recordings. The picker and the importer take them, but nothing plays them.
+fn playlist_extensions() -> str { "m3u,m3u8" }
+fn is_playlist(path: str) -> bool { playlist_extensions().split(",").contains(std::path::extension(path).to_lower()) }
+
 extern fn afterglow_audio_duration(path: CStr, error: Ptr, capacity: i64) -> i64;
-extern fn afterglow_audio_tags(path: CStr, receive: fn(Ptr, Ptr, Ptr, Ptr, i64, i64));
-extern fn afterglow_audio_numbers(path: CStr, numbers: Ptr) -> i64;
+extern fn afterglow_audio_tags(path: CStr, receive: fn(Ptr, Ptr, Ptr, Ptr, Ptr, i64, i64, i64, bool)) -> i64;
+extern fn afterglow_file_stamp(path: CStr, stamp: Ptr) -> bool;
 extern fn afterglow_audio_cover(path: CStr, embedded: bool, directory: CStr, receive: fn(Ptr, Ptr));
 extern fn afterglow_decode(path: CStr, ticket: i64, receive: fn(Ptr, Ptr));
 extern fn afterglow_decode_keep(now: i64, next: i64);
@@ -24,39 +28,68 @@ fn duration(path: str) -> Result<i64, String> {
     Result::Ok(ms)
 }
 
-/// `track` and `disc` are 0 when the file does not say them.
-struct Tags { title: String, artist: String, album: String, album_artist: String, track: i64, disc: i64 }
+/// Texts are empty and numbers 0 when the file does not say them. `genre` is as the file has it.
+struct Tags { title: String, artist: String, album: String, album_artist: String, genre: String, track: i64, disc: i64, year: i64, compilation: bool }
 
-fn tags(path: str) -> Tags {
-    let mut tags = Tags { title: str_new(), artist: str_new(), album: str_new(), album_artist: str_new(), track: 0, disc: 0 };
-    {
-        let result = &mut tags;
-        afterglow_audio_tags(cstr_from(path), |title: Ptr, artist: Ptr, album: Ptr, album_artist: Ptr, track: i64, disc: i64| {
-            result.title = str_from(ptr_read_str(title));
-            result.artist = str_from(ptr_read_str(artist));
-            result.album = str_from(ptr_read_str(album));
-            result.album_artist = str_from(ptr_read_str(album_artist));
-            result.track = track;
-            result.disc = disc;
-        });
-    }
-    tags
+fn no_tags() -> Tags {
+    Tags { title: str_new(), artist: str_new(), album: str_new(), album_artist: str_new(), genre: str_new(), track: 0, disc: 0, year: 0, compilation: false }
 }
 
-enum Numbers {
-    Read(i64, i64),  // track and disc, 0 when the file does not say them
+enum Reading {
+    Read(Tags),
     Missing,         // no file can be opened at this path now
     Unreadable,      // the format needs FFmpeg, which is not there or cannot read the file
 }
 
-/// Only what album order needs. Safe to call from several threads.
-fn numbers(path: str) -> Numbers {
-    let found: Buffer<i64> = buffer_filled(2, 0);
-    match afterglow_audio_numbers(cstr_from(path), buffer_ptr(found)) {
-        0 => Numbers::Read(buffer_get(found, 0), buffer_get(found, 1)),
-        1 => Numbers::Missing,
-        _ => Numbers::Unreadable,
+/// Safe to call from several threads.
+fn read_tags(path: str) -> Reading {
+    let mut tags = no_tags();
+    let status = {
+        let result = &mut tags;
+        afterglow_audio_tags(cstr_from(path), |title: Ptr, artist: Ptr, album: Ptr, album_artist: Ptr, genre: Ptr, track: i64, disc: i64, year: i64, compilation: bool| {
+            result.title = str_from(ptr_read_str(title));
+            result.artist = str_from(ptr_read_str(artist));
+            result.album = str_from(ptr_read_str(album));
+            result.album_artist = str_from(ptr_read_str(album_artist));
+            result.genre = str_from(ptr_read_str(genre));
+            result.track = track;
+            result.disc = disc;
+            result.year = year;
+            result.compilation = compilation;
+        })
+    };
+    match status { 0 => Reading::Read(tags), 1 => Reading::Missing, _ => Reading::Unreadable }
+}
+
+fn tags(path: str) -> Tags {
+    match read_tags(path) { Reading::Read(found) => found, _ => no_tags() }
+}
+
+extern fn afterglow_playlist_text(path: CStr, limit: i64, receive: fn(Ptr, Ptr));
+
+/// The text of a playlist file of at most `limit` bytes, in whatever encoding it has.
+fn playlist_text(path: str, limit: i64) -> Result<String, String> {
+    let mut text = str_new();
+    let mut error = str_new();
+    {
+        let out = &mut text;
+        let why = &mut error;
+        afterglow_playlist_text(cstr_from(path), limit, |found: Ptr, message: Ptr| {
+            out = str_from(ptr_read_str(found));
+            why = str_from(ptr_read_str(message));
+        });
     }
+    if error != "" { return Result::Err(error); }
+    Result::Ok(text)
+}
+
+/// What tells that a file has changed. `size` is -1 when there is no file.
+struct Stamp { modified: i64, size: i64 }
+
+fn stamp(path: str) -> Stamp {
+    let found: Buffer<i64> = buffer_filled(2, 0);
+    if !afterglow_file_stamp(cstr_from(path), buffer_ptr(found)) { return Stamp { modified: 0, size: -1 }; }
+    Stamp { modified: buffer_get(found, 0), size: buffer_get(found, 1) }
 }
 
 fn cache_cover(path: str, embedded: bool, directory: str) -> Result<String, String> {
@@ -124,10 +157,6 @@ fn test_audio_embedded_art_and_image_cover() {
     assert(remove_file(selected) && rmdir(cstr_from(directory)) == 0, "remove test artwork");
 }
 
-fn read_numbers(path: str) -> [i64; 2] {
-    match numbers(path) { Numbers::Read(track, disc) => [track, disc], Numbers::Missing => [-1, -1], Numbers::Unreadable => [-2, -2] }
-}
-
 /// A WAV without sound whose INFO has this title.
 fn titled_wav(title: str) -> String {
     let word = |n: i64| -> String { let b: Buffer<u8> = buffer_filled(4, 0); for i in 0..4 { buffer_set(b, i, ((n >> (8 * i)) & 255) as u8); } str_from_bytes(b, 4) };
@@ -148,7 +177,6 @@ fn test_audio_tags_read_track_and_disc_numbers() {
     for name in ["id3.mp3", "itunes.m4a", "vorbis.flac", "comments.ogg"] {
         let found = tags(std::path::join("tests/formats/numbered", name));
         assert(found.title == "Numbered" && found.track == 7 && found.disc == 2, format("7/12 on disc 2/3 in {}", [str_from(name)]));
-        assert(read_numbers(std::path::join("tests/formats/numbered", name)) == [7, 2], "the rescan reads the same numbers");
     }
     let info = tags("tests/formats/numbered/info.wav");
     assert(info.track == 7 && info.disc == 0, "RIFF INFO has a track number and no disc");
@@ -160,8 +188,38 @@ fn test_audio_tags_read_track_and_disc_numbers() {
     }
     let silent = tags("tests/audio/spectrum.wav");
     assert(silent.track == 0 && silent.disc == 0, "a file without numbers gives zeros");
-    assert(read_numbers("tests/audio/spectrum.wav") == [0, 0] && read_numbers("/afterglow-missing-file.mp3") == [-1, -1] &&
-        read_numbers("tests/audio") == [-1, -1], "a file without numbers differs from one that is missing");
+    assert(outcome("tests/audio/spectrum.wav") == "read" && outcome("/afterglow-missing-file.mp3") == "missing" && outcome("tests/audio") == "missing",
+        "a file without numbers differs from one that is missing");
+}
+
+fn outcome(path: str) -> str {
+    match read_tags(path) { Reading::Read(_) => "read", Reading::Missing => "missing", Reading::Unreadable => "unreadable" }
+}
+
+fn test_tags_read_genre_year_and_compilation() {
+    let mut names = "id3.mp3 id3v24.mp3 itunes.m4a predefined.m4a vorbis.flac comments.ogg info.wav".split(" ");
+    if codec_test_tools_present() { for name in "asf.wma pack.wv apev2.ape".split(" ") { names.push(name); } }
+    for name in names {
+        let found = tags(desktop::absolute(std::path::join("tests/formats/described", name)).unwrap());
+        assert(found.title == "Described" && found.artist == "Soloist feat. Guest" && found.album == "Sampler" && found.album_artist == "", format("names in {}", [name.clone()]));
+        assert(found.genre == "Jazz" && found.year == 2003, format("genre and year in {}: {} {}", [name.clone(), found.genre.clone(), int_to_str(found.year)]));
+        assert(found.compilation == (name != "info.wav"), format("compilation flag in {}", [name.clone()])); // RIFF INFO has none
+    }
+    let plain = tags("tests/formats/numbered/id3.mp3");
+    assert(plain.genre == "" && plain.year == 0 && !plain.compilation, "nothing is made up");
+}
+
+fn test_stamps_follow_the_file() {
+    let path = format("/tmp/afterglow-stamp-{}.wav", [int_to_str(monotonic_ms())]);
+    assert(stamp(path).size == -1 && stamp("/tmp").size == -1, "no file, no stamp");
+    assert(file_write(path, "one"), "write");
+    let first = stamp(path);
+    assert(first.size == 3 && first.modified > 0 && stamp(path).modified == first.modified, "a stamp is stable");
+    sleep_ms(5);
+    assert(file_write(path, "two"), "write the same size again");
+    let second = stamp(path);
+    remove_file(path);
+    assert(second.size == 3 && second.modified > first.modified, "the time tells");
 }
 
 fn codec_test_tools_present() -> bool {

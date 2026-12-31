@@ -1,5 +1,5 @@
 //! Local music library. Prepared statements release their SQLite handle when their Krait scope ends.
-use catalog::{Album, Artist, Playlist, Track};
+use catalog::{Album, Artist, Detail, Playlist, Track};
 use std::result::Result;
 use std::vec::Vec;
 
@@ -11,6 +11,7 @@ extern struct SearchRange { location: i64, length: i64 }
 extern fn CFStringCreateWithBytes(allocator: Ptr, bytes: Ptr, size: i64, encoding: u32, external: bool) -> SearchText;
 extern fn CFStringCreateMutableCopy(allocator: Ptr, limit: i64, text: &SearchText) -> SearchText;
 extern fn CFStringFold(text: &SearchText, options: u64, locale: Ptr);
+extern fn CFStringNormalize(text: &SearchText, form: i64);
 extern fn CFStringGetLength(text: &SearchText) -> i64;
 extern fn CFStringGetCString(text: &SearchText, bytes: Ptr, size: i64, encoding: u32) -> bool;
 extern fn CFStringFind(text: &SearchText, part: &SearchText, options: u64) -> SearchRange;
@@ -96,9 +97,9 @@ DELETE FROM albums WHERE id IN (
 DROP TABLE retired_songs;
 INSERT INTO library_migrations(name) VALUES('retire_factory_samples_v1');";
 
-// `tags_read` is the TAGS_VERSION that last read the numbers of this file. Tracks from earlier releases start at 0,
+// `tags_read` is the TAGS_VERSION that last read this file. Tracks from earlier releases have a lower one,
 // and a rescan fills them in. Reading further fields later needs only a higher TAGS_VERSION.
-const TAGS_VERSION: i64 = 1;
+const TAGS_VERSION: i64 = 2;
 const NUMBER_TRACKS: str = "ALTER TABLE tracks ADD COLUMN number INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE tracks ADD COLUMN disc INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE tracks ADD COLUMN tags_read INTEGER NOT NULL DEFAULT 0;
@@ -106,13 +107,14 @@ INSERT INTO library_migrations(name) VALUES('number_tracks_v1');";
 
 /// Each script writes its own marker. Drop the read statement before any DDL.
 fn migrate(db: Ptr, name: str, script: str) -> Result<(),String> {
-    let completed = {
-        let q = prepare(db, "SELECT 1 FROM library_migrations WHERE name=?")?;
-        bind_text(db, &q, 1, name)?;
-        next_row(db, &q)?
-    };
-    if completed { return Result::Ok(()); }
+    if has_migrated(db, name)? { return Result::Ok(()); }
     execute(db, script)
+}
+
+fn has_migrated(db: Ptr, name: str) -> Result<bool, String> {
+    let q = prepare(db, "SELECT 1 FROM library_migrations WHERE name=?")?;
+    bind_text(db, &q, 1, name)?;
+    next_row(db, &q)
 }
 
 // Tags had no limit before. One of many megabytes keeps the lists of the library from being read, and so Afterglow from starting.
@@ -120,12 +122,83 @@ const SHORTEN_TAGS: str = "UPDATE albums SET title=substr(title,1,1024), artist=
 UPDATE tracks SET title=substr(title,1,1024), artist=substr(artist,1,1024) WHERE length(title)>1024 OR length(artist)>1024;
 INSERT INTO library_migrations(name) VALUES('shorten_tags_v1');";
 
+// What a file says about its album is kept beside the track, so that grouping depends on the tracks alone and not on their order:
+// `album_title` and `credit` as written, `album_key`, `credit_key` as `name_key` has them. `credit` is the album artist when
+// `by_album_artist`, or else the artist without guests. `folder` is the one of the album, above the folders of its discs.
+// `place` names the album that these give, as `albums.identity` does. It is empty for a track that has no album tag, that no
+// rescan has read, or whose album was named by hand; these stay where they are.
+// `size` is -1 until a rescan has seen the file. `cover_choice` is 1 for a cover that the user chose, 0 for one that came with
+// the music, and -1 for one from an earlier release, which did not note this.
+// Existing tracks count as added at the time of the upgrade, a millisecond apart in the order of their IDs.
+const DESCRIBE_TRACKS: str = "ALTER TABLE tracks ADD COLUMN genre TEXT NOT NULL DEFAULT '';
+ALTER TABLE tracks ADD COLUMN year INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tracks ADD COLUMN compilation INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tracks ADD COLUMN album_title TEXT NOT NULL DEFAULT '';
+ALTER TABLE tracks ADD COLUMN album_key TEXT NOT NULL DEFAULT '';
+ALTER TABLE tracks ADD COLUMN folder TEXT NOT NULL DEFAULT '';
+ALTER TABLE tracks ADD COLUMN by_album_artist INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tracks ADD COLUMN credit TEXT NOT NULL DEFAULT '';
+ALTER TABLE tracks ADD COLUMN credit_key TEXT NOT NULL DEFAULT '';
+ALTER TABLE tracks ADD COLUMN place TEXT NOT NULL DEFAULT '';
+ALTER TABLE tracks ADD COLUMN modified INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tracks ADD COLUMN size INTEGER NOT NULL DEFAULT -1;
+ALTER TABLE tracks ADD COLUMN added INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tracks ADD COLUMN plays INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tracks ADD COLUMN played INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tracks ADD COLUMN features TEXT NOT NULL DEFAULT '';
+UPDATE tracks SET added=CAST((julianday('now')-2440587.5)*86400000 AS INTEGER)-((SELECT max(id) FROM tracks)-id);
+CREATE INDEX tracks_to_group ON tracks(album_key,folder,by_album_artist,compilation,credit_key);
+CREATE INDEX compilation_folders ON tracks(album_key,folder) WHERE compilation=1 AND by_album_artist=0;
+CREATE INDEX tracks_by_place ON tracks(place,album);
+ALTER TABLE albums ADD COLUMN identity TEXT;
+ALTER TABLE albums ADD COLUMN title_key TEXT NOT NULL DEFAULT '';
+ALTER TABLE albums ADD COLUMN cover_choice INTEGER NOT NULL DEFAULT 0;
+UPDATE albums SET cover_choice=-1 WHERE id IN (SELECT album FROM album_covers);
+CREATE UNIQUE INDEX albums_by_identity ON albums(identity);
+CREATE INDEX albums_by_title_key ON albums(title_key);
+CREATE TABLE playlist_files(path TEXT PRIMARY KEY NOT NULL, playlist INTEGER NOT NULL UNIQUE REFERENCES playlists(id) ON DELETE CASCADE);
+INSERT INTO library_migrations(name) VALUES('describe_tracks_v1');";
+
+/// SQLite cannot compare names as Afterglow does. Of several albums that are the same now, the first gets the identity;
+/// a rescan moves the tracks of the others there.
+fn identify_albums(db: Ptr) -> Result<(), String> {
+    let name = "identify_albums_v1";
+    if has_migrated(db, name)? { return Result::Ok(()); }
+    let mut found: Vec<Album> = Vec::new();
+    {
+        let q = prepare(db, "SELECT a.id,a.title,a.artist,EXISTS(SELECT 1 FROM folder_albums f WHERE f.album=a.id) FROM albums a ORDER BY a.id")?;
+        while next_row(db, &q)? {
+            found.push(Album { id: sqlite3_column_int64(&q, 0), title: column_text(db, &q, 1)?, artist: column_text(db, &q, 2)?,
+                art: 0, count: sqlite3_column_int64(&q, 3), cover: str_new() });
+        }
+    }
+    for album in found {
+        let key = name_key(album.title)?;
+        {
+            let q = prepare(db, "UPDATE albums SET title_key=? WHERE id=?")?;
+            bind_text(db, &q, 1, key)?;
+            bind_int(db, &q, 2, album.id)?;
+            finish(db, &q)?;
+        }
+        if album.count > 0 || key == "" { continue; }
+        let q = prepare(db, "UPDATE OR IGNORE albums SET identity=? WHERE id=?")?;
+        bind_text(db, &q, 1, artist_album(key, if album.artist == NO_ARTIST { str_new() } else { name_key(album.artist)? }))?;
+        bind_int(db, &q, 2, album.id)?;
+        finish(db, &q)?;
+    }
+    let q = prepare(db, "INSERT INTO library_migrations(name) VALUES(?)")?;
+    bind_text(db, &q, 1, name)?;
+    finish(db, &q)
+}
+
 /// Called under the same SQLite write transaction as the schema setup.
 /// An interrupted migration leaves the rows, columns and markers as they were.
 fn migrate_library(db: Ptr) -> Result<(),String> {
     migrate(db, "retire_factory_samples_v1", RETIRE_SAMPLES)?;
     migrate(db, "number_tracks_v1", NUMBER_TRACKS)?;
     migrate(db, "shorten_tags_v1", SHORTEN_TAGS)?;
+    migrate(db, "describe_tracks_v1", DESCRIBE_TRACKS)?;
+    identify_albums(db)?;
     commit(db)
 }
 
@@ -318,6 +391,7 @@ fn folded(name: str) -> Result<String, String> {
     let source = search_text(buffer_ptr(bytes.buf), bytes.len())?;
     let text = CFStringCreateMutableCopy(null_ptr(), 0, &source);
     CFStringFold(&text, SEARCH_OPTIONS, null_ptr());
+    CFStringNormalize(&text, 2); // composed, as accents outside of Latin can stay
     let size = CFStringGetLength(&text) * 3 + 1; // UTF-8 has up to three bytes for each UTF-16 unit
     let out: Buffer<u8> = buffer_filled(size, 0);
     if !CFStringGetCString(&text, buffer_ptr(out), size, UTF8) { return Result::Err(str_from("Cannot compare artist names")); }
@@ -394,11 +468,23 @@ fn lacks_cover(db: Ptr, album: i64) -> Result<bool, String> {
 fn set_cover(db: Ptr, album: i64, path: str, replace: bool) -> Result<(), String> {
     has_album(db, album)?;
     if !path.starts_with("/") || path.contains("\0") { return Result::Err(str_from("An absolute cover path is required")); }
-    let q = prepare(db, "INSERT INTO album_covers(album,path) VALUES(?1,?2) ON CONFLICT(album) DO UPDATE SET path=excluded.path WHERE ?3")?;
-    bind_int(db, &q, 1, album)?;
-    bind_text(db, &q, 2, path)?;
-    bind_int(db, &q, 3, if replace { 1 } else { 0 })?;
-    finish(db, &q)
+    {
+        let q = prepare(db, "INSERT INTO album_covers(album,path) VALUES(?1,?2) ON CONFLICT(album) DO UPDATE SET path=excluded.path WHERE ?3")?;
+        bind_int(db, &q, 1, album)?;
+        bind_text(db, &q, 2, path)?;
+        bind_int(db, &q, 3, if replace { 1 } else { 0 })?;
+        finish(db, &q)?;
+    }
+    if sqlite3_changes(db) == 0 { return Result::Ok(()); }
+    change(db, "UPDATE albums SET cover_choice=0 WHERE id=?", album)
+}
+
+/// A cover that the user picked. It stays when albums are joined.
+fn choose_cover(db: Ptr, album: i64, path: str) -> Result<(), String> {
+    transaction(db, || -> Result<(), String> {
+        set_cover(db, album, path, true)?;
+        change(db, "UPDATE albums SET cover_choice=1 WHERE id=?", album)
+    })
 }
 
 /// Zero when this absolute file path has never been imported. Older libraries can already contain duplicates.
@@ -417,14 +503,6 @@ fn album_in_folder(db: Ptr, album: i64, directory: str) -> Result<bool,String> {
     bind_int(db, &q, 1, album)?;
     bind_text(db, &q, 2, prefix)?;
     Result::Ok(next_row(db, &q)? && sqlite3_column_int64(&q, 0) == 1)
-}
-
-fn find_album(db: Ptr, title: str, artist: str) -> Result<i64, String> {
-    let q = prepare(db, "SELECT id FROM albums WHERE title=? AND artist=? AND NOT EXISTS(SELECT 1 FROM folder_albums f WHERE f.album=albums.id) ORDER BY id LIMIT 1")?;
-    bind_text(db, &q, 1, title)?;
-    bind_text(db, &q, 2, artist)?;
-    if next_row(db, &q)? { return Result::Ok(sqlite3_column_int64(&q, 0)); }
-    Result::Ok(0)
 }
 
 /// Untagged albums belong to one physical folder, even when two folders share a name.
@@ -458,49 +536,574 @@ fn folder_album(db: Ptr, directory: str, title: str, artist: str) -> Result<i64,
 }
 
 fn add_album(db: Ptr, title: str, artist: str, art: i64) -> Result<i64, String> {
-    let q = prepare(db, "INSERT INTO albums(title,artist,art) VALUES(?,?,?)")?;
+    let q = prepare(db, "INSERT INTO albums(title,artist,art,title_key) VALUES(?,?,?,?)")?;
     bind_text(db, &q, 1, title)?;
     bind_text(db, &q, 2, artist)?;
     bind_int(db, &q, 3, art)?;
+    bind_text(db, &q, 4, name_key(title)?)?;
     finish(db, &q)?;
     Result::Ok(sqlite3_last_insert_rowid(db))
 }
 
 fn add_track(db: Ptr, album: i64, title: str, artist: str, path: str, duration: i64) -> Result<i64, String> {
-    let q = prepare(db, "INSERT INTO tracks(album,title,artist,path,duration) SELECT id,?,?,?,? FROM albums WHERE id=?")?;
+    let q = prepare(db, "INSERT INTO tracks(album,title,artist,path,duration,added) SELECT id,?,?,?,?,? FROM albums WHERE id=?")?;
     bind_text(db, &q, 1, title)?;
     bind_text(db, &q, 2, artist)?;
     bind_text(db, &q, 3, path)?;
     bind_int(db, &q, 4, duration)?;
-    bind_int(db, &q, 5, album)?;
+    bind_int(db, &q, 5, clock_ms())?;
+    bind_int(db, &q, 6, album)?;
     finish(db, &q)?;
     if sqlite3_changes(db) == 0 { return Result::Err(str_from("Album not found")); }
     Result::Ok(sqlite3_last_insert_rowid(db))
 }
 
-/// Records what the file says and that it was read. False when this track is gone or now belongs to another file.
-fn set_numbers(db: Ptr, track: i64, path: str, number: i64, disc: i64) -> Result<bool, String> {
-    let q = prepare(db, "UPDATE tracks SET number=?,disc=?,tags_read=? WHERE id=? AND path=?")?;
-    bind_int(db, &q, 1, number)?;
-    bind_int(db, &q, 2, disc)?;
-    bind_int(db, &q, 3, TAGS_VERSION)?;
-    bind_int(db, &q, 4, track)?;
-    bind_text(db, &q, 5, path)?;
-    finish(db, &q)?;
-    Result::Ok(sqlite3_changes(db) > 0)
+// Which tracks make an album
+//
+// An album tag and an album artist make one, wherever its files are. Without an album artist, the tracks of one folder with one
+// album title belong together: with the album artist of the others there when these have just one, or else with their
+// common artist, or else as an album of this folder by various artists. Compilation flags join all folders with that title.
+// Names count as equal when `name_key` is. All this is a function of the tracks in the library, whatever order they came in.
+
+const NO_ARTIST: str = "Local files";
+const MANY_ARTISTS: str = "Various Artists";
+
+/// A name for comparing: lower case, without accents, and with single spaces only between words.
+fn name_key(name: str) -> Result<String, String> {
+    let mut key = folded(name)?;
+    for space in ["%C2%A0", "%E3%80%80", "%09", "%0A", "%0D"] { key = key.replace(std::http::decode(space), " "); } // the no-break and the ideographic one too
+    let words = key.split(" ").filter(|word: &String| -> bool { word.len() > 0 }).join(" ");
+    // A name of accents alone would lose everything.
+    Result::Ok(if words == "" { str_from(name.trim()) } else { words })
 }
 
-struct Unread { id: i64, path: String }
+fn same_letters(text: str, at: i64, word: str) -> bool {
+    if at + word.len() > text.len() { return false; }
+    for i in 0..word.len() {
+        let b = text.byte(at + i);
+        if (if b >= b'A' && b <= b'Z' { b + 32 } else { b }) != word.byte(i) { return false; }
+    }
+    true
+}
 
-/// The next tracks after `after` whose numbers this version has not read, in the order of their IDs.
-fn unread_tracks(db: Ptr, after: i64, limit: i64) -> Result<Vec<Unread>, String> {
-    let q = prepare(db, "SELECT id,path FROM tracks WHERE id>? AND tags_read<? ORDER BY id LIMIT ?")?;
+/// "X" for "X feat. Y", "X ft Y" and "X (featuring Y)".
+fn lead_artist(name: str) -> String {
+    for i in 1..name.len() {
+        let before = name.byte(i - 1);
+        if before != b' ' && before != b'(' && before != b'[' { continue; }
+        for word in ["featuring", "feat.", "feat", "ft.", "ft"] {
+            let end = i + word.len();
+            if !same_letters(name, i, word) || end >= name.len() || (name.byte(end) != b' ' && !word.ends_with(".")) { continue; }
+            let mut lead = str_from(name.slice(0, i).trim());
+            while lead.ends_with("(") || lead.ends_with("[") || lead.ends_with(",") { lead = str_from(lead.slice(0, lead.len() - 1).trim()); }
+            let guest = name.slice(end, name.len());
+            // "Little Feat & Friends" is a band.
+            if lead != "" && guest.trim() != "" && !guest.starts_with(" &") && !same_letters(guest, 0, " and ") { return lead; }
+        }
+    }
+    str_from(name)
+}
+
+fn is_digit(b: u8) -> bool { b >= b'0' && b <= b'9' }
+
+/// "CD1", "Disc 2" and "disk-03 (live)", but not "CDs" or "Disco 2000".
+fn is_disc_folder(name: str) -> bool {
+    for word in ["cd", "disc", "disk"] {
+        if !same_letters(name, 0, word) { continue; }
+        let mut i = word.len();
+        while i < name.len() && std::path::last_byte(" _-.#", name.byte(i), 0) >= 0 { i += 1; }
+        let first = i;
+        while i < name.len() && is_digit(name.byte(i)) { i += 1; }
+        if i == first || i - first > 3 { continue; }
+        if i == name.len() || std::path::last_byte(" _-.,:([", name.byte(i), 0) >= 0 { return true; }
+    }
+    false
+}
+
+fn parent(path: str) -> String {
+    let directory = std::path::dirname(path);
+    if directory == "." { str_from("/") } else { directory }
+}
+
+/// The folder of the album that this file belongs to.
+fn album_folder(path: str) -> String {
+    let directory = parent(path);
+    if is_disc_folder(std::path::basename(directory)) { parent(directory) } else { directory }
+}
+
+fn artist_album(title: str, artist: str) -> String { format("artist\n{}\n{}", [str_from(title), str_from(artist)]) }
+fn shared_folder_album(title: str, folder: str) -> String { format("folder\n{}\n{}", [str_from(title), str_from(folder)]) }
+
+/// The tracks with one album title in one folder. A new, changed or removed track matters to these.
+struct Share { key: String, folder: String }
+
+fn shares_of(db: Ptr, sql: str, id: i64) -> Result<Vec<Share>, String> {
+    let q = prepare(db, sql)?;
+    bind_int(db, &q, 1, id)?;
+    let mut found: Vec<Share> = Vec::new();
+    while next_row(db, &q)? { found.push(Share { key: column_text(db, &q, 0)?, folder: column_text(db, &q, 1)? }); }
+    Result::Ok(found)
+}
+
+/// What decides about a share. The artists are those of its tracks without an album artist.
+struct Credits { album_artists: i64, album_artist: String, flagged: bool, artists: i64, artist: String }
+
+fn credits(db: Ptr, share: &Share) -> Result<Credits, String> {
+    let q = prepare(db, "SELECT count(DISTINCT iif(by_album_artist,credit_key,NULL)), coalesce(max(iif(by_album_artist,credit_key,NULL)),''),
+        coalesce(max(iif(by_album_artist,0,compilation)),0), count(DISTINCT iif(by_album_artist OR credit_key='',NULL,credit_key)),
+        coalesce(max(iif(by_album_artist,NULL,credit_key)),'') FROM tracks WHERE album_key=? AND folder=?")?;
+    bind_text(db, &q, 1, share.key)?;
+    bind_text(db, &q, 2, share.folder)?;
+    next_row(db, &q)?;
+    Result::Ok(Credits { album_artists: sqlite3_column_int64(&q, 0), album_artist: column_text(db, &q, 1)?, flagged: sqlite3_column_int64(&q, 2) > 0,
+        artists: sqlite3_column_int64(&q, 3), artist: column_text(db, &q, 4)? })
+}
+
+fn place_others(db: Ptr, share: &Share, place: str) -> Result<(), String> {
+    let q = prepare(db, "UPDATE tracks SET place=?3 WHERE album_key=?1 AND folder=?2 AND by_album_artist=0 AND place<>?3")?;
+    bind_text(db, &q, 1, share.key)?;
+    bind_text(db, &q, 2, share.folder)?;
+    bind_text(db, &q, 3, place)?;
+    finish(db, &q)
+}
+
+// The folders with a title that a compilation flag joins: any flag counts for all tracks there, unless one album artist decides.
+const FLAGGED_FOLDERS: str = "SELECT folder, count(DISTINCT iif(by_album_artist OR credit_key='',NULL,credit_key)) AS artists,
+    coalesce(max(iif(by_album_artist,NULL,credit_key)),'') AS artist FROM tracks WHERE album_key=?1 GROUP BY folder
+    HAVING max(iif(by_album_artist,0,compilation))=1 AND count(DISTINCT iif(by_album_artist,credit_key,NULL))<>1";
+
+/// Every flagged folder with this title is one album, so one of them can change the credit of all. Returns its place, or "".
+/// One query for all folders, as there can be thousands.
+fn place_compilation(db: Ptr, key: str) -> Result<String, String> {
+    if album_with(db, "SELECT 1 FROM tracks WHERE album_key=? AND compilation=1 AND by_album_artist=0 LIMIT 1", key)? == 0 { return Result::Ok(str_new()); }
+    let artist = {
+        let q = prepare(db, format("SELECT count(*), max(artists)>1 OR count(DISTINCT nullif(artist,''))>1, coalesce(max(artist),'') FROM ({})", [str_from(FLAGGED_FOLDERS)]))?;
+        bind_text(db, &q, 1, key)?;
+        next_row(db, &q)?;
+        if sqlite3_column_int64(&q, 0) == 0 { return Result::Ok(str_new()); }
+        if sqlite3_column_int64(&q, 1) == 1 { name_key(MANY_ARTISTS)? } else { column_text(db, &q, 2)? }
+    };
+    let place = artist_album(key, artist);
+    let q = prepare(db, format("UPDATE tracks SET place=?2 WHERE album_key=?1 AND by_album_artist=0 AND place<>?2 AND folder IN (SELECT folder FROM ({}))", [str_from(FLAGGED_FOLDERS)]))?;
+    bind_text(db, &q, 1, key)?;
+    bind_text(db, &q, 2, place)?;
+    finish(db, &q)?;
+    Result::Ok(place)
+}
+
+/// Decides for the tracks of this share, except those that `place_compilation` decides for.
+fn place_share(db: Ptr, share: &Share) -> Result<(), String> {
+    {
+        let q = prepare(db, "UPDATE tracks SET place=?3||credit_key WHERE album_key=?1 AND folder=?2 AND by_album_artist=1 AND place<>?3||credit_key")?;
+        bind_text(db, &q, 1, share.key)?;
+        bind_text(db, &q, 2, share.folder)?;
+        bind_text(db, &q, 3, artist_album(share.key, ""))?;
+        finish(db, &q)?;
+    }
+    let c = credits(db, share)?;
+    if c.album_artists == 1 { return place_others(db, share, artist_album(share.key, c.album_artist)); }
+    if c.flagged { return Result::Ok(()); }
+    place_others(db, share, if c.artists < 2 { artist_album(share.key, c.artist) } else { shared_folder_album(share.key, share.folder) })
+}
+
+/// Puts all tracks that these shares matter to into the albums where they belong. The decisions come first,
+/// as an album can only go on under another name when all its tracks go there.
+fn regroup(db: Ptr, shares: &Vec<Share>) -> Result<(), String> {
+    let mut distinct: std::map::Map<String, Share> = std::map::new();
+    let mut titles: std::map::Map<String, bool> = std::map::new();
+    for share in shares {
+        if share.key == "" { continue; }
+        distinct.insert(shared_folder_album(share.key, share.folder), share.clone());
+        titles.insert(share.key, true);
+    }
+    let mut places: std::map::Map<String, bool> = std::map::new();
+    for share in distinct.values() { place_share(db, &share)?; }
+    for title in titles.keys() {
+        let place = place_compilation(db, title)?;
+        if place != "" { places.insert(place, true); }
+    }
+    for share in distinct.values() {
+        let q = prepare(db, "SELECT DISTINCT place FROM tracks WHERE album_key=? AND folder=?")?;
+        bind_text(db, &q, 1, share.key)?;
+        bind_text(db, &q, 2, share.folder)?;
+        while next_row(db, &q)? { places.insert(column_text(db, &q, 0)?, true); }
+    }
+    for place in places.keys() { settle(db, place)?; }
+    Result::Ok(())
+}
+
+fn album_with(db: Ptr, sql: str, text: str) -> Result<i64, String> {
+    let q = prepare(db, sql)?;
+    bind_text(db, &q, 1, text)?;
+    if next_row(db, &q)? { return Result::Ok(sqlite3_column_int64(&q, 0)); }
+    Result::Ok(0)
+}
+
+fn album_at(db: Ptr, place: str) -> Result<i64, String> { album_with(db, "SELECT id FROM albums WHERE identity=?", place) }
+
+fn album_of(db: Ptr, track: i64) -> Result<i64, String> {
+    let q = prepare(db, "SELECT album FROM tracks WHERE id=?")?;
+    bind_int(db, &q, 1, track)?;
+    if next_row(db, &q)? { return Result::Ok(sqlite3_column_int64(&q, 0)); }
+    Result::Ok(0)
+}
+
+fn is_empty(db: Ptr, album: i64) -> Result<bool, String> {
+    let q = prepare(db, "SELECT 1 FROM tracks WHERE album=? LIMIT 1")?;
+    bind_int(db, &q, 1, album)?;
+    Result::Ok(!next_row(db, &q)?)
+}
+
+/// Whether all tracks of an album go to this place. One that no rescan has read counts as going there when it is in the same
+/// folder; another keeps the album, as its file can stay away for long.
+fn goes_to(db: Ptr, album: i64, place: str) -> Result<bool, String> {
+    let q = prepare(db, "SELECT tags_read<?3,path FROM tracks WHERE album=?1 AND place<>?2")?;
+    bind_int(db, &q, 1, album)?;
+    bind_text(db, &q, 2, place)?;
+    bind_int(db, &q, 3, TAGS_VERSION)?;
+    while next_row(db, &q)? {
+        if sqlite3_column_int64(&q, 0) == 0 { return Result::Ok(false); }
+        let beside = prepare(db, "SELECT 1 FROM tracks WHERE place=? AND folder=? LIMIT 1")?;
+        bind_text(db, &beside, 1, place)?;
+        bind_text(db, &beside, 2, album_folder(column_text(db, &q, 1)?))?;
+        if !next_row(db, &beside)? { return Result::Ok(false); }
+    }
+    Result::Ok(true)
+}
+
+fn identify(db: Ptr, album: i64, place: str) -> Result<(), String> {
+    change(db, "DELETE FROM folder_albums WHERE album=?", album)?;
+    let q = prepare(db, "UPDATE albums SET identity=? WHERE id=?")?;
+    bind_text(db, &q, 1, place)?;
+    bind_int(db, &q, 2, album)?;
+    finish(db, &q)
+}
+
+/// Gathers the tracks of one place in one album. An album that would be left empty becomes that album, so that it keeps its ID and cover.
+fn settle(db: Ptr, place: str) -> Result<(), String> {
+    let mut target = album_at(db, place)?;
+    let mut sources: Vec<i64> = Vec::new();
+    {
+        let q = prepare(db, "SELECT DISTINCT album FROM tracks WHERE place=? AND album<>? ORDER BY album")?;
+        bind_text(db, &q, 1, place)?;
+        bind_int(db, &q, 2, target)?;
+        while next_row(db, &q)? { sources.push(sqlite3_column_int64(&q, 0)); }
+    }
+    if sources.is_empty() { return Result::Ok(()); }
+    if target == 0 {
+        for album in &sources { if target == 0 && goes_to(db, album, place)? { target = album; } }
+        if target == 0 { target = add_album(db, "", "", -1)?; }
+        identify(db, target, place)?;
+    }
+    {
+        let q = prepare(db, "UPDATE tracks SET album=?1 WHERE place=?2 AND album<>?1")?;
+        bind_int(db, &q, 1, target)?;
+        bind_text(db, &q, 2, place)?;
+        finish(db, &q)?;
+    }
+    for album in sources { if album != target { vacate(db, album, target)?; } }
+    refresh(db, target)
+}
+
+/// After tracks went from one album to another.
+fn vacate(db: Ptr, album: i64, target: i64) -> Result<(), String> {
+    if !is_empty(db, album)? { return refresh(db, album); }
+    if cover_rank(db, album)? > cover_rank(db, target)? {
+        let q = prepare(db, "INSERT INTO album_covers(album,path) SELECT ?1,path FROM album_covers WHERE album=?2 ON CONFLICT(album) DO UPDATE SET path=excluded.path")?;
+        bind_int(db, &q, 1, target)?;
+        bind_int(db, &q, 2, album)?;
+        finish(db, &q)?;
+        let choice = prepare(db, "UPDATE albums SET cover_choice=(SELECT cover_choice FROM albums WHERE id=?2) WHERE id=?1")?;
+        bind_int(db, &choice, 1, target)?;
+        bind_int(db, &choice, 2, album)?;
+        finish(db, &choice)?;
+    }
+    drop_album(db, album)
+}
+
+/// No cover, one that came with the music, one that the user may have chosen, one that the user chose.
+fn cover_rank(db: Ptr, album: i64) -> Result<i64, String> {
+    let q = prepare(db, "SELECT CASE cover_choice WHEN 1 THEN 3 WHEN -1 THEN 2 ELSE 1 END FROM albums JOIN album_covers ON album=id WHERE id=?")?;
+    bind_int(db, &q, 1, album)?;
+    if next_row(db, &q)? { return Result::Ok(sqlite3_column_int64(&q, 0)); }
+    Result::Ok(0)
+}
+
+/// The spelling that most tracks have, or the first in the alphabet of several. "" when there is none.
+fn usual_spelling(db: Ptr, sql: str, id: i64, text: str) -> Result<String, String> {
+    let q = prepare(db, format("SELECT name FROM ({}) GROUP BY name ORDER BY count(*) DESC,name LIMIT 1", [str_from(sql)]))?;
+    bind_int(db, &q, 1, id)?;
+    bind_text(db, &q, 2, text)?;
+    if next_row(db, &q)? { return column_text(db, &q, 0); }
+    Result::Ok(str_new())
+}
+
+/// Title and artist of an album as its tracks have them. Nothing changes for an album without tracks that a rescan has read.
+fn refresh(db: Ptr, album: i64) -> Result<(), String> {
+    let identity = {
+        let q = prepare(db, "SELECT coalesce(identity,'') FROM albums WHERE id=?")?;
+        bind_int(db, &q, 1, album)?;
+        if !next_row(db, &q)? { return Result::Ok(()); }
+        column_text(db, &q, 0)?
+    };
+    let mut title = str_new();
+    let mut artist = str_new();
+    if identity == "" {
+        let q = prepare(db, "SELECT count(DISTINCT nullif(credit_key,'')), coalesce(max(credit_key),''), count(*)
+            FROM tracks JOIN folder_albums USING(album) WHERE album=? AND tags_read>=?")?;
+        bind_int(db, &q, 1, album)?;
+        bind_int(db, &q, 2, TAGS_VERSION)?;
+        next_row(db, &q)?;
+        if sqlite3_column_int64(&q, 2) == 0 { return Result::Ok(()); }
+        artist = if sqlite3_column_int64(&q, 0) > 1 { str_from(MANY_ARTISTS) }
+            else { usual_spelling(db, "SELECT credit AS name FROM tracks WHERE album=? AND credit_key=? AND credit<>''", album, column_text(db, &q, 1)?)? };
+    } else {
+        title = usual_spelling(db, "SELECT album_title AS name FROM tracks WHERE album=? AND place=?", album, identity)?;
+        if title == "" { return Result::Ok(()); }
+        let parts = identity.split("\n");
+        artist = if parts[0] == "folder" { str_from(MANY_ARTISTS) }
+            else { usual_spelling(db, "SELECT credit AS name FROM tracks WHERE album=? AND credit_key=? AND credit<>''", album, parts[2])? };
+        if artist == "" && parts[2] != "" { artist = str_from(MANY_ARTISTS); }
+    }
+    if artist == "" { artist = str_from(NO_ARTIST); }
+    let q = prepare(db, "UPDATE albums SET title=iif(?2='',title,?2), title_key=iif(?2='',title_key,?3), artist=?4 WHERE id=?1 AND (artist<>?4 OR (?2<>'' AND title<>?2))")?;
+    bind_int(db, &q, 1, album)?;
+    bind_text(db, &q, 2, title)?;
+    bind_text(db, &q, 3, name_key(title)?)?;
+    bind_text(db, &q, 4, artist)?;
+    finish(db, &q)
+}
+
+/// Records what a file says. A `kept` track stays in its album, whatever the file says about that.
+fn set_facts(db: Ptr, track: i64, path: str, artist: str, tags: &sound::Tags, stamp: &sound::Stamp, kept: bool) -> Result<Share, String> {
+    let key = if kept || tags.album == "" { str_new() } else { name_key(tags.album)? };
+    let folder = if key == "" { parent(path) } else { album_folder(path) };
+    let album_artist = name_key(tags.album_artist)?;
+    let credit = if album_artist != "" { tags.album_artist.clone() } else if artist == NO_ARTIST { str_new() } else { lead_artist(artist) };
+    let q = prepare(db, "UPDATE tracks SET number=?2,disc=?3,genre=?4,year=?5,compilation=?6,album_title=?7,album_key=?8,folder=?9,
+        by_album_artist=?10,credit=?11,credit_key=?12,modified=?13,size=?14,tags_read=?15,place='' WHERE id=?1")?;
+    bind_int(db, &q, 1, track)?;
+    bind_int(db, &q, 2, tags.track)?;
+    bind_int(db, &q, 3, tags.disc)?;
+    bind_text(db, &q, 4, tags.genre)?;
+    bind_int(db, &q, 5, tags.year)?;
+    bind_int(db, &q, 6, if tags.compilation { 1 } else { 0 })?;
+    bind_text(db, &q, 7, tags.album)?;
+    bind_text(db, &q, 8, key)?;
+    bind_text(db, &q, 9, folder)?;
+    bind_int(db, &q, 10, if album_artist != "" { 1 } else { 0 })?;
+    bind_text(db, &q, 11, credit)?;
+    bind_text(db, &q, 12, if album_artist != "" { album_artist } else { name_key(credit)? })?;
+    bind_int(db, &q, 13, stamp.modified)?;
+    bind_int(db, &q, 14, stamp.size)?;
+    bind_int(db, &q, 15, TAGS_VERSION)?;
+    finish(db, &q)?;
+    Result::Ok(Share { key: key, folder: folder })
+}
+
+struct Names { title: String, artist: String }
+
+/// What the library calls a recording. One without a title has the name of its file.
+fn names(path: str, tags: &sound::Tags) -> Names {
+    let name = std::path::basename(path);
+    let dot = std::path::last_byte(name, b'.', 0);
+    Names {
+        title: if tags.title != "" { tags.title.clone() } else if dot > 0 { name.slice(0, dot) } else { name },
+        artist: if tags.artist != "" { tags.artist.clone() } else if tags.album_artist != "" { tags.album_artist.clone() } else { str_from(NO_ARTIST) },
+    }
+}
+
+/// The album of all recordings in this folder that have no album tag.
+fn untagged_album(db: Ptr, path: str) -> Result<i64, String> {
+    let directory = parent(path);
+    let name = std::path::basename(directory);
+    folder_album(db, directory, if name == "" { str_from("Imports") } else { name }, NO_ARTIST)
+}
+
+/// Called inside a write transaction, for a path that the library does not have. Returns the album.
+fn add_song(db: Ptr, path: str, duration: i64, tags: &sound::Tags, stamp: &sound::Stamp) -> Result<i64, String> {
+    let names = names(path, tags);
+    if name_key(tags.album)? == "" {
+        let album = untagged_album(db, path)?;
+        let track = add_track(db, album, names.title, names.artist, path, duration)?;
+        set_facts(db, track, path, names.artist, tags, stamp, false)?;
+        refresh(db, album)?;
+        return Result::Ok(album);
+    }
+    // Mostly the place of the new track is that of its artist. If not, `regroup` moves it on.
+    let credit = if tags.album_artist != "" { tags.album_artist.clone() } else if names.artist == NO_ARTIST { str_new() } else { lead_artist(names.artist) };
+    let place = artist_album(name_key(tags.album)?, name_key(credit)?);
+    let mut album = album_at(db, place)?;
+    if album == 0 {
+        album = add_album(db, tags.album, if credit == "" { str_from(NO_ARTIST) } else { credit.clone() }, -1)?;
+        identify(db, album, place)?;
+    }
+    let track = add_track(db, album, names.title, names.artist, path, duration)?;
+    let mut shares: Vec<Share> = Vec::new();
+    shares.push(set_facts(db, track, path, names.artist, tags, stamp, false)?);
+    regroup(db, &shares)?;
+    album = album_of(db, track)?;
+    // One more track with the usual spelling changes nothing, and a large album has many tracks to count.
+    let agrees = {
+        let q = prepare(db, "SELECT title=?2 AND artist IN (?3,?4) FROM albums WHERE id=?1")?;
+        bind_int(db, &q, 1, album)?;
+        bind_text(db, &q, 2, tags.album)?;
+        bind_text(db, &q, 3, credit)?;
+        bind_text(db, &q, 4, MANY_ARTISTS)?;
+        next_row(db, &q)? && sqlite3_column_int64(&q, 0) == 1
+    };
+    if !agrees { refresh(db, album)?; }
+    Result::Ok(album)
+}
+
+/// A track as a rescan needs it. `size` is -1 when no rescan has seen the file.
+struct Known { id: i64, path: String, modified: i64, size: i64, tags_read: i64 }
+
+/// The next tracks after `after`, in the order of their IDs.
+fn known_tracks(db: Ptr, after: i64, limit: i64) -> Result<Vec<Known>, String> {
+    let q = prepare(db, "SELECT id,path,modified,size,tags_read FROM tracks WHERE id>? ORDER BY id LIMIT ?")?;
     bind_int(db, &q, 1, after)?;
-    bind_int(db, &q, 2, TAGS_VERSION)?;
-    bind_int(db, &q, 3, limit)?;
-    let mut items: Vec<Unread> = Vec::new();
-    while next_row(db, &q)? { items.push(Unread { id: sqlite3_column_int64(&q, 0), path: column_text(db, &q, 1)? }); }
+    bind_int(db, &q, 2, limit)?;
+    let mut items: Vec<Known> = Vec::new();
+    while next_row(db, &q)? {
+        items.push(Known { id: sqlite3_column_int64(&q, 0), path: column_text(db, &q, 1)?, modified: sqlite3_column_int64(&q, 2),
+            size: sqlite3_column_int64(&q, 3), tags_read: sqlite3_column_int64(&q, 4) });
+    }
     Result::Ok(items)
+}
+
+/// Whether an album is named as this file would have it, and not by hand.
+fn follows_tags(db: Ptr, album: i64, path: str, tags: &sound::Tags) -> Result<bool, String> {
+    let key = name_key(tags.album)?;
+    let directory = parent(path);
+    if key == "" && album_with(db, "SELECT album FROM folder_albums WHERE directory=?", directory)? == album { return Result::Ok(true); }
+    let q = prepare(db, "SELECT 1 FROM albums WHERE id=? AND title_key=?")?;
+    bind_int(db, &q, 1, album)?;
+    bind_text(db, &q, 2, if key == "" { name_key(std::path::basename(directory))? } else { key })?;
+    next_row(db, &q)
+}
+
+/// What a rescan found in a file. `duration` is -1 for a file that has not changed since the library first saw it.
+struct Fresh { known: Known, duration: i64, tags: sound::Tags, stamp: sound::Stamp }
+
+/// All that the user can see of a track and its album.
+fn fingerprint(db: Ptr, track: i64) -> Result<String, String> {
+    let q = prepare(db, "SELECT album||char(10)||t.title||char(10)||t.artist||char(10)||duration||char(10)||number||char(10)||disc||char(10)||genre||char(10)||year
+        ||char(10)||a.title||char(10)||a.artist FROM tracks t JOIN albums a ON a.id=album WHERE t.id=?")?;
+    bind_int(db, &q, 1, track)?;
+    if next_row(db, &q)? { return column_text(db, &q, 0); }
+    Result::Ok(str_new())
+}
+
+fn has_path(db: Ptr, track: i64, path: str) -> Result<bool, String> {
+    let q = prepare(db, "SELECT 1 FROM tracks WHERE id=? AND path=?")?;
+    bind_int(db, &q, 1, track)?;
+    bind_text(db, &q, 2, path)?;
+    next_row(db, &q)
+}
+
+struct Refreshed { updated: i64, unchanged: i64, look_for_cover: Vec<String> }
+
+/// Takes over what a rescan has read, within a write transaction. IDs, playlists and history stay. A file that has not changed
+/// keeps the names in the library and an album that was named by hand; one that has changed gets everything from its tags.
+/// Tracks that were removed meanwhile are left out.
+fn take_over(db: Ptr, files: &Vec<Fresh>) -> Result<Refreshed, String> {
+    let mut before: Vec<String> = Vec::new();
+    let mut albums: Vec<i64> = Vec::new();
+    let mut shares: Vec<Share> = Vec::new();
+    for file in files {
+        let id = file.known.id;
+        if !has_path(db, id, file.known.path)? { before.push(str_new()); albums.push(0); continue; }
+        before.push(fingerprint(db, id)?);
+        let album = album_of(db, id)?;
+        albums.push(album);
+        shares.extend(&shares_of(db, "SELECT album_key,folder FROM tracks WHERE id=?", id)?);
+        let has_changed = file.duration >= 0;
+        if has_changed {
+            let names = names(file.known.path, &file.tags);
+            let q = prepare(db, "UPDATE tracks SET title=?,artist=?,duration=?,features='' WHERE id=?")?;
+            bind_text(db, &q, 1, names.title)?;
+            bind_text(db, &q, 2, names.artist)?;
+            bind_int(db, &q, 3, file.duration)?;
+            bind_int(db, &q, 4, id)?;
+            finish(db, &q)?;
+        }
+        let artist = {
+            let q = prepare(db, "SELECT artist FROM tracks WHERE id=?")?;
+            bind_int(db, &q, 1, id)?;
+            next_row(db, &q)?;
+            column_text(db, &q, 0)?
+        };
+        let kept = !has_changed && !follows_tags(db, album, file.known.path, &file.tags)?;
+        let share = set_facts(db, id, file.known.path, artist, &file.tags, &file.stamp, kept)?;
+        if share.key != "" { shares.push(share); }
+        else if !kept {
+            let home = untagged_album(db, file.known.path)?;
+            if home != album {
+                let q = prepare(db, "UPDATE tracks SET album=? WHERE id=?")?;
+                bind_int(db, &q, 1, home)?;
+                bind_int(db, &q, 2, id)?;
+                finish(db, &q)?;
+                vacate(db, album, home)?;
+            }
+        }
+    }
+    regroup(db, &shares)?;
+    let mut result = Refreshed { updated: 0, unchanged: 0, look_for_cover: Vec::new() };
+    let mut refreshed: std::map::Map<i64, bool> = std::map::new();
+    for i in 0..files.len() {
+        if albums[i] == 0 { continue; }
+        let id = files[i].known.id;
+        for album in [albums[i], album_of(db, id)?] {
+            if !refreshed.contains(album) { refreshed.insert(album, true); refresh(db, album)?; }
+        }
+        if fingerprint(db, id)? == before[i] { result.unchanged += 1; } else { result.updated += 1; }
+        if files[i].duration >= 0 || album_of(db, id)? != albums[i] { result.look_for_cover.push(files[i].known.path.clone()); }
+    }
+    Result::Ok(result)
+}
+
+/// A cover from an earlier release, and some tracks of its album.
+struct OldCover { album: i64, cover: String, paths: Vec<String> }
+
+/// The covers that may meet another one when the albums of these tracks are joined, and of which nobody knows who chose them.
+fn doubtful_covers(db: Ptr, files: &Vec<Fresh>) -> Result<Vec<OldCover>, String> {
+    let mut found: Vec<OldCover> = Vec::new();
+    let mut seen: std::map::Map<i64, bool> = std::map::new();
+    for file in files {
+        let album = album_of(db, file.known.id)?;
+        if seen.contains(album) { continue; }
+        seen.insert(album, true);
+        let q = prepare(db, "SELECT c.path FROM albums a JOIN album_covers c ON c.album=a.id WHERE a.id=? AND a.cover_choice=-1 AND EXISTS(
+            SELECT 1 FROM albums b JOIN album_covers d ON d.album=b.id WHERE b.title_key=a.title_key AND b.id<>a.id AND d.path<>c.path)")?;
+        bind_int(db, &q, 1, album)?;
+        if !next_row(db, &q)? { continue; }
+        let mut old = OldCover { album: album, cover: column_text(db, &q, 0)?, paths: Vec::new() };
+        let songs = prepare(db, "SELECT path FROM tracks WHERE album=? ORDER BY id LIMIT 3")?;
+        bind_int(db, &songs, 1, album)?;
+        while next_row(db, &songs)? { old.paths.push(column_text(db, &songs, 0)?); }
+        found.push(old);
+    }
+    Result::Ok(found)
+}
+
+fn settle_cover(db: Ptr, album: i64, cover: str, chosen: bool) -> Result<(), String> {
+    let q = prepare(db, "UPDATE albums SET cover_choice=? WHERE id=? AND cover_choice=-1 AND EXISTS(SELECT 1 FROM album_covers c WHERE c.album=albums.id AND c.path=?)")?;
+    bind_int(db, &q, 1, if chosen { 1 } else { 0 })?;
+    bind_int(db, &q, 2, album)?;
+    bind_text(db, &q, 3, cover)?;
+    finish(db, &q)
+}
+
+/// The album of all tracks directly in this folder, or 0 when they are in several.
+fn only_album_in(db: Ptr, directory: str) -> Result<i64, String> {
+    let q = prepare(db, "SELECT CASE WHEN min(album)=max(album) THEN min(album) ELSE 0 END FROM tracks
+        WHERE path>?1 AND path<?2 AND instr(substr(path,length(?1)+1),'/')=0 AND substr(path,1,1)='/'")?;
+    let prefix = std::path::join(directory, "");
+    bind_text(db, &q, 1, prefix)?;
+    bind_text(db, &q, 2, format("{}0", [prefix.slice(0, prefix.len() - 1)]))?; // '0' follows '/'
+    next_row(db, &q)?;
+    Result::Ok(sqlite3_column_int64(&q, 0))
 }
 
 /// Runs one statement whose only parameter is an ID.
@@ -529,21 +1132,14 @@ fn drop_album(db: Ptr, id: i64) -> Result<(), String> {
 /// Takes a track out of the library, and its album when that was the last one. The file stays as it is.
 fn remove_track(db: Ptr, id: i64) -> Result<(), String> {
     transaction(db, || -> Result<(), String> {
-        let album = {
-            let q = prepare(db, "SELECT album FROM tracks WHERE id=?")?;
-            bind_int(db, &q, 1, id)?;
-            if !next_row(db, &q)? { return Result::Err(str_from("Track not found")); }
-            sqlite3_column_int64(&q, 0)
-        };
+        let album = album_of(db, id)?;
+        if album == 0 { return Result::Err(str_from("Track not found")); }
+        let shares = shares_of(db, "SELECT album_key,folder FROM tracks WHERE id=?", id)?;
         change(db, "DELETE FROM playlist_tracks WHERE track=?", id)?;
         change(db, "DELETE FROM tracks WHERE id=?", id)?;
-        let empty = {
-            let q = prepare(db, "SELECT 1 FROM tracks WHERE album=? LIMIT 1")?;
-            bind_int(db, &q, 1, album)?;
-            !next_row(db, &q)?
-        };
-        if empty { drop_album(db, album)?; }
-        Result::Ok(())
+        if is_empty(db, album)? { drop_album(db, album)?; }
+        regroup(db, &shares)?;
+        refresh(db, album)
     })
 }
 
@@ -551,9 +1147,11 @@ fn remove_track(db: Ptr, id: i64) -> Result<(), String> {
 fn remove_album(db: Ptr, id: i64) -> Result<(), String> {
     transaction(db, || -> Result<(), String> {
         has_album(db, id)?;
+        let shares = shares_of(db, "SELECT DISTINCT album_key,folder FROM tracks WHERE album=?", id)?;
         change(db, "DELETE FROM playlist_tracks WHERE track IN (SELECT id FROM tracks WHERE album=?)", id)?;
         change(db, "DELETE FROM tracks WHERE album=?", id)?;
-        drop_album(db, id)
+        drop_album(db, id)?;
+        regroup(db, &shares)
     })
 }
 
@@ -577,6 +1175,74 @@ fn remove_from_playlist(db: Ptr, playlist: i64, track: i64) -> Result<(), String
         return Result::Err(str_from("Track is not in this playlist"));
     }
     Result::Ok(())
+}
+
+/// One for each track, in the order of their IDs.
+fn details(db: Ptr) -> Result<Vec<Detail>, String> {
+    let q = prepare(db, "SELECT id,genre,year,added,plays,played,features FROM tracks ORDER BY id")?;
+    let mut items: Vec<Detail> = Vec::new();
+    while next_row(db, &q)? {
+        items.push(Detail { id: sqlite3_column_int64(&q, 0), genre: column_text(db, &q, 1)?, year: sqlite3_column_int64(&q, 2), added: sqlite3_column_int64(&q, 3),
+            plays: sqlite3_column_int64(&q, 4), played: sqlite3_column_int64(&q, 5), features: column_text(db, &q, 6)? });
+    }
+    Result::Ok(items)
+}
+
+fn mark_played(db: Ptr, id: i64) -> Result<(), String> {
+    let q = prepare(db, "UPDATE tracks SET plays=plays+1,played=? WHERE id=?")?;
+    bind_int(db, &q, 1, clock_ms())?;
+    bind_int(db, &q, 2, id)?;
+    finish(db, &q)?;
+    if sqlite3_changes(db) == 0 { return Result::Err(str_from("Track not found")); }
+    Result::Ok(())
+}
+
+/// Refused when the ID has gone to another file since `path` was examined.
+fn set_features(db: Ptr, id: i64, path: str, features: str) -> Result<(), String> {
+    let q = prepare(db, "UPDATE tracks SET features=? WHERE id=? AND path=?")?;
+    bind_text(db, &q, 1, features)?;
+    bind_int(db, &q, 2, id)?;
+    bind_text(db, &q, 3, path)?;
+    finish(db, &q)?;
+    if sqlite3_changes(db) == 0 { return Result::Err(str_from("Track not found")); }
+    Result::Ok(())
+}
+
+/// A new playlist with these tracks in this order, or none at all. A repeated track is on it once.
+fn save_playlist(db: Ptr, title: str, tracks: &Vec<i64>) -> Result<i64, String> {
+    let mut id = 0;
+    {
+        let made = &mut id;
+        transaction(db, || -> Result<(), String> {
+            made = create_playlist(db, title)?;
+            for track in tracks { add_to_playlist(db, made, track)?; }
+            Result::Ok(())
+        })?;
+    }
+    Result::Ok(id)
+}
+
+/// The track of this absolute path, or 0.
+fn track_at(db: Ptr, path: str) -> Result<i64, String> {
+    album_with(db, "SELECT id FROM tracks WHERE substr(path,1,1)='/' AND path=? ORDER BY id LIMIT 1", path)
+}
+
+/// Makes the playlist of this file, or gives the one that it made before these tracks. That one keeps its ID and the title
+/// that it has by now. Tracks that were removed meanwhile are left out.
+fn save_playlist_file(db: Ptr, path: str, title: str, tracks: &Vec<i64>) -> Result<(), String> {
+    transaction(db, || -> Result<(), String> {
+        let mut playlist = album_with(db, "SELECT playlist FROM playlist_files WHERE path=?", path)?;
+        if playlist == 0 {
+            playlist = create_playlist(db, title)?;
+            let q = prepare(db, "INSERT INTO playlist_files(path,playlist) VALUES(?,?)")?;
+            bind_text(db, &q, 1, path)?;
+            bind_int(db, &q, 2, playlist)?;
+            finish(db, &q)?;
+        }
+        change(db, "DELETE FROM playlist_tracks WHERE playlist=?", playlist)?;
+        for track in tracks { if album_of(db, track)? > 0 { add_to_playlist(db, playlist, track)?; } }
+        Result::Ok(())
+    })
 }
 
 fn test_music_library_and_playlist_order() {
@@ -676,9 +1342,37 @@ fn remove_migration_file(path: str) -> bool {
     remove_file(path) && rmdir(cstr_from(std::path::dirname(path))) == 0
 }
 
+/// An empty library as the first release made it.
+fn earlier_library(path: str) -> Ptr {
+    remove_file(path);
+    let mut db = null_ptr();
+    assert(sqlite3_open(cstr_from(path), &mut db) == 0, "create the earlier library");
+    execute(db, SCHEMA).unwrap();
+    execute(db, "DROP TABLE library_migrations; COMMIT").unwrap();
+    db
+}
+
+fn earlier_album(db: Ptr, title: str, artist: str) -> i64 {
+    let q = prepare(db, "INSERT INTO albums(title,artist,art) VALUES(?,?,0)").unwrap();
+    bind_text(db, &q, 1, title).unwrap();
+    bind_text(db, &q, 2, artist).unwrap();
+    finish(db, &q).unwrap();
+    sqlite3_last_insert_rowid(db)
+}
+
+fn earlier_track(db: Ptr, album: i64, title: str, artist: str, path: str, duration: i64) -> i64 {
+    let q = prepare(db, "INSERT INTO tracks(album,title,artist,path,duration) VALUES(?,?,?,?,?)").unwrap();
+    bind_int(db, &q, 1, album).unwrap();
+    bind_text(db, &q, 2, title).unwrap();
+    bind_text(db, &q, 3, artist).unwrap();
+    bind_text(db, &q, 4, path).unwrap();
+    bind_int(db, &q, 5, duration).unwrap();
+    finish(db, &q).unwrap();
+    sqlite3_last_insert_rowid(db)
+}
+
 fn prior_library(path: str) -> Ptr {
-    let db = open(path).unwrap();
-    execute(db, "DROP TABLE library_migrations; ALTER TABLE tracks DROP COLUMN number; ALTER TABLE tracks DROP COLUMN disc; ALTER TABLE tracks DROP COLUMN tags_read").unwrap();
+    let db = earlier_library(path);
     let names = ["Neon Tides", "Soft Focus", "Night Transit", "Glass Orchard", "Solar Echo", "Violet Hours"];
     let artists = ["Isla Static", "The Slow Room", "Interval Line", "Fleur Vector", "Sun Receiver", "Minor Signal"];
     let titles = ["Afterimage", "Tidepool", "Halation", "Still Life", "Last Metro", "Underpass",
@@ -687,11 +1381,12 @@ fn prior_library(path: str) -> Ptr {
     let night = create_playlist(db, "After Hours").unwrap();
     let morning = create_playlist(db, "Morning Light").unwrap();
     for art in 0..6 {
-        let album = add_album(db, names[art], artists[art], art).unwrap();
+        let album = earlier_album(db, names[art], artists[art]);
+        execute(db, format("UPDATE albums SET art={} WHERE id={}", [int_to_str(art), int_to_str(album)])).unwrap();
         for side in 0..2 {
             let i = art * 2 + side;
             let file = format("audio/{}.wav", [int_to_str(i)]);
-            let song = add_track(db, album, titles[i], artists[art], file, times[i]).unwrap();
+            let song = earlier_track(db, album, titles[i], artists[art], file, times[i]);
             add_to_playlist(db, if (art + side) % 2 == 0 { night } else { morning }, song).unwrap();
         }
     }
@@ -722,10 +1417,10 @@ fn test_factory_migration_preserves_imports_and_personal_edits() {
     let path = migration_test_file();
     let old = prior_library(path);
     execute(old, "UPDATE albums SET title='My renamed album' WHERE id=1; UPDATE tracks SET duration=40000 WHERE id=10;").unwrap();
-    set_cover(old, 2, "/private/covers/chosen.jpg", true).unwrap();
-    let added = add_track(old, 3, "Last Metro", "Interval Line", "/Music/audio/4.wav", 32768).unwrap();
-    let custom = add_album(old, "Neon Tides", "Isla Static", 0).unwrap();
-    let copy = add_track(old, custom, "Afterimage", "Isla Static", "audio/0.wav", 31800).unwrap();
+    execute(old, "INSERT INTO album_covers VALUES(2,'/private/covers/chosen.jpg')").unwrap();
+    let added = earlier_track(old, 3, "Last Metro", "Interval Line", "/Music/audio/4.wav", 32768);
+    let custom = earlier_album(old, "Neon Tides", "Isla Static");
+    let copy = earlier_track(old, custom, "Afterimage", "Isla Static", "audio/0.wav", 31800);
     rename_playlist(old, 1, "Night on repeat").unwrap();
     add_to_playlist(old, 2, added).unwrap();
     let namesake = create_playlist(old, "After Hours").unwrap();
@@ -808,6 +1503,18 @@ fn unnumbered_library(path: str) -> Ptr {
     db
 }
 
+fn unread(db: Ptr) -> i64 { count_rows(db, format("SELECT count(*) FROM tracks WHERE tags_read<{}", [int_to_str(TAGS_VERSION)])) }
+
+/// Gives a track numbers without grouping it. False when this track is gone or now belongs to another file.
+fn set_numbers(db: Ptr, track: i64, path: str, number: i64, disc: i64) -> Result<bool, String> {
+    if !has_path(db, track, path)? { return Result::Ok(false); }
+    let mut tags = sound::no_tags();
+    tags.track = number;
+    tags.disc = disc;
+    set_facts(db, track, path, NO_ARTIST, &tags, &sound::Stamp { modified: 0, size: -1 }, true)?;
+    Result::Ok(true)
+}
+
 fn count_rows(db: Ptr, sql: str) -> i64 {
     let q = prepare(db, sql).unwrap();
     assert(next_row(db, &q).unwrap(), "a count has one row");
@@ -827,8 +1534,8 @@ fn test_number_migration_keeps_an_existing_library() {
         let mine = tracks(db, "playlist", 2).unwrap();
         assert(mine.len() == 2 && mine[0].id == 9 && mine[1].id == 4, "the playlist keeps its members and their order");
         assert(folder_album(db, "/Music/Folder", "Folder", "Local files").unwrap() == 5, "the folder keeps its album");
-        assert(unread_tracks(db, 0, 10).unwrap().len() == 3, "every earlier import awaits a rescan");
-        assert(count_rows(db, "SELECT count(*) FROM library_migrations") == 3, "each migration ran once");
+        assert(unread(db) == 3, "every earlier import awaits a rescan");
+        assert(count_rows(db, "SELECT count(*) FROM library_migrations") == 5, "each migration ran once");
         close(db);
     }
     let db = open(path).unwrap();
@@ -837,7 +1544,7 @@ fn test_number_migration_keeps_an_existing_library() {
     close(db);
     let again = open(path).unwrap();
     let songs = tracks(again, "album", 3).unwrap();
-    assert(songs[0].id == 7 && songs[0].number == 1 && songs[1].id == 4 && unread_tracks(again, 0, 10).unwrap()[0].id == 9, "numbers survive a reopen");
+    assert(songs[0].id == 7 && songs[0].number == 1 && songs[1].id == 4 && unread(again) == 1, "numbers survive a reopen");
     close(again);
     assert(remove_migration_file(path), "remove upgrade fixture");
 }
@@ -863,7 +1570,7 @@ fn test_number_migration_rolls_back_and_retries() {
     execute(old, "DROP TRIGGER block_marker").unwrap();
     close(old);
     let db = open(path).unwrap();
-    assert(tracks(db, "playlist", 2).unwrap().len() == 2 && unread_tracks(db, 0, 10).unwrap().len() == 3, "the next open completes the upgrade");
+    assert(tracks(db, "playlist", 2).unwrap().len() == 2 && unread(db) == 3, "the next open completes the upgrade");
     close(db);
     assert(remove_migration_file(path), "remove rollback fixture");
 }
@@ -933,5 +1640,340 @@ fn test_remove_tracks_and_albums_with_everything_that_refers_to_them() {
     assert(!album_in_folder(db, folder, "/Music").unwrap(), "a removed album takes no more sidecar covers");
     remove_album(db, kept_album).unwrap();
     assert(albums(db).unwrap().is_empty() && all_tracks(db).unwrap().is_empty() && playlists(db).unwrap()[0].count == 0, "the emptied playlist stays");
+    close(db);
+}
+
+struct Song { path: str, album: str, artist: str, album_artist: str, compilation: bool }
+
+fn song_tags(s: &Song) -> sound::Tags {
+    let mut tags = sound::no_tags();
+    tags.album = str_from(s.album);
+    tags.artist = str_from(s.artist);
+    tags.album_artist = str_from(s.album_artist);
+    tags.compilation = s.compilation;
+    tags
+}
+
+const SONGS: i64 = 26;
+
+fn collection() -> [Song; 26] {
+    [
+        // One folder, other spellings, guests: one album of X.
+        Song { path: "/m/x/1", album: "Été  Hits", artist: "Xavier", album_artist: "", compilation: false },
+        Song { path: "/m/x/2", album: "ete hits ", artist: "XAVIER feat. Yo", album_artist: "", compilation: false },
+        Song { path: "/m/x/3", album: "Été  Hits", artist: "Xavier (ft. Zed)", album_artist: "", compilation: false },
+        // Different artists in one folder.
+        Song { path: "/m/mix/1", album: "Mix", artist: "A", album_artist: "", compilation: false },
+        Song { path: "/m/mix/2", album: "Mix", artist: "B", album_artist: "", compilation: false },
+        Song { path: "/m/mix/3", album: "Mix", artist: "", album_artist: "", compilation: false },
+        // The same title elsewhere, by other artists and by one of them.
+        Song { path: "/m/other/1", album: "Mix", artist: "C", album_artist: "", compilation: false },
+        Song { path: "/m/a/1", album: "Mix", artist: "A", album_artist: "", compilation: false },
+        // Two artists with one title.
+        Song { path: "/m/abba/1", album: "Greatest Hits", artist: "ABBA", album_artist: "", compilation: false },
+        Song { path: "/m/queen/1", album: "Greatest Hits", artist: "Queen", album_artist: "", compilation: false },
+        Song { path: "/m/queen/2", album: "Greatest Hits", artist: "Queen featuring Bowie", album_artist: "", compilation: false },
+        // Discs, each by one artist.
+        Song { path: "/m/box/CD1/1", album: "Box", artist: "A", album_artist: "", compilation: false },
+        Song { path: "/m/box/Disc 2/1", album: "Box", artist: "B", album_artist: "", compilation: false },
+        // Flags join folders.
+        Song { path: "/m/a/ost/1", album: "Film", artist: "A", album_artist: "", compilation: true },
+        Song { path: "/m/b/ost/1", album: "film", artist: "B", album_artist: "", compilation: true },
+        Song { path: "/m/b/ost/2", album: "Film", artist: "B", album_artist: "", compilation: false },
+        Song { path: "/m/solo/1", album: "Best", artist: "Solo", album_artist: "", compilation: true },
+        Song { path: "/m/solo2/1", album: "Best", artist: "Solo", album_artist: "", compilation: false },
+        // The album artist decides, also for the tracks beside it that lack one.
+        Song { path: "/m/t/1", album: "Tagged", artist: "P", album_artist: "Band", compilation: true },
+        Song { path: "/m/u/1", album: "Tagged", artist: "Q", album_artist: "BAND", compilation: false },
+        Song { path: "/m/u/3", album: "Tagged", artist: "Q", album_artist: "Band", compilation: false },
+        Song { path: "/m/u/2", album: "Tagged", artist: "R", album_artist: "", compilation: false },
+        Song { path: "/m/u/4", album: "Tagged", artist: "Q", album_artist: "", compilation: false },
+        // No album tag: the folder.
+        Song { path: "/m/loose/1", album: "", artist: "L", album_artist: "", compilation: false },
+        Song { path: "/m/loose/2", album: " ", artist: "l", album_artist: "", compilation: false },
+        Song { path: "/m/loose2/1", album: "", artist: "", album_artist: "", compilation: false },
+    ]
+}
+
+/// Albums as "title / artist: files", sorted, whatever their IDs.
+fn shelf(db: Ptr) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for a in albums(db).unwrap() {
+        let mut files: Vec<String> = Vec::new();
+        for t in tracks(db, "album", a.id).unwrap() { files.push(t.path.slice(3, t.path.len())); }
+        files.sort();
+        lines.push(format("{} / {}: {}", [a.title.clone(), a.artist.clone(), files.join(" ")]));
+    }
+    lines.sort();
+    lines.join("\n")
+}
+
+const SHELF: str = "Best / Solo: solo/1 solo2/1
+Box / Various Artists: box/CD1/1 box/Disc 2/1
+Film / Various Artists: a/ost/1 b/ost/1 b/ost/2
+Greatest Hits / ABBA: abba/1
+Greatest Hits / Queen: queen/1 queen/2
+Mix / A: a/1
+Mix / C: other/1
+Mix / Various Artists: mix/1 mix/2 mix/3
+Tagged / Band: t/1 u/1 u/2 u/3 u/4
+loose / L: loose/1 loose/2
+loose2 / Local files: loose2/1
+Été  Hits / Xavier: x/1 x/2 x/3";
+
+/// 0 to `n` in another order for each seed.
+fn shuffled(n: i64, seed: i64) -> Vec<i64> {
+    let mut order: Vec<i64> = Vec::new();
+    for i in 0..n { order.push(i); }
+    let mut state = seed;
+    let mut i = n - 1;
+    while i > 0 {
+        state = (state * 1103515245 + 12345) % 2147483648;
+        order.swap(i, state / 65536 % (i + 1));
+        i -= 1;
+    }
+    order
+}
+
+fn a_stamp() -> sound::Stamp { sound::Stamp { modified: 5, size: 5 } }
+
+fn test_albums_are_the_same_in_any_import_order() {
+    let songs = collection();
+    for seed in 0..60 {
+        let db = open(":memory:").unwrap();
+        for i in shuffled(SONGS, seed) {
+            begin(db).unwrap();
+            add_song(db, songs[i].path, 1000, &song_tags(&songs[i]), &a_stamp()).unwrap();
+            commit(db).unwrap();
+        }
+        let found = shelf(db);
+        assert(found == SHELF, format("order {}:\n{}", [int_to_str(seed), found]));
+        // A removal leaves what an import of the others would have made.
+        let everything = all_tracks(db).unwrap();
+        for t in &everything { if t.path == "/m/mix/2" || t.path == "/m/b/ost/1" || t.path == "/m/b/ost/2" || t.path == "/m/box/CD1/1" { remove_track(db, t.id).unwrap(); } }
+        let left = shelf(db);
+        assert(left.contains("Mix / A: a/1 mix/1 mix/3") && left.contains("Film / A: a/ost/1") && left.contains("Box / B: box/Disc 2/1"), format("after removal {}:\n{}", [int_to_str(seed), left]));
+        assert(count_rows(db, "SELECT count(*) FROM albums WHERE NOT EXISTS(SELECT 1 FROM tracks WHERE album=albums.id)") == 0, "no empty album");
+        close(db);
+    }
+}
+
+/// The library as the release before this one would have it: by exact title and album artist, or else artist.
+fn earlier_import(db: Ptr, order: Vec<i64>) {
+    let songs = collection();
+    for i in order {
+        let tags = song_tags(&songs[i]);
+        let names = names(songs[i].path, &tags);
+        let artist = if tags.album_artist != "" { tags.album_artist.clone() } else { names.artist.clone() };
+        let title = if tags.album.trim() == "" { std::path::basename(parent(songs[i].path)) } else { tags.album.clone() };
+        let mut album = {
+            let q = prepare(db, "SELECT id FROM albums WHERE title=? AND artist=? AND ?=(SELECT count(*) FROM folder_albums WHERE album=id)").unwrap();
+            bind_text(db, &q, 1, title).unwrap();
+            bind_text(db, &q, 2, artist).unwrap();
+            bind_int(db, &q, 3, if tags.album.trim() == "" { 1 } else { 0 }).unwrap();
+            if next_row(db, &q).unwrap() { sqlite3_column_int64(&q, 0) } else { 0 }
+        };
+        if tags.album.trim() == "" { album = album_with(db, "SELECT album FROM folder_albums WHERE directory=?", parent(songs[i].path)).unwrap(); }
+        if album == 0 {
+            album = earlier_album(db, title, artist);
+            if tags.album.trim() == "" { execute(db, format("INSERT INTO folder_albums VALUES('{}',{})", [parent(songs[i].path), int_to_str(album)])).unwrap(); }
+        }
+        earlier_track(db, album, songs[i].path, names.artist, songs[i].path, 1000);
+    }
+}
+
+/// What a rescan of these tracks hands over when their files say what `collection` does.
+fn readings(tracks: &Vec<Known>, duration: i64) -> Vec<Fresh> {
+    let songs = collection();
+    let mut files: Vec<Fresh> = Vec::new();
+    for track in tracks {
+        for i in 0..SONGS { if songs[i].path == track.path { files.push(Fresh { known: track.clone(), duration: duration, tags: song_tags(&songs[i]), stamp: a_stamp() }); } }
+    }
+    files
+}
+
+fn test_an_upgrade_groups_as_a_new_import_does() {
+    for seed in 0..40 {
+        let path = migration_test_file();
+        let old = earlier_library(path);
+        earlier_import(old, shuffled(SONGS, seed));
+        execute(old, "INSERT INTO playlists VALUES(1,'All'); INSERT INTO playlist_tracks(playlist,track) SELECT 1,id FROM tracks ORDER BY id DESC;").unwrap();
+        close(old);
+        let db = open(path).unwrap();
+        let before = tracks(db, "playlist", 1).unwrap();
+        let mut after = 0;
+        let step = 1 + seed % 9;
+        loop {
+            let known = known_tracks(db, after, step).unwrap();
+            if known.is_empty() { break; }
+            after = known.last().id;
+            begin(db).unwrap();
+            take_over(db, &readings(&known, -1)).unwrap();
+            commit(db).unwrap();
+        }
+        let found = shelf(db);
+        assert(found == SHELF, format("order {}:\n{}", [int_to_str(seed), found]));
+        let list = tracks(db, "playlist", 1).unwrap();
+        assert(list.len() == SONGS, "the playlist keeps all");
+        for i in 0..list.len() { assert(list[i].id == before[i].id && list[i].path == before[i].path, "IDs and the order of the playlist stay"); }
+        close(db);
+        assert(remove_migration_file(path), "remove fixture");
+    }
+}
+
+fn one_file(db: Ptr, id: i64, song: Song, duration: i64) -> Vec<Fresh> {
+    let mut files: Vec<Fresh> = Vec::new();
+    for known in known_tracks(db, id - 1, 1).unwrap() { files.push(Fresh { known: known, duration: duration, tags: song_tags(&song), stamp: a_stamp() }); }
+    files
+}
+
+fn test_joined_albums_keep_the_chosen_cover_and_the_first_id() {
+    let path = migration_test_file();
+    let old = earlier_library(path);
+    for i in 1..4 {
+        let artist = "ABC".slice(i - 1, i);
+        earlier_track(old, earlier_album(old, "Mix", artist), artist, artist, format("/m/mix/{}", [int_to_str(i)]), 1000);
+    }
+    execute(old, "INSERT INTO album_covers VALUES(1,'/embedded.jpg'),(2,'/chosen.jpg'),(3,'/embedded3.jpg')").unwrap();
+    close(old);
+    let db = open(path).unwrap();
+    let mut files: Vec<Fresh> = Vec::new();
+    for known in known_tracks(db, 0, 10).unwrap() {
+        let artist = known.path.slice(7, 8);
+        let mut tags = sound::no_tags();
+        tags.album = str_from("Mix");
+        tags.artist = if artist == "1" { str_from("A") } else if artist == "2" { str_from("B") } else { str_from("C") };
+        files.push(Fresh { known: known, duration: -1, tags: tags, stamp: a_stamp() });
+    }
+    let doubtful = doubtful_covers(db, &files).unwrap();
+    assert(doubtful.len() == 3 && doubtful[1].cover == "/chosen.jpg" && doubtful[1].paths[0] == "/m/mix/2", "covers that would meet are examined");
+    settle_cover(db, 1, "/embedded.jpg", false).unwrap();
+    settle_cover(db, 2, "/chosen.jpg", true).unwrap();
+    settle_cover(db, 3, "/another.jpg", true).unwrap();
+    let result = take_over(db, &files).unwrap();
+    let joined = albums(db).unwrap();
+    assert(joined.len() == 1 && joined[0].id == 1 && joined[0].artist == "Various Artists" && joined[0].cover == "/chosen.jpg", "one album with the chosen cover");
+    assert(result.updated == 3 && result.unchanged == 0, "three tracks moved or changed credit");
+    // One that nobody examined counts more than one that came with the music.
+    let late = add_song(db, "/m/z/1", 1000, &song_tags(&Song { path: "", album: "Zed", artist: "A", album_artist: "", compilation: false }), &a_stamp()).unwrap();
+    set_cover(db, late, "/plain.jpg", true).unwrap();
+    assert(cover_rank(db, late).unwrap() == 1 && cover_rank(db, 1).unwrap() == 3, "ranks");
+    choose_cover(db, late, "/mine.jpg").unwrap();
+    assert(cover_rank(db, late).unwrap() == 3, "a choice is noted");
+    close(db);
+    assert(remove_migration_file(path), "remove fixture");
+}
+
+fn test_changed_and_removed_files_during_a_rescan() {
+    let db = open(":memory:").unwrap();
+    let first = Song { path: "/m/a/1", album: "One", artist: "A", album_artist: "", compilation: false };
+    let album = add_song(db, "/m/a/1", 1000, &song_tags(&first), &a_stamp()).unwrap();
+    add_song(db, "/m/a/2", 1000, &song_tags(&first), &a_stamp()).unwrap();
+    choose_cover(db, album, "/mine.jpg").unwrap();
+    set_features(db, 1, "/m/a/1", "x").unwrap();
+    mark_played(db, 1).unwrap();
+    let added = details(db).unwrap()[0].added;
+    assert(added > 1700000000000 && details(db).unwrap()[0].plays == 1, "history starts");
+
+    let renamed = Song { path: "", album: "Two", artist: "B", album_artist: "", compilation: false };
+    let mut both = one_file(db, 1, renamed.clone(), 2000);
+    both.extend(&one_file(db, 2, renamed, 2000));
+    let result = take_over(db, &both).unwrap();
+    let now = albums(db).unwrap();
+    assert(result.updated == 2 && now.len() == 1 && now[0].id == album && now[0].title == "Two" && now[0].artist == "B" && now[0].cover == "/mine.jpg", "a retagged album keeps its ID and cover");
+    let d = details(db).unwrap()[0];
+    let t = all_tracks(db).unwrap()[0];
+    assert(d.features == "" && d.plays == 1 && d.added == added && t.duration == 2000 && t.artist == "B", "features go, history stays, tags follow");
+
+    let gone = one_file(db, 1, first, 3000);
+    remove_album(db, album).unwrap();
+    let late = take_over(db, &gone).unwrap();
+    assert(late.updated == 0 && albums(db).unwrap().is_empty() && all_tracks(db).unwrap().is_empty(), "a removed album does not return");
+    close(db);
+}
+
+fn test_history_of_an_earlier_library() {
+    let path = migration_test_file();
+    close(unnumbered_library(path));
+    let before = clock_ms();
+    let db = open(path).unwrap();
+    let all = details(db).unwrap();
+    assert(all.len() == 3 && all[0].id == 4 && all[2].id == 9 && all[2].added - all[0].added == 5 && all[2].added >= before - 1000 && all[2].added <= clock_ms() + 1000,
+        "earlier tracks count as added at the upgrade, in the order of their IDs");
+    assert(all[0].genre == "" && all[0].year == 0 && all[0].plays == 0 && all[0].played == 0 && all[0].features == "", "nothing else is known");
+    close(db);
+    let again = open(path).unwrap();
+    assert(details(again).unwrap()[0].added == all[0].added, "the next open leaves it");
+    close(again);
+    assert(remove_migration_file(path), "remove fixture");
+}
+
+fn test_saved_playlists_are_whole_or_not_there() {
+    let db = open(":memory:").unwrap();
+    let album = add_album(db, "A", "A", -1).unwrap();
+    for i in 1..4 { add_track(db, album, int_to_str(i), "A", format("/{}", [int_to_str(i)]), 1).unwrap(); }
+    let list = save_playlist(db, "Mix", &"3 1 3 2".split(" ").map(|s: &String| -> i64 { s.to_int() })).unwrap();
+    assert(titles(tracks(db, "playlist", list).unwrap()) == "3 1 2", "in the given order, each once");
+    assert(save_playlist(db, "Broken", &"1 99".split(" ").map(|s: &String| -> i64 { s.to_int() })).is_err() && playlists(db).unwrap().len() == 1, "an unknown track leaves nothing behind");
+    close(db);
+}
+
+fn test_names_for_comparing() {
+    assert(name_key(std::http::decode("  Caf%C3%A9%C2%A0 del  MAR ")).unwrap() == name_key("cafe del mar").unwrap(), "case, accents and spaces");
+    assert(name_key(std::http::decode("Beyonce%CC%81")).unwrap() == "beyonce" && name_key("´").unwrap() != "" && name_key("").unwrap() == "", "combining accents, and nothing gets lost");
+    for with_guest in ["X feat. Y", "X ft Y", "X FT. Y", "X featuring Y", "X (feat. Y)", "X [Ft. Y]", "X, feat Y"] { assert(lead_artist(with_guest) == "X", with_guest); }
+    for alone in ["Little Feat", "Little Feat & Friends", "Little Feat and Friends", "Feat. Y", "Daft Punk", "X feat.", "Kraftwerk", "", "é"] { assert(lead_artist(alone) == alone, alone); }
+    for disc in ["CD1", "cd 2", "Disc 2", "DISK_03", "Disc 1 (Live)", "CD1 - Best"] { assert(is_disc_folder(disc), disc); }
+    for folder in ["CDs", "Disco 2000", "Discovery", "CD", "Disc 2000", "2", "cd1x"] { assert(!is_disc_folder(folder), folder); }
+    assert(album_folder("/m/a/CD1/x.mp3") == "/m/a" && album_folder("/CD1/x") == "/" && album_folder("/x") == "/" && album_folder("/m/x") == "/m", "folders");
+}
+
+fn test_an_import_before_the_rescan_leaves_the_earlier_album_alone() {
+    let path = migration_test_file();
+    let old = earlier_library(path);
+    let queen = earlier_album(old, "Hits", "Queen");
+    for i in 1..3 { earlier_track(old, queen, int_to_str(i), "Queen", format("/m/q/{}", [int_to_str(i)]), 1000); }
+    execute(old, "INSERT INTO album_covers VALUES(1,'/mine.jpg')").unwrap();
+    close(old);
+    let db = open(path).unwrap();
+    let mut song = Song { path: "", album: "Hits", artist: "Queen", album_artist: "", compilation: false };
+    add_song(db, "/m/new/1", 1000, &song_tags(&song), &a_stamp()).unwrap();
+    song.artist = "Abba";
+    add_song(db, "/m/new/2", 1000, &song_tags(&song), &a_stamp()).unwrap();
+    let expected = "Hits / Queen: q/1 q/2\nHits / Various Artists: new/1 new/2";
+    assert(shelf(db) == expected && albums(db).unwrap()[0].id == queen && albums(db).unwrap()[0].cover == "/mine.jpg", shelf(db));
+    song.artist = "Queen";
+    for id in 1..3 { take_over(db, &one_file(db, id, song.clone(), -1)).unwrap(); }
+    assert(shelf(db) == expected && albums(db).unwrap()[0].id == queen && albums(db).unwrap()[0].cover == "/mine.jpg" && albums(db).unwrap()[1].cover == "", "the rescan agrees");
+    close(db);
+    assert(remove_migration_file(path), "remove fixture");
+}
+
+fn test_a_compilation_over_many_folders_takes_no_long() {
+    let db = open(":memory:").unwrap();
+    let start = monotonic_ms();
+    begin(db).unwrap();
+    for i in 0..3000 {
+        let mut tags = sound::no_tags();
+        tags.album = str_from("Pack");
+        tags.artist = format("Artist {}", [int_to_str(i)]);
+        tags.compilation = true;
+        add_song(db, format("/m/{}/1", [int_to_str(i)]), 1000, &tags, &a_stamp()).unwrap();
+    }
+    let imported = monotonic_ms() - start;
+    let mut files: Vec<Fresh> = Vec::new();
+    for known in known_tracks(db, 2000, 128).unwrap() {
+        let mut tags = sound::no_tags();
+        tags.album = str_from("Pack");
+        tags.artist = str_from("Someone");
+        tags.compilation = true;
+        files.push(Fresh { known: known, duration: 1000, tags: tags, stamp: a_stamp() });
+    }
+    let again = monotonic_ms();
+    take_over(db, &files).unwrap();
+    let took = monotonic_ms() - again;
+    commit(db).unwrap();
+    println("a compilation in 3,000 folders: import", imported, "ms, a rescan of 128 changed files", took, "ms");
+    assert(albums(db).unwrap().len() == 1 && imported < 30000 && took < 1000, "one album, soon");
     close(db);
 }
