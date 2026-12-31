@@ -1,5 +1,5 @@
 // One record per line. Percent encoding keeps tabs, newlines and percent signs in names and paths.
-use catalog::{Album, Playlist, Track};
+use catalog::{Album, Artist, Playlist, Track};
 use std::result::Result;
 use std::vec::Vec;
 
@@ -23,10 +23,14 @@ fn playlist(p: &Playlist) -> String {
     with_cover(format("{}\t{}\t{}\t{}", [int_to_str(p.id), std::http::encode(p.title), int_to_str(p.count), int_to_str(p.art)]), p.cover)
 }
 
+// The cover is always there, also when empty, so that the numbers behind it have a fixed column.
 fn track(t: &Track) -> String {
-    with_cover(format("{}\t{}\t{}\t{}\t{}\t{}\t{}", [int_to_str(t.id), int_to_str(t.album), std::http::encode(t.title),
-        std::http::encode(t.artist), std::http::encode(t.path), int_to_str(t.duration), int_to_str(t.art)]), t.cover)
+    format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", [int_to_str(t.id), int_to_str(t.album), std::http::encode(t.title),
+        std::http::encode(t.artist), std::http::encode(t.path), int_to_str(t.duration), int_to_str(t.art), std::http::encode(t.cover),
+        int_to_str(t.number), int_to_str(t.disc)])
 }
+
+fn artist(a: &Artist) -> String { format("{}\t{}", [std::http::encode(a.name), int_to_str(a.count)]) }
 
 fn number(s: str) -> Result<i64, String> {
     s.try_to_int().ok_or(str_from("Invalid number in a service response."))
@@ -58,11 +62,35 @@ fn tracks(body: str) -> Result<Vec<Track>, String> {
     let mut out: Vec<Track> = Vec::new();
     for line in body.lines() {
         let f = line.split("\t");
-        if f.len() < 7 || f.len() > 8 { return Result::Err(str_from("Invalid track record.")); }
-        out.push(Track { id: number(f[0])?, album: number(f[1])?, number: 0, disc: 0, title: std::http::decode(f[2]), artist: std::http::decode(f[3]),
-            path: std::http::decode(f[4]), duration: number(f[5])?, art: number(f[6])?, cover: optional_cover(&f, 7) });
+        let is_numbered = f.len() == 10;
+        if !is_numbered && f.len() != 7 && f.len() != 8 { return Result::Err(str_from("Invalid track record.")); }
+        out.push(Track { id: number(f[0])?, album: number(f[1])?,
+            number: if is_numbered { number(f[8])? } else { 0 }, disc: if is_numbered { number(f[9])? } else { 0 },
+            title: std::http::decode(f[2]), artist: std::http::decode(f[3]), path: std::http::decode(f[4]), duration: number(f[5])?, art: number(f[6])?, cover: optional_cover(&f, 7) });
     }
     Result::Ok(out)
+}
+
+fn artists(body: str) -> Result<Vec<Artist>, String> {
+    let mut out: Vec<Artist> = Vec::new();
+    for line in body.lines() {
+        let f = line.split("\t");
+        if f.len() != 2 { return Result::Err(str_from("Invalid artist record.")); }
+        out.push(Artist { name: std::http::decode(f[0]), count: number(f[1])? });
+    }
+    Result::Ok(out)
+}
+
+fn test_track_numbers_and_artists_wire_roundtrip() {
+    let mut t = Track { id: 2, album: 4, number: 11, disc: 3, title: str_from("A"), artist: str_from("B"), path: str_from("/c"), duration: 9, art: -1, cover: str_new() };
+    let bare = tracks(track(&t)).unwrap();
+    assert(bare[0].number == 11 && bare[0].disc == 3 && bare[0].cover == "", "numbers without a cover");
+    t.cover = str_from("/d.jpg");
+    let full = tracks(track(&t)).unwrap();
+    assert(full[0].number == 11 && full[0].disc == 3 && full[0].cover == "/d.jpg", "numbers with a cover");
+    assert(tracks("9\t1\tT\tA\tf\t1000\t4\tc\t5").is_err() && tracks("9\t1\tT\tA\tf\t1000\t4\tc\tx\t1").is_err(), "a truncated or malformed number is refused");
+    let names = artists(artist(&Artist { name: str_from("AC/DC\t& 100%\n"), count: 7 })).unwrap();
+    assert(names.len() == 1 && names[0].name == "AC/DC\t& 100%\n" && names[0].count == 7 && artists("x").is_err() && artists("").unwrap().is_empty(), "artist records");
 }
 
 fn test_track_wire_roundtrip() {

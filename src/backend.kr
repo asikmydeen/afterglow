@@ -9,7 +9,7 @@ fn problem(code: i64, message: str) -> Response {
 
 fn failure(message: str) -> Response {
     if message == "Album not found" || message == "Playlist not found" || message == "Track not found" ||
-       message == "Track is not in this playlist" { return problem(404, message); }
+       message == "Artist not found" || message == "Track is not in this playlist" { return problem(404, message); }
     problem(500, message)
 }
 
@@ -40,6 +40,13 @@ fn playlists(db: Ptr) -> Result<String, String> {
     Result::Ok(body)
 }
 
+fn artists(db: Ptr) -> Result<String, String> {
+    let rows = store::artists(db)?;
+    let mut body = str_new();
+    for i in 0..rows.len() { line(&mut body, wire::artist(&rows[i])); }
+    Result::Ok(body)
+}
+
 fn track_reply(result: Result<std::vec::Vec<catalog::Track>, String>) -> Response {
     match result {
         Result::Err(why) => failure(why),
@@ -63,13 +70,10 @@ fn text_ok(value: str) -> bool {
 
 struct Imported { album: i64, added: bool }
 
-fn import_song(db: Ptr, path: str, length: i64, tags: &sound::Tags, cover: str, directory: str) -> Result<Imported, String> {
+fn import_song(db: Ptr, path: str, length: i64, tags: &sound::Tags, directory: str) -> Result<Imported, String> {
     // Check again under the write transaction when another instance imports the same file.
     let existing = store::imported_album(db, path)?;
-    if existing > 0 {
-        if cover != "" { store::set_cover(db, existing, cover, false)?; }
-        return Result::Ok(Imported { album: existing, added: false });
-    }
+    if existing > 0 { return Result::Ok(Imported { album: existing, added: false }); }
     let name = std::path::basename(path);
     let dot = std::path::last_byte(name, b'.', 0);
     let title = if tags.title != "" { tags.title.clone() } else if dot > 0 { name.slice(0, dot) } else { name.clone() };
@@ -82,16 +86,16 @@ fn import_song(db: Ptr, path: str, length: i64, tags: &sound::Tags, cover: str, 
         let existing = store::find_album(db, tags.album, album_artist)?;
         if existing == 0 { store::add_album(db, tags.album, album_artist, -1)? } else { existing }
     };
-    store::add_track(db, album_id, title, artist, path, length)?;
-    if cover != "" { store::set_cover(db, album_id, cover, false)?; }
+    let song = store::add_track(db, album_id, title, artist, path, length)?;
+    store::set_numbers(db, song, path, tags.track, tags.disc)?;
     Result::Ok(Imported { album: album_id, added: true })
 }
 
-struct PreparedSong { duration: i64, tags: sound::Tags, cover: String }
+struct PreparedSong { duration: i64, tags: sound::Tags }
 
 fn read_song(path: str) -> Result<PreparedSong, String> {
     let duration = sound::duration(path)?;
-    Result::Ok(PreparedSong { duration: duration, tags: sound::tags(path), cover: sound::artwork(path) })
+    Result::Ok(PreparedSong { duration: duration, tags: sound::tags(path) })
 }
 
 fn prepare_song(path: str) -> Result<PreparedSong, String> {
@@ -121,24 +125,31 @@ enum ImportError { Unplayable(String), Library(String) }
 
 fn save_song(db: Ptr, path: str, song: &PreparedSong, directory: str) -> Result<Imported,String> {
     store::begin(db)?;
-    let result = import_song(db, path, song.duration, &song.tags, song.cover, directory);
+    let result = import_song(db, path, song.duration, &song.tags, directory);
     if result.is_err() { store::rollback(db); return result; }
     if let Result::Err(e) = store::commit(db) { store::rollback(db); return Result::Err(e); }
     result
 }
 
+/// Decoding and scaling a picture takes far longer than all else in an import, so only an album without a cover gets one prepared.
+/// This also fills the albums of libraries made before artwork support when they are imported again.
+fn fill_cover(db: Ptr, path: str, album: i64) -> Result<(), String> {
+    if !store::lacks_cover(db, album)? { return Result::Ok(()); }
+    let cover = prepare_cover(path, true).unwrap_or(str_new());
+    // The track can have been removed while its picture was read.
+    if cover == "" || store::imported_album(db, path)? != album { return Result::Ok(()); }
+    store::set_cover(db, album, cover, false)
+}
+
 fn import_one(db: Ptr, path: str, directory: str) -> Result<Imported,ImportError> {
-    let existing = store::imported_album(db, path).map_err(|e: String| -> ImportError { ImportError::Library(e) })?;
-    if existing > 0 {
-        // Libraries made before artwork support can fill their existing albums on re-import.
-        let cover = prepare_cover(path, true).unwrap_or(str_new());
-        if cover != "" {
-            store::set_cover(db, existing, cover, false).map_err(|e: String| -> ImportError { ImportError::Library(e) })?;
-        }
-        return Result::Ok(Imported { album: existing, added: false });
-    }
-    let song = prepare_song(path).map_err(|e: String| -> ImportError { ImportError::Unplayable(e) })?;
-    save_song(db, path, &song, directory).map_err(|e: String| -> ImportError { ImportError::Library(e) })
+    let library = |e: String| -> ImportError { ImportError::Library(e) };
+    let existing = store::imported_album(db, path).map_err(library)?;
+    let imported = if existing > 0 { Imported { album: existing, added: false } } else {
+        let song = prepare_song(path).map_err(|e: String| -> ImportError { ImportError::Unplayable(e) })?;
+        save_song(db, path, &song, directory).map_err(library)?
+    };
+    fill_cover(db, path, imported.album).map_err(library)?;
+    Result::Ok(imported)
 }
 
 fn import_file(db: Ptr, path: str, report: bool) -> Response {
@@ -291,6 +302,54 @@ fn import_tree(db: Ptr, root: str) -> Response {
     import_report(&result)
 }
 
+// One request reads at most this many files, so quitting never waits for a whole library, and what was read is kept.
+const RESCAN_FILES: i64 = 128;
+const RESCAN_THREADS: i64 = 8;
+
+struct Reading { id: i64, path: String, numbers: sound::Numbers }
+
+fn read_numbers(files: Vec<store::Unread>) -> Vec<Reading> {
+    let mut found: Vec<Reading> = Vec::new();
+    for file in files { found.push(Reading { id: file.id, numbers: sound::numbers(file.path), path: file.path }); }
+    found
+}
+
+/// Fills in the numbers of the next files that this version has not read. Only the threads touch the files,
+/// and only this task touches the database. A track that was removed meanwhile is not counted.
+fn rescan(db: Ptr, after: i64) -> Result<String, String> {
+    let files = store::unread_tracks(db, after, RESCAN_FILES)?;
+    let next = if files.len() == RESCAN_FILES { files[files.len() - 1].id } else { 0 };
+    let mut shares: Vec<Vec<store::Unread>> = Vec::new();
+    for i in 0..min(RESCAN_THREADS, files.len()) { shares.push(Vec::new()); }
+    let mut i = 0;
+    for file in files { shares[i % shares.len()].push(file); i += 1; }
+    let mut workers: Vec<std::task::Task<Vec<Reading>>> = Vec::new();
+    for share in shares { workers.push(std::task::on_thread(|| -> Vec<Reading> { read_numbers(share) })); }
+    let mut readings: Vec<Reading> = Vec::new();
+    for worker in workers { readings.extend(&worker.await); }
+
+    let mut total = client::Rescan { updated: 0, unchanged: 0, missing: 0, unreadable: 0 };
+    {
+        let sum = &mut total;
+        store::transaction(db, || -> Result<(), String> {
+            for reading in readings {
+                match reading.numbers {
+                    sound::Numbers::Read(track, disc) => {
+                        if store::set_numbers(db, reading.id, reading.path, track, disc)? {
+                            if track > 0 || disc > 0 { sum.updated += 1; } else { sum.unchanged += 1; }
+                        }
+                    }
+                    sound::Numbers::Missing => { sum.missing += 1; }
+                    sound::Numbers::Unreadable => { sum.unreadable += 1; }
+                }
+            }
+            Result::Ok(())
+        })?;
+    }
+    Result::Ok(format("{}\t{}\t{}\t{}\t{}", [int_to_str(total.updated), int_to_str(total.unchanged), int_to_str(total.missing),
+        int_to_str(total.unreadable), int_to_str(next)]))
+}
+
 fn done(result: Result<(), String>) -> Response {
     match result { Result::Ok(_) => Response::status(204), Result::Err(e) => failure(e) }
 }
@@ -343,9 +402,37 @@ fn library(db: Ptr, path: str, r: &Request) -> Response {
         "/tracks" => {
             if !r.is_method("GET") { return method("GET"); }
             let kind = r.query("kind").unwrap_or(str_from(""));
+            if kind == "all" { return track_reply(store::all_tracks(db)); }
+            if kind == "artist" {
+                let name = r.query("name").unwrap_or(str_new());
+                if name == "" || !text_ok(name) { return problem(400, "Provide an artist name as valid UTF-8 without NUL"); }
+                return track_reply(store::artist_tracks(db, name));
+            }
             let id = query_id(r, "id");
             if id <= 0 || (kind != "album" && kind != "playlist") { return problem(400, "Provide a collection kind and positive ID"); }
             track_reply(store::tracks(db, kind, id))
+        }
+        "/artists" => {
+            if !r.is_method("GET") { return method("GET"); }
+            reply(artists(db))
+        }
+        "/track" => {
+            if !r.is_method("DELETE") { return method("DELETE"); }
+            let id = query_id(r, "id");
+            if id <= 0 { return problem(400, "Provide a positive track ID"); }
+            done(store::remove_track(db, id))
+        }
+        "/album" => {
+            if !r.is_method("DELETE") { return method("DELETE"); }
+            let id = query_id(r, "id");
+            if id <= 0 { return problem(400, "Provide a positive album ID"); }
+            done(store::remove_album(db, id))
+        }
+        "/rescan" => {
+            if !r.is_method("POST") { return method("POST"); }
+            let after = r.query("after").unwrap_or(str_from("0")).try_to_int().unwrap_or(-1);
+            if after < 0 { return problem(400, "Provide the track ID to continue after"); }
+            reply(rescan(db, after))
         }
         "/search" => {
             if !r.is_method("GET") { return method("GET"); }
@@ -386,17 +473,18 @@ fn test_import_reuses_paths_and_groups_by_album_artist() {
     let db = store::open(":memory:").unwrap();
     let mut tags = sound::Tags { title: str_from("First"), album: str_from("Together"),
         artist: str_from("Soloist"), album_artist: str_from("Ensemble"), track: 0, disc: 0 };
-    let first = import_song(db, "/music/one.mp3", 1000, &tags, "/covers/first.jpg", "Folder title").unwrap().album;
+    let first = import_song(db, "/music/one.mp3", 1000, &tags, "Folder title").unwrap().album;
+    store::set_cover(db, first, "/covers/first.jpg", false).unwrap();
     assert(store::albums(db).unwrap()[0].title == "Together", "embedded album tags take precedence over the folder title");
-    assert(import_song(db, "/music/one.mp3", 1000, &tags, "", "Imports").unwrap().album == first, "re-import returns the same album");
+    assert(import_song(db, "/music/one.mp3", 1000, &tags, "Imports").unwrap().album == first, "re-import returns the same album");
     tags.artist = str_from("Guest");
     tags.title = str_from("Second");
-    assert(import_song(db, "/music/two.m4a", 900, &tags, "", "Imports").unwrap().album == first, "album artist groups guest performers");
+    assert(import_song(db, "/music/two.m4a", 900, &tags, "Imports").unwrap().album == first, "album artist groups guest performers");
     let rows = store::tracks(db, "album", first).unwrap();
     assert(rows.len() == 2 && rows[0].title == "First" && rows[1].artist == "Guest", "unique paths keep their own track credits");
     assert(rows[0].cover == "/covers/first.jpg" && rows[1].cover == rows[0].cover, "a new track without embedded art preserves the album cover");
     tags.album_artist = str_from("Another ensemble");
-    assert(import_song(db, "/music/three.mp3", 700, &tags, "", "Imports").unwrap().album != first, "same album title with another artist stays separate");
+    assert(import_song(db, "/music/three.mp3", 700, &tags, "Imports").unwrap().album != first, "same album title with another artist stays separate");
     store::close(db);
 }
 
@@ -413,14 +501,14 @@ fn test_import_folder_keeps_a_shared_album_cover_local() {
 fn test_untagged_albums_follow_directories_with_matching_names() {
     let db = store::open(":memory:").unwrap();
     let mut tags = sound::Tags { title: str_new(), artist: str_new(), album: str_new(), album_artist: str_new(), track: 0, disc: 0 };
-    let one = import_song(db, "/A/Live/one.wav", 100, &tags, "", "/A/Live").unwrap().album;
-    let two = import_song(db, "/B/Live/two.wav", 100, &tags, "", "/B/Live").unwrap().album;
+    let one = import_song(db, "/A/Live/one.wav", 100, &tags, "/A/Live").unwrap().album;
+    let two = import_song(db, "/B/Live/two.wav", 100, &tags, "/B/Live").unwrap().album;
     assert(one != two && store::albums(db).unwrap()[1].title == "Live", "equal directory names have separate untagged albums");
-    let three = import_song(db, "/A/Live/three.wav", 100, &tags, "", "/A/Live").unwrap().album;
+    let three = import_song(db, "/A/Live/three.wav", 100, &tags, "/A/Live").unwrap().album;
     assert(three == one && store::tracks(db, "album", one).unwrap().len() == 2, "untagged songs group by their containing directory");
     tags.album = str_from("Live");
-    let tagged = import_song(db, "/A/Live/tagged.mp3", 100, &tags, "", "/A/Live").unwrap().album;
-    assert(tagged != one && tagged != two && import_song(db, "/B/Live/tagged.mp3", 100, &tags, "", "/B/Live").unwrap().album == tagged,
+    let tagged = import_song(db, "/A/Live/tagged.mp3", 100, &tags, "/A/Live").unwrap().album;
+    assert(tagged != one && tagged != two && import_song(db, "/B/Live/tagged.mp3", 100, &tags, "/B/Live").unwrap().album == tagged,
         "tagged songs group across directories without taking over an untagged album");
     store::close(db);
 }
