@@ -1,0 +1,66 @@
+//! What plays next. A track is in the queue once: adding it again moves it. The current one stays where it is.
+use catalog::Track;
+use player::{Model, Msg};
+use std::ui::Inbox;
+use std::vec::Vec;
+
+fn place_of(m: &Model, id: i64) -> i64 {
+    for i in 0..m.queue.len() { if m.queue[i].id == id { return i; } }
+    -1
+}
+
+fn take(m: &mut Model, i: i64) {
+    m.queue.remove(i);
+    if i < m.at { m.at -= 1; }
+}
+
+/// Behind the current track, or behind all others.
+fn add(m: &mut Model, track: &Track, is_next: bool, inbox: &Inbox<Msg>) {
+    let old = place_of(m, track.id);
+    if old >= 0 && old == m.at { return; }
+    if old >= 0 { take(m, old); }
+    let at = if is_next { m.at + 1 } else { m.queue.len() };
+    m.queue.insert(at, track.clone());
+    changed(m, inbox);
+}
+
+fn remove(m: &mut Model, i: i64, inbox: &Inbox<Msg>) {
+    if i < 0 || i >= m.queue.len() || i == m.at { return; }
+    take(m, i);
+    changed(m, inbox);
+}
+
+/// Whether the track at `i` can go `by` places on: the order before and after the current one can change, but not across it.
+fn can_move(m: &Model, i: i64, by: i64) -> bool {
+    let to = i + by;
+    i >= 0 && i < m.queue.len() && to >= 0 && to < m.queue.len() && i != m.at && to != m.at
+}
+
+fn move_by(m: &mut Model, i: i64, by: i64, inbox: &Inbox<Msg>) {
+    if !can_move(m, i, by) { return; }
+    m.queue.swap(i, i + by);
+    changed(m, inbox);
+}
+
+/// Only the current track stays.
+fn clear(m: &mut Model, inbox: &Inbox<Msg>) {
+    let mut kept: Vec<Track> = Vec::new();
+    if m.at >= 0 { kept.push(m.queue[m.at].clone()); m.at = 0; }
+    m.queue = kept;
+    changed(m, inbox);
+}
+
+/// Tracks that left the library leave the queue too, but one that is heard ends first.
+fn forget(m: &mut Model, is_gone: fn(&Track) -> bool, inbox: &Inbox<Msg>) {
+    let mut i = m.queue.len() - 1;
+    while i >= 0 {
+        if i != m.at && is_gone(&m.queue[i]) { take(m, i); }
+        i -= 1;
+    }
+    changed(m, inbox);
+}
+
+fn changed(m: &mut Model, inbox: &Inbox<Msg>) {
+    m.unsaved = true;
+    deck::arm(m, inbox);
+}

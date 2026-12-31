@@ -1,15 +1,16 @@
-use catalog::{Album, Playlist, Track};
+use catalog::{Album, Artist, Playlist, Track};
 use client::Endpoint;
 use std::result::{Maybe, Result};
-use std::ui::{Inbox, Ui};
+use std::ui::{Inbox, Key, KeyCode, Ui};
 use std::vec::Vec;
 
+/// `kind` is album, artist, song or playlist. An artist has a name in place of an id.
 struct Library {
-    albums: Vec<Album>, playlists: Vec<Playlist>, tracks: Vec<Track>,
-    kind: String, id: i64,
+    albums: Vec<Album>, artists: Vec<Artist>, playlists: Vec<Playlist>, tracks: Vec<Track>,
+    kind: String, id: i64, artist: String,
 }
 
-struct ImportPage { library: Library, summary: String }
+struct ImportPage { library: Library, summary: String, play: String }
 
 struct Model {
     library: Library, endpoint: Endpoint,
@@ -18,6 +19,7 @@ struct Model {
     busy: bool, error: String, notice: String, editor: String, name: String, add_track: i64, destination: i64,
     spectrum: bool, bands: [i64; 12], repeat: Repeat,
     query: String, search_id: i64, searching: bool, results: Vec<Track>, search_error: String, show_queue: bool,
+    settings: Maybe<std::settings::Settings>, unsaved: bool, saving: bool,
 }
 
 enum Repeat { Off, All, One }
@@ -29,38 +31,77 @@ enum Msg {
     NewPlaylist, AddTo(i64), Name(String), Destination(i64), Commit, Dismiss, Remove(i64), ConfirmRemove(i64), Nothing,
     StageMode(bool), CycleRepeat, ShowQueue, Shuffle, Query(String), SearchNow(i64), Found(i64, Result<Vec<Track>, String>),
     ChooseCover, PickedCover(i64, Maybe<String>), RenamePlaylist, DeletePlaylist, ConfirmDelete(i64),
-    ImportReady(Result<ImportPage, String>), ClearNotice,
+    ImportReady(Result<ImportPage, String>), ClearNotice, BrowseArtist(String), Refresh, Rescanned(Result<client::Rescan, String>),
+    PlayNext(Track), Enqueue(Track), Dequeue(i64), MoveInQueue(i64, i64), ClearQueue,
+    RemoveTrack(Track), ConfirmRemoveTrack(i64), RemoveAlbum(i64), ConfirmRemoveAlbum(i64),
+    Dropped(Vec<String>), Opened(Vec<String>), Save,
 }
 
 fn start(endpoint: &Endpoint, albums: Vec<Album>, playlists: Vec<Playlist>) -> Model {
     let id = if albums.len() > 0 { albums[0].id } else { 0 };
     Model {
-        library: Library { albums: albums, playlists: playlists, tracks: Vec::new(),
-                           kind: str_from("album"), id: id },
+        library: Library { albums: albums, artists: Vec::new(), playlists: playlists, tracks: Vec::new(),
+                           kind: str_from("album"), id: id, artist: str_new() },
         endpoint: endpoint.clone(), choose_import: import_picker::choose, choosing: false,
         queue: Vec::new(), at: -1, elapsed: 0, scrub: -1, duration: 0,
         volume: 65, previous_volume: 65, loaded: false, playing: false, pending: false, generation: 0, deck: deck::open(), busy: false, error: str_from(""), notice: str_from(""),
         editor: str_from(""), name: str_from(""), add_track: 0, destination: 0,
         spectrum: false, bands: [0; 12], repeat: Repeat::Off,
         query: str_new(), search_id: 0, searching: false, results: Vec::new(), search_error: str_new(), show_queue: false,
+        settings: Maybe::No, unsaved: false, saving: false,
     }
 }
 
-fn page(endpoint: &Endpoint, kind: str, id: i64) -> Result<Library, String> {
+fn page(endpoint: &Endpoint, kind: str, id: i64) -> Result<Library, String> { shelf_page(endpoint, kind, id, "") }
+
+fn shelf_page(endpoint: &Endpoint, kind: str, id: i64, artist: str) -> Result<Library, String> {
     let albums = client::albums(endpoint)?;
     let playlists = client::playlists(endpoint)?;
+    let mut artists: Vec<Artist> = Vec::new();
+    let mut name = str_from(artist);
+    if kind == "artist" {
+        artists = client::artists(endpoint)?;
+        // The last track of an artist can be gone by now.
+        let mut is_there = false;
+        for a in &artists { if a.name == name { is_there = true; } }
+        if !is_there { name = if artists.is_empty() { str_new() } else { artists[0].name.clone() }; }
+    }
     let first = if id != 0 { id } else if kind == "album" && albums.len() > 0 { albums[0].id }
                 else if kind == "playlist" && playlists.len() > 0 { playlists[0].id } else { 0 };
     let mut rows: Vec<Track> = Vec::new();
-    if first != 0 { rows = client::tracks(endpoint, kind, first)?; }
-    Result::Ok(Library { albums: albums, playlists: playlists, tracks: rows,
-                         kind: str_from(kind), id: first })
+    if kind == "song" { rows = client::all_tracks(endpoint)?; }
+    else if kind == "artist" { if name != "" { rows = client::artist_tracks(endpoint, name)?; } }
+    else if first != 0 { rows = client::tracks(endpoint, kind, first)?; }
+    Result::Ok(Library { albums: albums, artists: artists, playlists: playlists, tracks: rows,
+                         kind: str_from(kind), id: first, artist: name })
 }
 
-fn import_page(endpoint: &Endpoint, paths: &Vec<String>) -> Result<ImportPage, String> {
+/// `opens` when the user opened these files with Afterglow, and wants to hear them.
+fn import_page(endpoint: &Endpoint, paths: &Vec<String>, opens: bool) -> Result<ImportPage, String> {
     let result = client::import_selection(endpoint, paths)?;
     let summary = format("{} imported · {} already in library · {} skipped", [int_to_str(result.imported), int_to_str(result.existing), int_to_str(result.skipped)]);
-    Result::Ok(ImportPage { library: page(endpoint, "album", result.album)?, summary: summary })
+    let play = if opens { desktop::absolute(paths[0]).unwrap_or(paths[0].clone()) } else { str_new() };
+    Result::Ok(ImportPage { library: page(endpoint, "album", result.album)?, summary: summary, play: play })
+}
+
+/// The same place as before, or the first one of its kind when it went with what was removed.
+fn after_removal(endpoint: &Endpoint, kind: str, id: i64, artist: str) -> Result<Library, String> {
+    if kind == "album" {
+        let mut stays = false;
+        for a in client::albums(endpoint)? { if a.id == id { stays = true; } }
+        return page(endpoint, "album", if stays { id } else { 0 });
+    }
+    shelf_page(endpoint, kind, id, artist)
+}
+
+fn track_removed_page(endpoint: &Endpoint, track: i64, kind: str, id: i64, artist: str) -> Result<Library, String> {
+    client::remove_track(endpoint, track)?;
+    after_removal(endpoint, kind, id, artist)
+}
+
+fn album_removed_page(endpoint: &Endpoint, album: i64) -> Result<Library, String> {
+    client::remove_album(endpoint, album)?;
+    page(endpoint, "album", 0)
 }
 
 fn playlist_page(endpoint: &Endpoint, title: str, destination: i64, track: i64) -> Result<Library, String> {
@@ -133,20 +174,111 @@ fn shuffle_from(m: &mut Model, first: i64) {
 
 fn toggle(m: &mut Model, inbox: &Inbox<Msg>) {
     if m.at >= 0 { deck::toggle(m, inbox); return; }
-    m.queue = tracks_in_view(m);
+    if m.queue.is_empty() { m.queue = tracks_in_view(m); }
     deck::play(m, 0, inbox);
 }
 
 fn update(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
+    handle(m, msg, inbox);
+    // Several changes in a row, as from a slider, are one write.
+    if m.unsaved && !m.saving && m.settings.is_yes() {
+        m.saving = true;
+        inbox.send_later(async { sleep_ms(1000); Msg::Save });
+    }
+}
+
+fn reload(m: &mut Model, note: str, inbox: &Inbox<Msg>) {
+    let endpoint = m.endpoint.clone();
+    let kind = m.library.kind.clone();
+    let id = m.library.id;
+    let artist = m.library.artist.clone();
+    begin(m, note);
+    inbox.send_later(async { Msg::Ready(after_removal(&endpoint, kind, id, artist)) });
+}
+
+fn rescan(m: &Model, inbox: &Inbox<Msg>) {
+    let endpoint = m.endpoint.clone();
+    inbox.send_later(async { Msg::Rescanned(client::rescan(&endpoint)) });
+}
+
+fn import(m: &mut Model, paths: Vec<String>, opens: bool, inbox: &Inbox<Msg>) {
+    if paths.is_empty() { return; }
+    begin(m, "Importing music…");
+    let endpoint = m.endpoint.clone();
+    inbox.send_later(async { Msg::ImportReady(import_page(&endpoint, &paths, opens)) });
+}
+
+fn handle(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
     match msg {
-        Msg::StageMode(spectrum) => { m.spectrum = spectrum; }
+        Msg::Save => { m.saving = false; if m.unsaved { session::save(m); } }
+        Msg::PlayNext(track) => { queue::add(m, &track, true, inbox); }
+        Msg::Enqueue(track) => { queue::add(m, &track, false, inbox); }
+        Msg::Dequeue(i) => { queue::remove(m, i, inbox); }
+        Msg::MoveInQueue(i, by) => { queue::move_by(m, i, by, inbox); }
+        Msg::ClearQueue => { queue::clear(m, inbox); }
+        Msg::BrowseArtist(name) => {
+            if m.busy || m.editor != "" { return; }
+            reset_browse(m);
+            begin(m, "Loading tracks…");
+            let endpoint = m.endpoint.clone();
+            inbox.send_later(async { Msg::Ready(shelf_page(&endpoint, "artist", 0, name)) });
+        }
+        Msg::Refresh => {
+            if m.busy || m.editor != "" { return; }
+            reset_browse(m);
+            reload(m, "Loading tracks…", inbox);
+            rescan(m, inbox);
+        }
+        Msg::Rescanned(result) => {
+            // It only finds numbers, so what the user does now goes on, and a failure is tried again next time.
+            if let Result::Ok(found) = result {
+                if found.updated > 0 && !m.busy && m.editor == "" && m.query == "" && !m.show_queue { reload(m, "Sorting albums…", inbox); }
+            }
+        }
+        Msg::RemoveTrack(track) => {
+            if m.busy || m.editor != "" { return; }
+            let id = track.id;
+            inbox.confirm("Remove from library?", format("“{}” leaves your library and playlists. The file stays on your disk.", [track.title.clone()]), "Remove", "Cancel",
+                |yes: bool| -> Msg { if yes { Msg::ConfirmRemoveTrack(id) } else { Msg::Nothing } });
+        }
+        Msg::ConfirmRemoveTrack(id) => {
+            if m.busy { return; }
+            queue::forget(m, |t: &Track| -> bool { t.id == id }, inbox);
+            let endpoint = m.endpoint.clone();
+            let kind = m.library.kind.clone();
+            let place = m.library.id;
+            let artist = m.library.artist.clone();
+            begin(m, "Removing track…");
+            inbox.send_later(async { Msg::Ready(track_removed_page(&endpoint, id, kind, place, artist)) });
+        }
+        Msg::RemoveAlbum(id) => {
+            if m.busy || m.editor != "" || id <= 0 { return; }
+            let mut title = str_new();
+            for a in m.library.albums { if a.id == id { title = a.title.clone(); } }
+            inbox.confirm("Remove album from library?", format("“{}” and its tracks leave your library and playlists. The files stay on your disk.", [title]), "Remove", "Cancel",
+                |yes: bool| -> Msg { if yes { Msg::ConfirmRemoveAlbum(id) } else { Msg::Nothing } });
+        }
+        Msg::ConfirmRemoveAlbum(id) => {
+            if m.busy { return; }
+            queue::forget(m, |t: &Track| -> bool { t.album == id }, inbox);
+            let endpoint = m.endpoint.clone();
+            begin(m, "Removing album…");
+            inbox.send_later(async { Msg::Ready(album_removed_page(&endpoint, id)) });
+        }
+        Msg::Dropped(paths) => { if !m.busy && m.editor == "" { import(m, paths, false, inbox); } }
+        Msg::Opened(paths) => {
+            // The system can hand over files while something else is going on.
+            if m.busy || m.editor != "" { inbox.send_later(async { sleep_ms(250); Msg::Opened(paths) }); }
+            else { import(m, paths, true, inbox); }
+        }
+        Msg::StageMode(spectrum) => { m.spectrum = spectrum; m.unsaved = true; }
         Msg::CycleRepeat => {
             m.repeat = match m.repeat { Repeat::Off => Repeat::All, Repeat::All => Repeat::One, Repeat::One => Repeat::Off };
             deck::arm(m, inbox);
         }
         Msg::Shuffle => {
             if m.at < 0 {
-                m.queue = tracks_in_view(m);
+                if m.queue.is_empty() { m.queue = tracks_in_view(m); }
                 if !m.queue.is_empty() { shuffle_from(m, 0); deck::play(m, 0, inbox); }
             } else { let first = m.at + 1; shuffle_from(m, first); deck::arm(m, inbox); }
         }
@@ -250,11 +382,7 @@ fn update(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
             match result {
                 Result::Err(why) => { m.error = why; m.notice = str_new(); }
                 Result::Ok(paths) => {
-                    if !paths.is_empty() {
-                        begin(m, "Importing music…");
-                        let endpoint = m.endpoint.clone();
-                        inbox.send_later(async { Msg::ImportReady(import_page(&endpoint, &paths)) });
-                    }
+                    import(m, paths, false, inbox);
                 }
             }
         }
@@ -262,7 +390,14 @@ fn update(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
             m.busy = false;
             m.notice = str_new();
             match result {
-                Result::Ok(data) => { reset_browse(m); m.library = data.library; m.notice = data.summary; }
+                Result::Ok(data) => { reset_browse(m); m.library = data.library; m.notice = data.summary;
+                    if data.play != "" && !m.library.tracks.is_empty() {
+                        let mut at = 0;
+                        for i in 0..m.library.tracks.len() { if m.library.tracks[i].path == data.play { at = i; } }
+                        m.queue = m.library.tracks.clone();
+                        deck::play(m, at, inbox);
+                    }
+                }
                 Result::Err(why) => { m.error = why; }
             }
         }
@@ -334,6 +469,8 @@ fn update(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
 }
 
 fn collection_title(library: &Library) -> String {
+    if library.kind == "song" { return str_from("Songs"); }
+    if library.kind == "artist" { return if library.artist == "" { str_from("Artists") } else { library.artist.clone() }; }
     if library.kind == "album" {
         for a in library.albums { if a.id == library.id { return a.title.clone(); } }
     } else {
@@ -347,6 +484,10 @@ fn collection_artist(library: &Library) -> String {
         for a in library.albums { if a.id == library.id { return a.artist.clone(); } }
     }
     str_from("")
+}
+
+fn back(m: &Model) -> Msg {
+    if m.library.kind == "artist" { Msg::BrowseArtist(m.library.artist.clone()) } else { Msg::Browse(m.library.kind.clone(), m.library.id) }
 }
 
 fn track_count(n: i64) -> String {
@@ -374,7 +515,7 @@ fn view(m: &Model) -> Ui<Msg> {
         menu("File") {
             item("Import", shortcut = "cmd+o", disabled = blocked, on_click = Msg::Import)
             item("New Playlist", shortcut = "cmd+n", disabled = blocked, on_click = Msg::NewPlaylist)
-            item("Refresh", shortcut = "cmd+r", disabled = blocked, on_click = Msg::Browse(m.library.kind.clone(), m.library.id))
+            item("Refresh", shortcut = "cmd+r", disabled = blocked, on_click = Msg::Refresh)
         }
         menu("Playback") {
             item(if m.playing || m.pending { "Pause" } else { "Play" }, shortcut = "cmd+p", disabled = !active && rows.is_empty(), on_click = Msg::Toggle)
@@ -394,10 +535,16 @@ fn view(m: &Model) -> Ui<Msg> {
         }
         menu("Library") {
             item("Change Album Artwork", disabled = blocked || m.library.kind != "album" || m.library.id == 0 || m.show_queue || m.query != "", on_click = Msg::ChooseCover)
+            item("Remove Album from Library…", disabled = blocked || m.library.kind != "album" || m.library.id == 0 || m.show_queue || m.query != "", on_click = Msg::RemoveAlbum(m.library.id))
+            separator()
+            item("Clear Queue", disabled = m.queue.len() <= 1, on_click = Msg::ClearQueue)
+            separator()
             item("Rename Playlist", disabled = blocked || m.library.kind != "playlist" || m.library.id == 0 || m.show_queue || m.query != "", on_click = Msg::RenamePlaylist)
             item("Delete Playlist", disabled = blocked || m.library.kind != "playlist" || m.library.id == 0 || m.show_queue || m.query != "", on_click = Msg::DeletePlaylist)
         }
-        column(class = "studio") {
+        column(class = "studio", on_drop = Msg::Dropped, on_key = |k: Key| -> Maybe<Msg> {
+            match k.code { KeyCode::Text(t) if t == " " && !k.command && !k.control && !k.alt => Maybe::Yes(Msg::Toggle), _ => Maybe::No }
+        }) {
             row(class = "masthead") {
                 row(class = "brand") {
                     row(class = "brand-icon") { column(class = "brand-stroke short") {} column(class = "brand-stroke long") {} column(class = "brand-stroke mid") {} }
@@ -419,7 +566,7 @@ fn view(m: &Model) -> Ui<Msg> {
                 button(label = "Dismiss import summary", class = "clear-search", on_click = Msg::ClearNotice) { icon("x") }
             } }
             if m.error != "" && m.editor == "" { row(class = "failure") { text(m.error, class = "error-copy")
-                button(on_click = Msg::Browse(m.library.kind.clone(), m.library.id), disabled = blocked, class = "quiet-button") { text("Reload library") } } }
+                button(on_click = back(m), disabled = blocked, class = "quiet-button") { text("Reload library") } } }
             stage::view(featured.title, featured.artist, featured.cover, if featured.id == 0 { -1 } else { palette(featured.art, featured.album) }, state, m.playing, m.spectrum, &m.bands)
             row(class = "library-body") {
                 shelf(m, blocked)
@@ -431,45 +578,83 @@ fn view(m: &Model) -> Ui<Msg> {
     }
 }
 
+fn shelf_tab(m: &Model, name: str, kind: str, blocked: bool) -> Ui<Msg> {
+    ui {
+        button(label = format("Browse {}", [str_from(name).to_lower()]), class = if m.library.kind == kind { "tab chosen" } else { "tab" },
+               disabled = blocked, on_click = if kind == "artist" { Msg::BrowseArtist(str_new()) } else { Msg::Browse(str_from(kind), 0) }) { text(name) }
+    }
+}
+
+fn album_card(a: &Album, is_open: bool, blocked: bool) -> Ui<Msg> {
+    ui {
+        button(label = format("Open {}", [a.title.clone()]), disabled = blocked, on_click = Msg::Browse(str_from("album"), a.id),
+               class = if is_open { "shelf-card selected-art" } else { "shelf-card" }) {
+            row(class = "shelf-entry") {
+                stage::thumbnail(a.cover, palette(a.art, a.id))
+                column(class = "shelf-caption") {
+                    text(a.title, class = "shelf-title", line_clamp = 1)
+                    text(a.artist, class = "muted", line_clamp = 1)
+                }
+            }
+            menu("Album") { item("Remove from Library…", icon = "trash", disabled = blocked, on_click = Msg::RemoveAlbum(a.id)) }
+        }
+    }
+}
+
+fn artist_card(a: &Artist, is_open: bool, blocked: bool) -> Ui<Msg> {
+    ui {
+        button(label = format("Open {}", [a.name.clone()]), disabled = blocked, on_click = Msg::BrowseArtist(a.name.clone()),
+               class = if is_open { "shelf-card selected-art" } else { "shelf-card" }) {
+            row(class = "shelf-entry") {
+                row(class = "playlist-tile") { icon("user") }
+                column(class = "shelf-caption") {
+                    text(a.name, class = "shelf-title", line_clamp = 1)
+                    text(track_count(a.count), class = "muted")
+                }
+            }
+        }
+    }
+}
+
+fn playlist_card(p: &Playlist, is_open: bool, blocked: bool) -> Ui<Msg> {
+    ui {
+        button(label = format("Open {}", [p.title.clone()]), disabled = blocked, on_click = Msg::Browse(str_from("playlist"), p.id),
+               class = if is_open { "shelf-card selected-art" } else { "shelf-card" }) {
+            row(class = "shelf-entry") {
+                if p.art >= 0 || p.cover != "" { stage::thumbnail(p.cover, p.art) } else { row(class = "playlist-tile") { icon("menu") } }
+                column(class = "shelf-caption") {
+                    text(p.title, class = "shelf-title", line_clamp = 1)
+                    text(track_count(p.count), class = "muted")
+                }
+            }
+        }
+    }
+}
+
+/// Each list only makes the rows that can be seen, so the shelf shows the whole library.
 fn shelf(m: &Model, blocked: bool) -> Ui<Msg> {
+    let here = m.query == "" && !m.show_queue;
     ui {
         column(class = "shelf") {
             row(class = "shelf-tabs") {
-                button(label = "Browse albums", class = if m.library.kind == "album" { "tab chosen" } else { "tab" },
-                       disabled = blocked, on_click = Msg::Browse(str_from("album"), 0)) { text("Albums") }
-                button(label = "Browse playlists", class = if m.library.kind == "playlist" { "tab chosen" } else { "tab" },
-                       disabled = blocked, on_click = Msg::Browse(str_from("playlist"), 0)) { text("Playlists") }
+                shelf_tab(m, "Albums", "album", blocked)
+                shelf_tab(m, "Artists", "artist", blocked)
             }
-            scroll(label = "Collections", class = "shelf-scroll") {
-                if m.library.kind == "album" {
-                    for i in 0..min(8, m.library.albums.len()) key m.library.albums[i].id {
-                        button(label = format("Open {}", [m.library.albums[i].title.clone()]), disabled = blocked,
-                               on_click = Msg::Browse(str_from("album"), m.library.albums[i].id),
-                               class = if m.query == "" && !m.show_queue && m.library.id == m.library.albums[i].id { "shelf-card selected-art" } else { "shelf-card" }) {
-                            row(class = "shelf-entry") {
-                                stage::thumbnail(m.library.albums[i].cover, palette(m.library.albums[i].art, m.library.albums[i].id))
-                                column(class = "shelf-caption") {
-                                    text(m.library.albums[i].title, class = "shelf-title", line_clamp = 1)
-                                    text(m.library.albums[i].artist, class = "muted", line_clamp = 1)
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    for i in 0..min(8, m.library.playlists.len()) key m.library.playlists[i].id {
-                        button(label = format("Open {}", [m.library.playlists[i].title.clone()]), on_click = Msg::Browse(str_from("playlist"), m.library.playlists[i].id), disabled = blocked,
-                               class = if m.query == "" && !m.show_queue && m.library.id == m.library.playlists[i].id { "shelf-card selected-art" } else { "shelf-card" }) {
-                            row(class = "shelf-entry") {
-                                if m.library.playlists[i].art >= 0 || m.library.playlists[i].cover != "" {
-                                    stage::thumbnail(m.library.playlists[i].cover, m.library.playlists[i].art)
-                                } else { row(class = "playlist-tile") { icon("menu") } }
-                                column(class = "shelf-caption") {
-                                    text(m.library.playlists[i].title, class = "shelf-title", line_clamp = 1)
-                                    text(track_count(m.library.playlists[i].count), class = "muted")
-                                }
-                            }
-                        }
-                    }
+            row(class = "shelf-tabs") {
+                shelf_tab(m, "Songs", "song", blocked)
+                shelf_tab(m, "Playlists", "playlist", blocked)
+            }
+            if m.library.kind == "artist" {
+                list(label = "Artists", row_height = 50, class = "shelf-scroll") {
+                    for i in 0..m.library.artists.len() key m.library.artists[i].name { artist_card(&m.library.artists[i], here && m.library.artists[i].name == m.library.artist, blocked) }
+                }
+            } else if m.library.kind == "playlist" {
+                list(label = "Playlists", row_height = 50, class = "shelf-scroll") {
+                    for i in 0..m.library.playlists.len() key m.library.playlists[i].id { playlist_card(&m.library.playlists[i], here && m.library.playlists[i].id == m.library.id, blocked) }
+                }
+            } else {
+                list(label = "Albums", row_height = 50, class = "shelf-scroll") {
+                    for i in 0..m.library.albums.len() key m.library.albums[i].id { album_card(&m.library.albums[i], here && m.library.kind == "album" && m.library.albums[i].id == m.library.id, blocked) }
                 }
             }
             button(label = "New playlist", disabled = blocked, class = "new-playlist", on_click = Msg::NewPlaylist) {
@@ -510,24 +695,25 @@ fn track_browser(m: &Model, rows: &Vec<Track>) -> Ui<Msg> {
                     button(label = "Rename playlist", class = "track-action", disabled = blocked, on_click = Msg::RenamePlaylist) { icon("pencil") }
                     button(label = "Delete playlist", class = "track-action", disabled = blocked, on_click = Msg::DeletePlaylist) { icon("trash") }
                 }
+                if queue { button(label = "Clear queue", disabled = m.queue.len() <= 1, class = "queue-button", on_click = Msg::ClearQueue) { text("Clear") } }
                 button(label = if queue { "Back to collection" } else { "Show queue" }, disabled = blocked, class = "queue-button",
-                       on_click = if queue { Msg::Browse(m.library.kind.clone(), m.library.id) } else { Msg::ShowQueue }) {
+                       on_click = if queue { back(m) } else { Msg::ShowQueue }) {
                     row(class = "inline") { icon(if queue { "arrow-left" } else { "menu" }) text(if queue { "Collection" } else { "Queue" }) }
                 }
             }
             if !rows.is_empty() {
                 list(label = "Tracks", row_height = 55, class = "track-list") {
-                    for i in 0..rows.len() key rows[i].id { track_row(m, &rows[i], i, collection && m.library.kind == "playlist") }
+                    for i in 0..rows.len() key rows[i].id { track_row(m, &rows[i], i, collection && m.library.kind == "playlist", queue) }
                 }
             } else {
                 column(class = "empty-library") {
                     icon(if search { "search" } else { "folder" }, class = "empty-icon")
                     text(if search && m.search_error != "" { m.search_error.clone() } else if m.searching { str_from("Searching…") }
                          else if search { str_from("No matching tracks") } else if queue { str_from("Your queue is empty") }
-                         else if m.library.kind == "album" { str_from("No tracks yet") } else { str_from("No tracks on this playlist") }, class = "empty-title")
+                         else if m.library.kind != "playlist" { str_from("No tracks yet") } else { str_from("No tracks on this playlist") }, class = "empty-title")
                     if !m.searching && m.search_error == "" {
                         text(if search { "Try another song, artist or album." } else if queue { "Play a track to start a queue." }
-                             else if m.library.kind == "album" { "Choose Import to add music files and folders." } else { "Use the + beside a track to add it." }, class = "muted")
+                             else if m.library.kind != "playlist" { "Choose Import, or drop music files and folders here." } else { "Use the + beside a track to add it." }, class = "muted")
                     }
                 }
             }
@@ -567,18 +753,39 @@ fn transport(m: &Model, active: bool, available: bool, preview_duration: i64) ->
     }
 }
 
-fn track_row(m: &Model, t: &Track, i: i64, playlist: bool) -> Ui<Msg> {
+fn track_row(m: &Model, t: &Track, i: i64, playlist: bool, queue: bool) -> Ui<Msg> {
     let selected = m.at >= 0 && m.queue[m.at].id == t.id;
+    let is_album = m.library.kind == "album" && !queue && m.query == "";
     ui {
         row(class = if selected { "track selected-track" } else { "track" }) {
+            menu("Track") {
+                item("Play Next", disabled = selected, on_click = Msg::PlayNext(t.clone()))
+                item("Add to Queue", disabled = selected, on_click = Msg::Enqueue(t.clone()))
+                item("Add to Playlist…", disabled = m.busy, on_click = Msg::AddTo(t.id))
+                if queue {
+                    separator()
+                    item("Move Up", icon = "arrow-up", disabled = !queue::can_move(m, i, -1), on_click = Msg::MoveInQueue(i, -1))
+                    item("Move Down", icon = "arrow-down", disabled = !queue::can_move(m, i, 1), on_click = Msg::MoveInQueue(i, 1))
+                    item("Remove from Queue", disabled = selected, on_click = Msg::Dequeue(i))
+                }
+                separator()
+                if playlist { item("Remove from Playlist", disabled = m.busy, on_click = Msg::Remove(t.id)) }
+                item("Remove from Library…", icon = "trash", disabled = m.busy, on_click = Msg::RemoveTrack(t.clone()))
+            }
             button(label = format("{} {}", [str_from(if selected && (m.playing || m.pending) { "Pause" } else { "Play" }), t.title.clone()]), on_click = Msg::Choose(i), class = "song-button") {
                 row(class = "song-line") {
-                    if selected && m.playing { icon("play", class = "track-number") } else { text(int_to_str(i + 1), class = "track-number") }
+                    if selected && m.playing { icon("play", class = "track-number") } else { text(int_to_str(if is_album && t.number > 0 { t.number } else { i + 1 }), class = "track-number") }
                     column(class = "song-copy") { text(t.title, class = "song-name", line_clamp = 1) text(t.artist, class = "song-artist", line_clamp = 1) }
                 }
             }
             text(clock(t.duration), class = "track-duration")
-            button(label = format("Add {} to playlist", [t.title.clone()]), on_click = Msg::AddTo(t.id), disabled = m.busy, class = "track-action") { icon("plus") }
+            if queue {
+                button(label = format("Move {} up", [t.title.clone()]), on_click = Msg::MoveInQueue(i, -1), disabled = !queue::can_move(m, i, -1), class = "track-action") { icon("arrow-up") }
+                button(label = format("Move {} down", [t.title.clone()]), on_click = Msg::MoveInQueue(i, 1), disabled = !queue::can_move(m, i, 1), class = "track-action") { icon("arrow-down") }
+                button(label = format("Remove {} from queue", [t.title.clone()]), on_click = Msg::Dequeue(i), disabled = selected, class = "track-action") { icon("minus") }
+            } else {
+                button(label = format("Add {} to playlist", [t.title.clone()]), on_click = Msg::AddTo(t.id), disabled = m.busy, class = "track-action") { icon("plus") }
+            }
             if playlist {
                 button(label = format("Remove {} from playlist", [t.title.clone()]), on_click = Msg::Remove(t.id), disabled = m.busy, class = "track-action") { icon("minus") }
             }
@@ -614,7 +821,12 @@ fn playlist_editor(m: &Model) -> Ui<Msg> {
     }
 }
 
-fn run(endpoint: &Endpoint, albums: Vec<Album>, playlists: Vec<Playlist>) {
+fn listen(m: &Model, inbox: &Inbox<Msg>) {
+    deck::connect(m, inbox);
+    std::ui::app::on_open(inbox, |what: Vec<String>| -> Msg { Msg::Opened(what) });
+}
+
+fn run(endpoint: &Endpoint, albums: Vec<Album>, playlists: Vec<Playlist>, remembers: bool) {
     let mut model = start(endpoint, albums, playlists);
     if model.library.id > 0 {
         match client::tracks(endpoint, "album", model.library.id) {
@@ -622,8 +834,16 @@ fn run(endpoint: &Endpoint, albums: Vec<Album>, playlists: Vec<Playlist>) {
             Result::Err(why) => { model.error = why; }
         }
     }
+    if remembers {
+        let settings = std::settings::open("Afterglow");
+        match client::all_tracks(endpoint) {
+            Result::Ok(tracks) => { session::restore(&mut model, &settings, &tracks); model.settings = Maybe::Yes(settings); }
+            Result::Err(why) => { model.error = why; }
+        }
+    }
     let inbox = Inbox::new<Msg>();
-    deck::connect(&model, &inbox);
+    listen(&model, &inbox);
+    rescan(&model, &inbox);
     // Without the system's controls Afterglow works all the same.
     if let Result::Ok(system) = media::open("app.afterglow.player", "Afterglow") {
         system.take_all();
@@ -632,13 +852,13 @@ fn run(endpoint: &Endpoint, albums: Vec<Album>, playlists: Vec<Playlist>) {
     }
     let mut options = std::ui::options("Afterglow");
     options.width = 1100; options.height = 790; options.least_width = 780; options.least_height = 610;
-    std::ui::run_as(options, model, inbox, update, view);
+    std::ui::run_guarded(options, model, inbox, update, view, |m: &mut Model| -> bool { session::save(m); true });
     sound::keep_decoding(0, 0);
 }
 
 fn window(m: Model) -> std::ui::test::Window<Model, Msg> {
     let inbox = Inbox::new<Msg>();
-    deck::connect(&m, &inbox);
+    listen(&m, &inbox);
     std::ui::test::open_with(m, inbox, update, view)
 }
 
@@ -836,4 +1056,67 @@ fn test_system_commands() {
     update(&mut w.model, Msg::Pressed(media::Command::Next), &inbox);
     assert(w.model.at == 1, "next");
     deck::close(&mut w.model);
+}
+
+fn queue_ids(m: &Model) -> String { m.queue.map(|t: &Track| -> String { int_to_str(t.id) }).join(",") }
+
+fn test_queue_editing() {
+    let mut m = fixture(6);
+    m.queue = m.library.tracks.slice(0, 4);
+    m.at = 1;
+    let mut w = window(m);
+    w.open_menu("Cut 6", "Play Next");
+    assert(queue_ids(&w.model) == "1,2,6,3,4" && w.model.at == 1, "behind the current track");
+    w.open_menu("Cut 5", "Add to Queue");
+    w.open_menu("Cut 1", "Play Next");
+    assert(queue_ids(&w.model) == "2,1,6,3,4,5" && w.model.at == 0, "a track is in the queue once, and the current one stays");
+    w.click("Show queue");
+    w.click("Move Cut 5 up");
+    w.click("Move Cut 1 down");
+    w.click("Remove Cut 3 from queue");
+    assert(queue_ids(&w.model) == "2,6,1,5,4", "moved and removed");
+    w.click("Clear queue");
+    assert(queue_ids(&w.model) == "2" && w.model.at == 0 && w.model.library.tracks.len() == 6, "only the current track stays, and the library as it was");
+}
+
+fn test_queue_edits_are_heard() {
+    let mut w = window(recordings(&"tests/audio/spectrum.wav|tests/audio/transport.wav|tests/formats/native/05.flac".split("|")));
+    w.click("Play Cut 1");
+    while w.model.deck.next == 0 { w.wait(); }
+    w.open_menu("Cut 3", "Play Next");
+    w.slide("Position", 2000);
+    while w.model.at == 0 { w.wait(); }
+    assert(w.model.queue[w.model.at].id == 3 && w.model.playing && w.model.duration == 1000, "the track that was put next is heard next");
+    deck::close(&mut w.model);
+}
+
+fn test_space_and_session() {
+    let mut m = recordings(&"tests/audio/transport.wav|tests/audio/spectrum.wav|tests/formats/native/05.flac".split("|"));
+    let tracks = m.library.tracks.clone();
+    let mut w = window(m);
+    w.press("", std::ui::key(KeyCode::Text(str_from(" "))));
+    assert(w.model.pending, "space plays what is in view");
+    while w.model.pending { w.wait(); }
+    w.slide("Position", 12000);
+    w.press("", std::ui::key(KeyCode::Text(str_from(" "))));
+    w.slide("Volume", 40);
+    w.click("Cycle repeat");
+    w.click("Spectrum");
+    let mut s = std::settings::Settings { app: str_from("Afterglow test"), names: Vec::new(), values: Vec::new(), problem: str_new(), is_broken: false };
+    session::write(&mut s, &w.model);
+    deck::close(&mut w.model);
+
+    let mut later = fixture(0);
+    session::restore(&mut later, &s, &tracks);
+    assert(queue_ids(&later) == "1,2,3" && later.at == 0 && abs(later.elapsed - 12000) < 300 && later.volume == 40 && later.spectrum && !later.playing, "all is back, and quiet");
+    let mut second = window(later);
+    assert(second.has_text("Repeat all") && second.has_text("Paused"), "the window shows it");
+    second.click("Play");
+    while second.model.pending { second.wait(); }
+    assert(abs(second.model.elapsed - 12000) < 600, "and goes on there");
+    deck::close(&mut second.model);
+
+    let mut fewer = fixture(0);
+    session::restore(&mut fewer, &s, &tracks.slice(1, 3));
+    assert(queue_ids(&fewer) == "2,3" && fewer.at == -1 && fewer.elapsed == 0, "a track that is gone is left out");
 }

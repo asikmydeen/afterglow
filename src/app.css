@@ -24,8 +24,9 @@
 .tab { flex: 1; align-items: center; border-radius: 6px; padding: 5px 7px; font-size: 12px; font-weight: 650; color: #c3b8c6 }
 .tab:hover { background: #38323d }
 .chosen { background: #48404b; color: #fff4ec }
-.shelf-scroll { flex: 1; min-height: 0; padding-top: 7px }
-.shelf-card { width: 100%; align-items: stretch; padding: 3px 6px; margin-bottom: 2px; border-radius: 7px; border: 1px solid transparent }
+.shelf-scroll { flex: 1; min-height: 0; margin-top: 7px }
+.studio:drop-target { background: #2f3a3a }
+.shelf-card { width: 100%; align-items: stretch; padding: 3px 6px; height: 48px; border-radius: 7px; border: 1px solid transparent }
 .shelf-card:hover { background: #332c39 }
 .selected-art { border-color: #654653; background: #362933 }
 .shelf-entry { gap: 9px; align-items: center }

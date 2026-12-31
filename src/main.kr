@@ -7,6 +7,8 @@ mod dsp;
 mod media;
 mod sound;
 mod deck;
+mod queue;
+mod session;
 mod import_picker;
 mod client;
 mod backend;
@@ -45,11 +47,12 @@ fn with_database(path: str, visit: fn(&Endpoint) -> Result<(), String>) -> Resul
     result
 }
 
-fn launch_afterglow(path: str) -> Result<(), String> {
+/// Another library than the usual one leaves what Afterglow remembers alone.
+fn launch_afterglow(path: str, remembers: bool) -> Result<(), String> {
     with_database(path, |e: &Endpoint| -> Result<(), String> {
         let albums = client::albums(e)?;
         let lists = client::playlists(e)?;
-        player::run(e, albums, lists);
+        player::run(e, albums, lists, remembers);
         Result::Ok(())
     })
 }
@@ -59,10 +62,10 @@ fn main() -> Result<(), String> {
         println("Afterglow [--db PATH]");
         return Result::Ok(());
     }
-    if arg_count() == 3 && arg(1) == "--db" { return launch_afterglow(arg(2)); }
+    if arg_count() == 3 && arg(1) == "--db" { return launch_afterglow(arg(2), false); }
     if arg_count() != 1 { return Result::Err(str_from("Usage: Afterglow [--db PATH]")); }
     let result = match desktop::database_path() {
-        Result::Ok(path) => launch_afterglow(path),
+        Result::Ok(path) => launch_afterglow(path, true),
         Result::Err(reason) => Result::Err(reason),
     };
     match result {

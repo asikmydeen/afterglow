@@ -1,0 +1,58 @@
+//! What Afterglow remembers from one start to the next: the queue, the place in it, and how it plays.
+use catalog::Track;
+use player::{Model, Repeat};
+use std::map::Map;
+use std::result::{Maybe, Result};
+use std::settings::Settings;
+use std::vec::Vec;
+
+/// A failed write is said once: playing goes on without it.
+fn save(m: &mut Model) {
+    m.unsaved = false;
+    if let Maybe::Yes(old) = m.settings.clone() {
+        let mut s = old;
+        write(&mut s, m);
+        if let Result::Err(why) = s.save() {
+            m.error = format("Afterglow cannot remember the queue: {}", [why]);
+            m.settings = Maybe::No;
+            return;
+        }
+        m.settings = Maybe::Yes(s);
+    }
+}
+
+fn write(s: &mut Settings, m: &Model) {
+    let mut ids: Vec<String> = Vec::new();
+    for t in &m.queue { ids.push(int_to_str(t.id)); }
+    s.set_list("queue", &ids);
+    s.set_int("track", if m.at >= 0 { m.queue[m.at].id } else { 0 });
+    s.set_int("elapsed", m.elapsed);
+    s.set_int("volume", if m.volume > 0 { m.volume } else { m.previous_volume });
+    s.set("repeat", match m.repeat { Repeat::Off => "off", Repeat::All => "all", Repeat::One => "one" });
+    s.set_bool("spectrum", m.spectrum);
+}
+
+/// Tracks that are no longer in the library are left out. Nothing plays until the user wants it.
+fn restore(m: &mut Model, s: &Settings, tracks: &Vec<Track>) {
+    let volume = s.get_int("volume").unwrap_or(m.volume);
+    deck::volume(m, volume);
+    m.previous_volume = m.volume;
+    m.spectrum = s.get_bool("spectrum").unwrap_or(false);
+    m.repeat = match s.get("repeat").unwrap_or(str_new()) { "all" => Repeat::All, "one" => Repeat::One, _ => Repeat::Off };
+    let mut places: Map<i64, i64> = Map::new();
+    for i in 0..tracks.len() { places.insert(tracks[i].id, i); }
+    let current = s.get_int("track").unwrap_or(0);
+    for id in s.get_list("queue").unwrap_or(Vec::new()) {
+        let number = id.try_to_int().unwrap_or(0);
+        if let Maybe::Yes(i) = places.try_get(number) {
+            if number == current { m.at = m.queue.len(); }
+            m.queue.push(tracks[i].clone());
+            places.remove(number);
+        }
+    }
+    if m.at >= 0 {
+        m.duration = m.queue[m.at].duration;
+        m.elapsed = max(0, min(s.get_int("elapsed").unwrap_or(0), m.duration));
+    }
+    m.unsaved = false;
+}

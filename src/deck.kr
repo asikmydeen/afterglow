@@ -146,6 +146,7 @@ fn pause(m: &mut Model) {
     m.generation += 1;
     m.bands = [0; 12];
     m.deck.system.paused(seconds(m.elapsed));
+    m.unsaved = true;
 }
 
 fn resume(m: &mut Model, inbox: &Inbox<Msg>) {
@@ -191,11 +192,13 @@ fn seek(m: &mut Model, ms: i64) {
 
 fn volume(m: &mut Model, percent: i64) {
     m.volume = max(0, min(percent, 100));
+    m.unsaved = true;
     m.deck.player.set_volume(m.volume as f64 / 100.0);
 }
 
 /// Hands the player what comes next, after every change of the queue, the mode or the track.
 fn arm(m: &mut Model, inbox: &Inbox<Msg>) {
+    m.unsaved = true;
     keys(m);
     if !m.loaded || m.deck.ended { return; }
     // It has moved on already, and the message about that is on its way.

@@ -110,6 +110,39 @@ fn exercise_library_controls(e: &Endpoint) -> Result<(), String> {
 
 fn test_library_search_covers_and_playlist_management() { with_database(":memory:", exercise_library_controls).unwrap(); }
 
+fn exercise_browsing(e: &Endpoint) -> Result<(), String> {
+    let mut w = player::window(player::start(e, client::albums(e)?, client::playlists(e)?));
+    let spectrum = desktop::absolute("tests/audio/spectrum.wav")?;
+    w.drop_on("No tracks yet", &desktop::absolute("tests/formats/native")?.split("|"));
+    while w.model.busy { w.wait(); }
+    assert(w.has_text("5 imported · 0 already in library · 0 skipped"), "a dropped folder is imported");
+    w.click("Browse artists");
+    while w.model.busy { w.wait(); }
+    w.click("Open Afterglow test");
+    while w.model.busy { w.wait(); }
+    assert(w.model.library.kind == "artist" && w.model.library.tracks.len() == 4, "the tracks of an artist");
+    w.click("Browse songs");
+    while w.model.busy { w.wait(); }
+    assert(w.has_text("Songs") && w.model.library.tracks.len() == 5, "all songs");
+    w.open_menu("Tone in FLAC", "Remove from Library…");
+    assert(w.question() == "Remove from library?", "asks first");
+    w.answer(true);
+    while w.model.busy { w.wait(); }
+    assert(w.model.library.kind == "song" && w.model.library.tracks.len() == 4 && file_exists("tests/formats/native/05.flac"), "it left the library, not the disk");
+    w.open_files(&spectrum.split("|"));
+    while w.model.busy || !w.model.playing { w.wait(); }
+    assert(w.model.queue[w.model.at].path == spectrum, "a file that was opened with Afterglow plays");
+    deck::close(&mut w.model);
+    w.refresh();
+    w.choose_menu("Library/Remove Album from Library…");
+    w.answer(true);
+    while w.model.busy { w.wait(); }
+    assert(client::search(e, "spectrum")?.is_empty(), "the album is gone");
+    Result::Ok(())
+}
+
+fn test_browsing_drops_and_removal() { with_database(":memory:", exercise_browsing).unwrap(); }
+
 fn test_import_file_and_folder_in_one_selection() {
     let template = "/tmp/afterglow-ui-import-XXXXXX";
     let bytes: Buffer<u8> = buffer_filled(template.len() + 1, 0);
