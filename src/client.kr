@@ -669,6 +669,60 @@ fn test_history_features_and_saved_playlists_over_http() {
     result.unwrap();
 }
 
+fn one_path(path: str) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    paths.push(str_from(path));
+    paths
+}
+
+fn listed(e: &Endpoint, playlist: i64, folder: str) -> Result<String, String> {
+    Result::Ok(tracks(e, "playlist", playlist)?.map(|t: &Track| -> String { t.path.slice(folder.len() + 1, t.path.len()) }).join("|"))
+}
+
+fn test_import_playlist_files() {
+    with_private_music("m3u", |folder: str| -> Result<(), String> {
+        for name in ["b.wav", "a + 100%.wav", "é.wav", "notes.txt"] { copy_fixture("tests/audio/spectrum.wav", folder, name); }
+        let place = str_from(folder);
+        with_database(":memory:", |e: &Endpoint| -> Result<(), String> {
+            let file = std::path::join(place, "Road trip.m3u8");
+            let url = std::http::encode(std::path::join(place, "a + 100%.wav")).replace("%2F", "/");
+            file_write(file, format("{}#EXTM3U\r\n#EXTINF:3,One\r\nb.wav\r\n\r\nfile://{}\r\n./b.wav\r\nhttp://example.invalid/x.mp3\r\ngone.wav\r\nnotes.txt\r\nfile://elsewhere/b.wav\r\n{}/é.wav", [std::http::decode("%EF%BB%BF"), url, place.clone()]));
+            let report = import_selection(e, &one_path(file))?;
+            assert(report.imported == 3 && report.existing == 0 && report.skipped == 4 && report.album == albums(e)?[0].id, format("{} {} {}", [int_to_str(report.imported), int_to_str(report.existing), int_to_str(report.skipped)]));
+            let lists = playlists(e)?;
+            assert(lists.len() == 1 && lists[0].title == "Road trip" && listed(e, lists[0].id, place)? == "b.wav|a + 100%.wav|é.wav", "the file order, each once");
+
+            rename_playlist(e, lists[0].id, "My trip")?;
+            assert(exec_status(format("printf '\\351.wav\\rb.wav' > '{}'", [file])) == 0, "write bytes that are no UTF-8"); // Latin-1, and the line ends of old Macs
+            let again = import_selection(e, &one_path(file))?;
+            assert(again.imported == 0 && again.existing == 2 && playlists(e)?.len() == 1 && playlists(e)?[0].title == "My trip" && listed(e, lists[0].id, place)? == "é.wav|b.wav", "the same file updates its playlist");
+
+            file_write(file, "gone.wav\nhttp://example.invalid/x.mp3");
+            assert(import_selection(e, &one_path(file)).is_err() && listed(e, lists[0].id, place)? == "é.wav|b.wav", "a file without any recording leaves the playlist alone");
+            file_write(file, "a\0b.wav");
+            assert(import_selection(e, &one_path(file)).is_err(), "binary data is refused");
+            file_write(file, "gone.wav\n".repeat(5001));
+            assert(import_selection(e, &one_path(file)).is_err(), "too many entries are refused");
+            file_write(file, "#".repeat(2_097_153));
+            assert(import_selection(e, &one_path(file)).is_err() && playlists(e)?.len() == 1, "a huge file is refused");
+            assert(import_track(e, file).is_err(), "a playlist is not a recording");
+
+            file_write(file, "b.wav");
+            file_write(std::path::join(place, "Other.M3U"), "a%20%2B%20100%25.wav\n.\\b.wav\nb.wav");
+            let tree = import_selection(e, &one_path(place))?;
+            assert(tree.imported == 0 && tree.existing == 3 && tree.skipped == 1, "a folder counts each recording once, and only the note as skipped");
+            let both = playlists(e)?;
+            assert(both.len() == 2 && listed(e, both[0].id, place)? == "b.wav" && both[1].title == "Other" && listed(e, both[1].id, place)? == "a + 100%.wav|b.wav", "playlists in a folder come along");
+
+            delete_playlist(e, both[0].id)?;
+            remove_file(std::path::join(place, "b.wav"));
+            import_selection(e, &one_path(file))?;
+            assert(playlists(e)?.len() == 2 && listed(e, playlists(e)?.last().id, place)? == "b.wav", "a deleted playlist can be imported again, and the library knows a file on a disk that is away");
+            Result::Ok(())
+        })
+    });
+}
+
 /// Prints what a launch costs with 10,000 files. The times are generous limits for a busy machine.
 fn test_rescan_and_details_of_ten_thousand_tracks() {
     with_private_music("large", |folder: str| -> Result<(), String> {

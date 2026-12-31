@@ -9,6 +9,10 @@ fn supported_extension(extension: str) -> bool {
     false
 }
 
+/// Files that list recordings. The picker and the importer take them, but nothing plays them.
+fn playlist_extensions() -> str { "m3u,m3u8" }
+fn is_playlist(path: str) -> bool { playlist_extensions().split(",").contains(std::path::extension(path).to_lower()) }
+
 extern fn afterglow_audio_duration(path: CStr, error: Ptr, capacity: i64) -> i64;
 extern fn afterglow_audio_tags(path: CStr, receive: fn(Ptr, Ptr, Ptr, Ptr, Ptr, i64, i64, i64, bool)) -> i64;
 extern fn afterglow_file_stamp(path: CStr, stamp: Ptr) -> bool;
@@ -59,6 +63,24 @@ fn read_tags(path: str) -> Reading {
 
 fn tags(path: str) -> Tags {
     match read_tags(path) { Reading::Read(found) => found, _ => no_tags() }
+}
+
+extern fn afterglow_playlist_text(path: CStr, limit: i64, receive: fn(Ptr, Ptr));
+
+/// The text of a playlist file of at most `limit` bytes, in whatever encoding it has.
+fn playlist_text(path: str, limit: i64) -> Result<String, String> {
+    let mut text = str_new();
+    let mut error = str_new();
+    {
+        let out = &mut text;
+        let why = &mut error;
+        afterglow_playlist_text(cstr_from(path), limit, |found: Ptr, message: Ptr| {
+            out = str_from(ptr_read_str(found));
+            why = str_from(ptr_read_str(message));
+        });
+    }
+    if error != "" { return Result::Err(error); }
+    Result::Ok(text)
 }
 
 /// What tells that a file has changed. `size` is -1 when there is no file.

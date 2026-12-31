@@ -370,6 +370,38 @@ bool afterglow_file_stamp(const char *path, int64_t stamp[2]) {
     return true;
 }
 
+// The text of a playlist file as UTF-8, or why it cannot be read. Without a byte order mark, what is not UTF-8 is the
+// Windows variant of Latin-1, which older players write.
+void afterglow_playlist_text(const char *path, int64_t limit, void (*receive)(const char *text, const char *error)) {
+    @autoreleasepool {
+        int descriptor = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        struct stat st;
+        if (descriptor < 0 || fstat(descriptor, &st) || !S_ISREG(st.st_mode)) {
+            if (descriptor >= 0) close(descriptor);
+            receive("", "This playlist file cannot be opened.");
+            return;
+        }
+        NSFileHandle *file = [[[NSFileHandle alloc] initWithFileDescriptor:descriptor closeOnDealloc:YES] autorelease];
+        NSData *data = st.st_size > limit ? nil : [file readDataUpToLength:(NSUInteger)limit + 1 error:NULL];
+        if (st.st_size > limit || (int64_t)data.length > limit) { receive("", "This playlist file is too large."); return; }
+        if (!data) { receive("", "This playlist file cannot be read."); return; }
+        const uint8_t *bytes = data.bytes;
+        NSString *text = nil;
+        if (data.length >= 2 && ((bytes[0] == 0xFF && bytes[1] == 0xFE) || (bytes[0] == 0xFE && bytes[1] == 0xFF)))
+            text = [[NSString alloc] initWithData:data encoding:NSUTF16StringEncoding];
+        else {
+            if (data.length >= 3 && !memcmp(bytes, "\xEF\xBB\xBF", 3)) data = [data subdataWithRange:NSMakeRange(3, data.length - 3)];
+            for (NSNumber *encoding in @[@(NSUTF8StringEncoding), @(NSWindowsCP1252StringEncoding), @(NSISOLatin1StringEncoding)]) {
+                text = [[NSString alloc] initWithData:data encoding:encoding.unsignedIntegerValue];
+                if (text) break;
+            }
+        }
+        [text autorelease];
+        if (!text || [text rangeOfString:@"\0"].location != NSNotFound) { receive("", "This is not a playlist file."); return; }
+        receive(text.UTF8String, "");
+    }
+}
+
 // Decoding for playback. Only the track that is heard and the one after it are wanted; a decoder
 // whose ticket is neither stops and removes what it wrote.
 static _Atomic int64_t wantedNow, wantedNext;

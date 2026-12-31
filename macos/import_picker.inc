@@ -57,7 +57,7 @@ static void presentImport(AGImportSelection *selection, NSArray<NSString *> *ext
     NSOpenPanel *picker = [NSOpenPanel openPanel];
     selection->panel = [picker retain];
     picker.title = @"Import music";
-    picker.message = @"Choose music files or folders. Subfolders are included.";
+    picker.message = @"Choose music files, M3U playlists or folders. Subfolders are included.";
     picker.prompt = @"Import";
     picker.allowsMultipleSelection = YES;
     picker.canCreateDirectories = NO;

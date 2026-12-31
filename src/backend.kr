@@ -156,6 +156,7 @@ fn import_file(db: Ptr, path: str, report: bool) -> Response {
     let file = if known > 0 { str_from(path) } else {
         let absolute = match desktop::absolute(path) { Result::Ok(p) => p, Result::Err(e) => { return problem(422, e); } };
         if report && is_dir(absolute) { return import_tree(db, absolute); }
+        if report && sound::is_playlist(absolute) { return import_playlist(db, absolute); }
         if !is_file(absolute) { return problem(422, "Choose a playable audio file"); }
         absolute
     };
@@ -177,7 +178,7 @@ extern fn CFURLEnumeratorGetNextURL(entries: &FolderObject, entry: &mut Ptr, err
 extern fn CFURLGetFileSystemRepresentation(url: Ptr, absolute: bool, path: Ptr, size: i64) -> bool;
 extern fn readlink(path: CStr, result: Ptr, size: i64) -> i64;
 
-struct Folder { songs: Vec<String>, covers: Vec<String>, directories: Vec<String>, skipped: i64 }
+struct Folder { songs: Vec<String>, playlists: Vec<String>, covers: Vec<String>, directories: Vec<String>, skipped: i64 }
 struct FolderCover { directory: String, images: Vec<String> }
 
 fn cover_name(name: str) -> bool {
@@ -197,7 +198,7 @@ fn read_folder(path: str) -> Result<Folder,String> {
     if ptr_is_null(url as Ptr) { return Result::Err(str_from("Cannot open this folder")); }
     let entries = CFURLEnumeratorCreateForDirectoryURL(null_ptr(), &url, 2, null_ptr()); // Skip invisible entries; no recursion.
     if ptr_is_null(entries as Ptr) { return Result::Err(str_from("Cannot read this folder")); }
-    let mut found = Folder { songs: Vec::new(), covers: Vec::new(), directories: Vec::new(), skipped: 0 };
+    let mut found = Folder { songs: Vec::new(), playlists: Vec::new(), covers: Vec::new(), directories: Vec::new(), skipped: 0 };
     let buffer: Buffer<u8> = buffer_filled(4096, 0);
     let link: Buffer<u8> = buffer_filled(1, 0);
     loop {
@@ -211,12 +212,14 @@ fn read_folder(path: str) -> Result<Folder,String> {
         if is_dir(file) { found.directories.push(str_from(file)); continue; }
         if !is_file(file) { found.skipped += 1; continue; }
         if sound::supported_extension(std::path::extension(file).to_lower()) { found.songs.push(str_from(file)); }
+        else if sound::is_playlist(file) { found.playlists.push(str_from(file)); }
         else {
             found.skipped += 1;
             if cover_name(std::path::basename(file)) { found.covers.push(str_from(file)); }
         }
     }
     found.songs.sort();
+    found.playlists.sort();
     found.covers.sort();
     found.directories.sort();
     Result::Ok(found)
@@ -271,6 +274,7 @@ fn import_tree(db: Ptr, root: str) -> Response {
     let mut pending: Vec<String> = Vec::new();
     pending.push(str_from(root));
     let mut sidecars: Vec<FolderCover> = Vec::new();
+    let mut playlists: Vec<String> = Vec::new();
     let mut tally = new_tally();
     while !pending.is_empty() {
         let path = pending.pop();
@@ -288,8 +292,16 @@ fn import_tree(db: Ptr, root: str) -> Response {
             }
         }
         if !folder.songs.is_empty() && !folder.covers.is_empty() { sidecars.push(FolderCover { directory: path, images: folder.covers }); }
+        playlists.extend(&folder.playlists);
         let mut i = folder.directories.len();
         while i > 0 { i -= 1; pending.push(folder.directories[i].clone()); }
+    }
+    // After the folders, so that a playlist finds their recordings in the library.
+    for file in playlists {
+        match read_playlist(db, file, &mut tally) {
+            Result::Ok(_) => {}
+            Result::Err(error) => { match error { ImportError::Unplayable(_) => { tally.report.skipped += 1; }, ImportError::Library(e) => { return failure(e); } } }
+        }
     }
     // Wait until all memberships are known. A later disc may share a tagged album.
     for candidate in sidecars {
@@ -309,6 +321,92 @@ fn import_tree(db: Ptr, root: str) -> Response {
         }
     }
     tally_reply(db, &tally, "No playable audio files found in this folder")
+}
+
+// A playlist file of 2 MB has some 20,000 paths. More entries than this are no list that somebody made.
+const PLAYLIST_BYTES: i64 = 2_097_152;
+const PLAYLIST_ENTRIES: i64 = 5000;
+
+/// The paths that a line of a playlist can mean, the likeliest first. None for an address on the network.
+fn entry_paths(entry: str, directory: str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    if store::same_letters(entry, 0, "file:/") {
+        let mut path = entry.slice(5, entry.len());
+        if path.starts_with("//") {
+            let slash = path.find("/", 2);
+            if slash < 0 { return found; }
+            let host = path.slice(2, slash).to_lower();
+            if host != "" && host != "localhost" { return found; }
+            path = path.slice(slash, path.len());
+        }
+        found.push(std::http::decode(path));
+    } else if entry.contains("://") || entry.starts_with("//") { return found; }
+    else {
+        let absolute = |path: str| -> String { if path.starts_with("/") { str_from(path) } else { std::path::join(directory, path) } };
+        found.push(absolute(entry));
+        if entry.contains("%") { found.push(absolute(std::http::decode(entry))); } // as VLC writes them
+        if entry.contains("\\") { found.push(absolute(entry.replace("\\", "/"))); } // as Windows players do
+    }
+    found.filter(|path: &String| -> bool { text_ok(path) && !path.starts_with("//") })
+}
+
+struct Entries { paths: Vec<String>, skipped: i64 }
+
+/// Where the recordings of a playlist file are, in its order. A path without a file stays as it is: the library can know it.
+fn playlist_entries(file: str) -> Result<Entries, String> {
+    let text = sound::playlist_text(file, PLAYLIST_BYTES)?;
+    let directory = store::parent(file);
+    let mut found = Entries { paths: Vec::new(), skipped: 0 };
+    for raw in text.replace("\r", "\n").split("\n") {
+        let entry = raw.trim();
+        if entry == "" || entry.starts_with("#") { continue; }
+        if found.paths.len() + found.skipped >= PLAYLIST_ENTRIES { return Result::Err(format("A playlist file can have at most {} entries", [int_to_str(PLAYLIST_ENTRIES)])); }
+        let choices = entry_paths(entry, directory);
+        if choices.is_empty() { found.skipped += 1; continue; }
+        let mut path = choices[0].clone();
+        for choice in &choices {
+            if !is_file(choice) { continue; }
+            if let Result::Ok(real) = desktop::absolute(choice) { path = real; break; }
+        }
+        found.paths.push(path);
+    }
+    Result::Ok(found)
+}
+
+/// Imports what a playlist file lists, and makes or updates its playlist when any of it is there.
+fn read_playlist(db: Ptr, file: str, tally: &mut Tally) -> Result<(), ImportError> {
+    let library = |e: String| -> ImportError { ImportError::Library(e) };
+    let source = str_from(file);
+    let entries = std::task::on_thread(|| -> Result<Entries, String> { playlist_entries(source) }).await
+        .map_err(|e: String| -> ImportError { ImportError::Unplayable(e) })?;
+    let mut skipped = entries.skipped;
+    let mut found: Vec<String> = Vec::new();
+    for i in 0..entries.paths.len() {
+        let path = entries.paths[i].clone();
+        if i % 64 == 63 { std::task::pause(); }
+        if store::track_at(db, path).map_err(library)? > 0 { count(tally, path, false); found.push(path); continue; }
+        if !sound::supported_extension(std::path::extension(path).to_lower()) || !is_file(path) { skipped += 1; continue; }
+        match import_one(db, path) {
+            Result::Ok(song) => { count(tally, path, song.added); found.push(path); }
+            Result::Err(error) => { match error { ImportError::Unplayable(_) => { skipped += 1; }, ImportError::Library(e) => { return Result::Err(ImportError::Library(e)); } } }
+        }
+    }
+    tally.report.skipped += skipped;
+    // A disk that is not there must not empty the playlist.
+    if found.is_empty() { return Result::Ok(()); }
+    let mut tracks: Vec<i64> = Vec::new();
+    for path in found { tracks.push(store::track_at(db, path).map_err(library)?); }
+    let name = std::path::basename(file);
+    let title = name.slice(0, std::path::last_byte(name, b'.', 0)).trim();
+    store::save_playlist_file(db, file, if title == "" { str_from("Playlist") } else { str_from(title) }, &tracks).map_err(library)
+}
+
+fn import_playlist(db: Ptr, file: str) -> Response {
+    let mut tally = new_tally();
+    match read_playlist(db, file, &mut tally) {
+        Result::Ok(_) => tally_reply(db, &tally, "No recording of this playlist is on this Mac"),
+        Result::Err(error) => match error { ImportError::Unplayable(e) => problem(422, e), ImportError::Library(e) => failure(e) },
+    }
 }
 
 // One request reads at most this many files, so quitting never waits for a whole library, and what was read is kept.

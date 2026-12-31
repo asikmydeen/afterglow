@@ -7,7 +7,7 @@ extern fn afterglow_import_begin(extensions: CStr) -> Selection;
 extern fn afterglow_import_poll(selection: &Selection, path: fn(Ptr), error: fn(Ptr)) -> i64;
 
 fn choose() -> Result<Vec<String>,String> {
-    let selection = afterglow_import_begin(cstr_from(sound::extensions()));
+    let selection = afterglow_import_begin(cstr_from(format("{},{}", [str_from(sound::extensions()), str_from(sound::playlist_extensions())])));
     if ptr_is_null(selection as Ptr) { return Result::Err(str_from("Could not open the import picker")); }
     let mut paths: Vec<String> = Vec::new();
     let mut error = str_new();
