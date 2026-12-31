@@ -287,6 +287,7 @@ fn import_tree(db: Ptr, root: str) -> Response {
     if result.album == 0 { return problem(422, "No playable audio files found in this folder"); }
     // Wait until all memberships are known. A later disc may share a tagged album.
     for candidate in sidecars {
+        match store::lacks_cover(db, candidate.album) { Result::Ok(true) => {}, Result::Ok(false) => { continue; }, Result::Err(e) => { return failure(e); } }
         for image in candidate.images {
             if let Result::Ok(cover) = prepare_cover(image, false) {
                 let local = match store::album_in_folder(db, candidate.album, candidate.directory) {
