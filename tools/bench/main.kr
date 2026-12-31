@@ -4,7 +4,7 @@ mod std;
 mod catalog;
 mod store;
 mod wire;
-mod audio;
+mod sound;
 mod import_picker;
 mod client;
 mod backend;
@@ -58,7 +58,7 @@ fn create(count: i64, directory: str) -> Result<(),String> {
     let path = std::path::join(directory, "library.sqlite3");
     if file_exists(path) { return Result::Err(str_from("This directory already contains a library")); }
     let sample = std::path::join(directory, "signal.wav");
-    let duration = audio::duration(sample)?;
+    let duration = sound::duration(sample)?;
     let db = store::open(path)?;
     let result = store::begin(db);
     if let Result::Err(e) = result { store::close(db); return Result::Err(e); }
