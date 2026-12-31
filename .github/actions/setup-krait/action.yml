@@ -1,0 +1,25 @@
+name: Set up Krait
+description: Installs a pinned release of Krait for Apple silicon and the packages in packages.lock
+
+runs:
+  using: composite
+  steps:
+    - name: Install Krait
+      shell: bash
+      env:
+        # Change both together. The sum is in SHA256SUMS of the release.
+        KRAIT_VERSION: "0.5.0"
+        KRAIT_SHA256: b0228dcc92e528699650e274dade04c613e3ed44f0ce3c78f260dc65a9a72219
+      run: |
+        set -euo pipefail
+        archive="$RUNNER_TEMP/krait.tar.gz"
+        curl -fsSL --retry 3 -o "$archive" \
+          "https://github.com/asikmydeen/krait/releases/download/v$KRAIT_VERSION/krait-macos-arm64.tar.gz"
+        echo "$KRAIT_SHA256  $archive" | shasum -a 256 -c -
+        mkdir -p "$RUNNER_TEMP/krait-bin"
+        tar -xzf "$archive" -C "$RUNNER_TEMP/krait-bin" krait
+        echo "$RUNNER_TEMP/krait-bin" >> "$GITHUB_PATH"
+        "$RUNNER_TEMP/krait-bin/krait" version
+    - name: Install packages
+      shell: bash
+      run: krait install

@@ -1,0 +1,105 @@
+# Signs and notarizes the app and keeps it as an artifact of the run. It publishes nothing.
+# docs/releasing.md lists the secrets, which belong to the environment `release`.
+name: Release build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  notarized:
+    runs-on: macos-26
+    timeout-minutes: 90
+    environment: release
+    env:
+      KEYCHAIN: afterglow-release.keychain-db
+      PROFILE: afterglow-notary
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-krait
+
+      - name: Put the certificate and the notary key into a keychain of this run
+        id: keychain
+        env:
+          CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          for name in CERTIFICATE_P12 CERTIFICATE_PASSWORD NOTARY_KEY_P8 NOTARY_KEY_ID NOTARY_ISSUER_ID; do
+            if [ -z "${!name}" ]; then
+              echo "::error::The secret for $name is not set; see docs/releasing.md"
+              exit 1
+            fi
+          done
+          secrets=$(mktemp -d "$RUNNER_TEMP/secrets.XXXXXX")
+          trap 'rm -rf "$secrets"' EXIT
+          password=$(openssl rand -hex 24)
+          echo "::add-mask::$password"
+
+          security create-keychain -p "$password" "$KEYCHAIN"
+          # The key stays usable while Apple answers.
+          security set-keychain-settings -t 7200 "$KEYCHAIN"
+          security unlock-keychain -p "$password" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+          security default-keychain -d user -s "$KEYCHAIN"
+
+          printf '%s' "$CERTIFICATE_P12" | base64 --decode > "$secrets/certificate.p12"
+          security import "$secrets/certificate.p12" -k "$KEYCHAIN" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign > /dev/null
+          # Without this codesign asks for permission in a dialog.
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$KEYCHAIN" > /dev/null
+
+          printf '%s' "$NOTARY_KEY_P8" | base64 --decode > "$secrets/notary.p8"
+          xcrun notarytool store-credentials "$PROFILE" --key "$secrets/notary.p8" \
+            --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" \
+            --keychain "$HOME/Library/Keychains/$KEYCHAIN" > /dev/null
+
+          # The hash of the certificate, which is public, names it without its owner.
+          identity=$(security find-identity -v -p codesigning "$KEYCHAIN" | awk '/"Developer ID Application:/ { print $2; exit }')
+          if [ -z "$identity" ]; then
+            echo "::error::MACOS_CERTIFICATE_P12 has no valid Developer ID Application certificate with its key"
+            exit 1
+          fi
+          echo "identity=$identity" >> "$GITHUB_OUTPUT"
+
+      - name: Build, sign and notarize
+        env:
+          IDENTITY: ${{ steps.keychain.outputs.identity }}
+        run: ./build-app.sh --universal --sign "$IDENTITY" --notarize "$PROFILE"
+
+      - name: Remove the keychain
+        if: always()
+        run: |
+          security default-keychain -d user -s login.keychain-db
+          security delete-keychain "$KEYCHAIN" || true
+
+      - name: Check it as Gatekeeper does
+        run: |
+          set -euo pipefail
+          codesign --verify --strict --deep dist/Afterglow.app
+          xcrun stapler validate dist/Afterglow.app
+          spctl --assess --type execute --verbose dist/Afterglow.app
+          env -i dist/Afterglow.app/Contents/MacOS/afterglow --help
+
+      - name: Pack it
+        run: |
+          set -euo pipefail
+          version=$(plutil -extract CFBundleShortVersionString raw dist/Afterglow.app/Contents/Info.plist)
+          ditto -c -k --keepParent dist/Afterglow.app "dist/Afterglow-$version.zip"
+          shasum -a 256 "dist/Afterglow-$version.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/Afterglow-*.zip
+          archive: false
+          if-no-files-found: error

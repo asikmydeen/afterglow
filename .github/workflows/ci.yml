@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: macos-26
+    timeout-minutes: 15
+    outputs:
+      modules: ${{ steps.modules.outputs.modules }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-krait
+      - run: krait check
+      # The test jobs come from this list, so a new module with tests gets a job of its own.
+      - name: List the modules with tests
+        id: modules
+        run: |
+          set -euo pipefail
+          krait test --list > "$RUNNER_TEMP/tests"
+          modules=$(sed -n 's/::test_.*//p' "$RUNNER_TEMP/tests" | sort -u | jq -Rcn '[inputs]')
+          [ "$modules" != "[]" ]
+          echo "modules=$modules" | tee -a "$GITHUB_OUTPUT"
+
+  test:
+    name: test ${{ matrix.module }}
+    needs: check
+    runs-on: macos-26
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        module: ${{ fromJSON(needs.check.outputs.modules) }}
+    env:
+      # Packages of Krait play to nobody.
+      KRAIT_AUDIO: "-"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-krait
+      # Without both programs the tests of the extended formats pass without testing anything.
+      - name: Install FFmpeg
+        run: |
+          brew install --quiet ffmpeg
+          /opt/homebrew/bin/ffmpeg -version | head -n 1
+          /opt/homebrew/bin/ffprobe -version | head -n 1
+      - name: Test
+        env:
+          MODULE: ${{ matrix.module }}
+        run: krait test --filter "$MODULE::"
+
+  bundle:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-krait
+      - run: ./build-app.sh --universal
+      - name: Try the bundle
+        run: |
+          set -euo pipefail
+          codesign --verify --strict --deep dist/Afterglow.app
+          lipo dist/Afterglow.app/Contents/MacOS/afterglow -verify_arch arm64 x86_64
+          env -i dist/Afterglow.app/Contents/MacOS/afterglow --help
+      # An artifact does not keep the executable bit, and this archive does.
+      - run: ditto -c -k --keepParent dist/Afterglow.app dist/Afterglow.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/Afterglow.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
