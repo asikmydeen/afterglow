@@ -248,11 +248,12 @@ fn import_report(result: &client::FolderImport) -> Response {
         int_to_str(result.existing), int_to_str(result.skipped)]))
 }
 
-/// What one import has done so far. `seen` has the paths that are counted.
-struct Tally { report: client::FolderImport, first: String, seen: std::map::Map<String, bool> }
+/// What one import has done so far. `seen` has the paths that are counted, and `failed` those that nothing can play:
+/// examining such a file can take seconds, and playlists can name it thousands of times.
+struct Tally { report: client::FolderImport, first: String, seen: std::map::Map<String, bool>, failed: std::map::Map<String, bool> }
 
 fn new_tally() -> Tally {
-    Tally { report: client::FolderImport { album: 0, imported: 0, existing: 0, skipped: 0 }, first: str_new(), seen: std::map::new() }
+    Tally { report: client::FolderImport { album: 0, imported: 0, existing: 0, skipped: 0 }, first: str_new(), seen: std::map::new(), failed: std::map::new() }
 }
 
 fn count(tally: &mut Tally, path: str, added: bool) {
@@ -287,7 +288,7 @@ fn import_tree(db: Ptr, root: str) -> Response {
             match import_one(db, file) {
                 Result::Ok(song) => { count(&mut tally, file, song.added); }
                 Result::Err(error) => {
-                    match error { ImportError::Unplayable(_) => { tally.report.skipped += 1; }, ImportError::Library(e) => { return failure(e); } }
+                    match error { ImportError::Unplayable(_) => { tally.failed.insert(file, true); tally.report.skipped += 1; }, ImportError::Library(e) => { return failure(e); } }
                 }
             }
         }
@@ -385,10 +386,10 @@ fn read_playlist(db: Ptr, file: str, tally: &mut Tally) -> Result<(), ImportErro
         let path = entries.paths[i].clone();
         if i % 64 == 63 { std::task::pause(); }
         if store::track_at(db, path).map_err(library)? > 0 { count(tally, path, false); found.push(path); continue; }
-        if !sound::supported_extension(std::path::extension(path).to_lower()) || !is_file(path) { skipped += 1; continue; }
+        if !sound::supported_extension(std::path::extension(path).to_lower()) || tally.failed.contains(path) || !is_file(path) { skipped += 1; continue; }
         match import_one(db, path) {
             Result::Ok(song) => { count(tally, path, song.added); found.push(path); }
-            Result::Err(error) => { match error { ImportError::Unplayable(_) => { skipped += 1; }, ImportError::Library(e) => { return Result::Err(ImportError::Library(e)); } } }
+            Result::Err(error) => { match error { ImportError::Unplayable(_) => { tally.failed.insert(path, true); skipped += 1; }, ImportError::Library(e) => { return Result::Err(ImportError::Library(e)); } } }
         }
     }
     tally.report.skipped += skipped;

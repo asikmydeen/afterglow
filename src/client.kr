@@ -699,6 +699,12 @@ fn test_import_playlist_files() {
 
             file_write(file, "gone.wav\nhttp://example.invalid/x.mp3");
             assert(import_selection(e, &one_path(file)).is_err() && listed(e, lists[0].id, place)? == "é.wav|b.wav", "a file without any recording leaves the playlist alone");
+            let broken = std::path::join(place, "broken.wma");
+            file_write(broken, "broken");
+            file_write(file, "broken.wma\n".repeat(4000));
+            let start = monotonic_ms();
+            assert(import_selection(e, &one_path(file)).is_err() && monotonic_ms() - start < 5000, "a broken file is examined once");
+            remove_file(broken);
             file_write(file, "a\0b.wav");
             assert(import_selection(e, &one_path(file)).is_err(), "binary data is refused");
             file_write(file, "gone.wav\n".repeat(5001));
