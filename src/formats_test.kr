@@ -50,17 +50,33 @@ fn exercise_codec_set(e: &client::Endpoint, directory: str, names: &[str; 5], co
                     return Result::Err(str_from("The FLAC picture block did not yield a local cover"));
                 }
             }
-            let opened = sound::await_test_request(sound::start_track(item.path, 0))?;
-            if item.duration < 650 || item.duration > 1500 || opened < 650 || opened > 1500 {
-                return Result::Err(format("Incorrect duration for {}", [str_from(label)]));
-            }
-            let until = monotonic_ms() + 3000;
-            while sound::position() < 30 && sound::playing() && monotonic_ms() < until { sleep_ms(10); }
-            if sound::position() < 30 || !sound::playing() { return Result::Err(format("{} playback did not advance", [str_from(label)])); }
-            sound::pause();
+            if item.duration < 650 || item.duration > 1500 { return Result::Err(format("Incorrect duration for {}", [str_from(label)])); }
         }
         if !found { return Result::Err(format("Missing imported recording {}", [file])); }
     }
+    exercise_playback(e, &imported)
+}
+
+/// Each one plays, seeks and pauses on the real transport, and the next follows by itself.
+fn exercise_playback(e: &client::Endpoint, songs: &Vec<catalog::Track>) -> Result<(),String> {
+    let mut m = player::start(e, client::albums(e)?, client::playlists(e)?);
+    m.library.tracks = songs.clone();
+    let mut w = player::window(m);
+    w.click("Play");
+    for i in 0..songs.len() {
+        while (w.model.at < i || !w.model.playing) && w.model.error == "" { w.wait(); }
+        if w.model.error != "" || w.model.at != i { return Result::Err(format("{}: {}", [songs[i].path.clone(), w.model.error.clone()])); }
+        if w.model.duration < 650 || w.model.duration > 1500 { return Result::Err(format("Incorrect length of {}", [songs[i].path.clone()])); }
+        w.click("Pause");
+        deck::seek(&mut w.model, 500);
+        assert(!w.model.playing && w.model.elapsed == 500 && deck::place(&mut w.model) == 500, "seek while paused");
+        w.click("Play");
+        assert(w.model.playing && w.model.elapsed >= 500, format("{} goes on from {}", [songs[i].path.clone(), int_to_str(w.model.elapsed)]));
+    }
+    while w.model.playing { w.wait(); }
+    assert(w.model.error == "" && w.model.elapsed == w.model.duration, "the last one ends");
+    deck::close(&mut w.model);
+    for c in &w.model.deck.copies { return Result::Err(format("A decoded copy is left: {}", [c.file.clone()])); }
     Result::Ok(())
 }
 
@@ -84,7 +100,6 @@ fn test_import_and_play_audio_formats() {
         }
         Result::Ok(())
     });
-    sound::unload();
     if original == "" { client::unsetenv(cstr_from(key)); } else { client::setenv(cstr_from(key), cstr_from(original), 1); }
     for name in list_dir(directory).lines() { remove_file(std::path::join(directory, name)); }
     assert(sound::rmdir(cstr_from(directory)) == 0, "remove temporary artwork");

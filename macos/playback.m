@@ -2,13 +2,12 @@
 #import <AudioToolbox/AudioFile.h>
 #import <ImageIO/ImageIO.h>
 #include <CommonCrypto/CommonDigest.h>
-#include <complex.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <pthread.h>
 #import <dispatch/dispatch.h>
 #import "codec_fallback.inc"
 
@@ -252,379 +251,35 @@ void afterglow_audio_tags(const char *path, void (*receive)(const char *, const 
     }
 }
 
-// AVAudioPlayer belongs to one serial queue. Window calls only change the requested state
-// and read its snapshot. No lock is held while opening, preparing, starting, seeking or stopping audio.
-static dispatch_queue_t audioQueue(void) {
-    static dispatch_once_t once;
-    static dispatch_queue_t queue;
-    dispatch_once(&once, ^{ queue = dispatch_queue_create("app.afterglow.audio", DISPATCH_QUEUE_SERIAL); });
-    return queue;
+// Decoding for playback. Only the track that is heard and the one after it are wanted; a decoder
+// whose ticket is neither stops and removes what it wrote.
+static _Atomic int64_t wantedNow, wantedNext;
+
+void afterglow_decode_keep(int64_t now, int64_t next) {
+    atomic_store(&wantedNow, now);
+    atomic_store(&wantedNext, next);
 }
 
-static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-static int64_t generation, status, duration, position, seekVersion;
-static bool playing;
-static int64_t volume = 75;
-static NSString *selected;
-static NSString *spectrumSource; // Read or replaced under lock; the queued spectrum block retains its own path.
-static char reason[1024];
-
-enum { bands = 12, fftSize = 2048 };
-static dispatch_queue_t spectrumQueue(void) {
-    static dispatch_once_t once;
-    static dispatch_queue_t queue;
-    dispatch_once(&once, ^{ queue = dispatch_queue_create("app.afterglow.spectrum", DISPATCH_QUEUE_SERIAL); });
-    return queue;
-}
-
-// Only spectrumQueue uses the decoder, PCM buffer and FFT tables.
-static AVAudioFile *decoder;
-static AVAudioPCMBuffer *pcm;
-static int64_t decoderID;
-static float taper[fftSize];
-static float complex roots[fftSize / 2];
-static int reverseBits[fftSize];
-
-static void closeDecoder(void) {
-    [pcm release]; pcm = nil;
-    [decoder release]; decoder = nil;
-    decoderID = 0;
-}
-
-static void analyzeChannel(const float *samples, int count, double rate, double energy[bands]) {
-    static const int edges[bands + 1] = { 25, 60, 110, 180, 300, 500, 830, 1400, 2400, 4000, 6700, 11000, 20000 };
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        for (int i = 0; i < fftSize; i++) {
-            double angle = 2 * M_PI * i / fftSize;
-            taper[i] = (1 - cos(angle)) * 0.5;
-            if (i < fftSize / 2) roots[i] = cos(angle) - I * sin(angle);
-            reverseBits[i] = (reverseBits[i / 2] >> 1) + (i % 2) * (fftSize / 2);
-        }
-    });
-
-    float complex values[fftSize] = {0};
-    for (int i = 0; i < count; i++) values[reverseBits[i]] = samples[i] * taper[i];
-    for (int half = 1; half < fftSize; half *= 2) {
-        int width = half * 2, stride = fftSize / width;
-        for (int first = 0; first < fftSize; first += width) {
-            for (int j = 0; j < half; j++) {
-                int a = first + j, b = a + half;
-                float complex even = values[a], odd = values[b] * roots[j * stride];
-                values[a] = even + odd;
-                values[b] = even - odd;
-            }
-        }
-    }
-    int band = 0;
-    for (int i = 1; i < fftSize / 2; i++) {
-        double hz = i * rate / fftSize;
-        while (band < bands && hz >= edges[band + 1]) band++;
-        if (band == bands) break;
-        if (hz < edges[0]) continue;
-        double re = crealf(values[i]), im = cimagf(values[i]);
-        energy[band] += re * re + im * im;
-    }
-}
-
-static void readSpectrum(NSString *path, int64_t id, int64_t ms, int64_t result[bands]) {
-    if (decoderID != id) {
-        closeDecoder();
-        decoderID = id;
-        decoder = [[AVAudioFile alloc] initForReading:[NSURL fileURLWithPath:path]
-                commonFormat:AVAudioPCMFormatFloat32 interleaved:NO error:NULL];
-        AVAudioFormat *format = decoder.processingFormat;
-        if (format.channelCount > 0 && format.channelCount <= 32 && isfinite(format.sampleRate) && format.sampleRate > 0) {
-            pcm = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:fftSize];
-        }
-    }
-    if (!pcm) return;
-    double rate = pcm.format.sampleRate;
-    // Use the audio ending at the playhead. A future note must not appear during silence.
-    AVAudioFramePosition end = (AVAudioFramePosition)(ms * rate / 1000);
-    AVAudioFrameCount wanted = (AVAudioFrameCount)MIN(end, fftSize);
-    if (!wanted) return;
-    decoder.framePosition = end - wanted;
-    if (![decoder readIntoBuffer:pcm frameCount:wanted error:NULL] || !pcm.frameLength || !pcm.floatChannelData) return;
-
-    double energy[bands] = {0};
-    unsigned channels = pcm.format.channelCount;
-    for (unsigned c = 0; c < channels; c++) analyzeChannel(pcm.floatChannelData[c], pcm.frameLength, rate, energy);
-    // Positive-frequency FFT energy, corrected for the Hann window's mean square (3/8).
-    double scale = 2.0 / (fftSize * fftSize * 0.375 * channels);
-    for (int b = 0; b < bands; b++) {
-        double power = energy[b] * scale;
-        if (isfinite(power) && power > 1e-6) result[b] = MIN(100, lround((10 * log10(power) + 60) * (100.0 / 60)));
-    }
-}
-
-// A UI poll copies one snapshot. At most one read can be queued or running, and closed
-// visualizers do no analysis. Track and seek versions prevent old PCM from resurfacing.
-static bool spectrumBusy;
-static int64_t spectrumID, spectrumSeek, spectrumPosition, latestSpectrum[bands];
-
-void afterglow_audio_spectrum(int64_t result[bands]) {
-    memset(result, 0, sizeof latestSpectrum);
-    pthread_mutex_lock(&lock);
-    if (playing) {
-        int64_t id = generation, revision = seekVersion, ms = position;
-        bool matches = id == spectrumID && revision == spectrumSeek;
-        int64_t age = ms - spectrumPosition;
-        if (matches && age >= 0 && age <= 200) memcpy(result, latestSpectrum, sizeof latestSpectrum);
-        if (!spectrumBusy && (!matches || age < 0 || age >= 50)) {
-            spectrumBusy = true;
-            NSString *path = spectrumSource;
-            dispatch_async(spectrumQueue(), ^{
-                @autoreleasepool {
-                    int64_t values[bands] = {0};
-                    pthread_mutex_lock(&lock);
-                    bool valid = playing && id == generation && revision == seekVersion;
-                    pthread_mutex_unlock(&lock);
-                    if (valid) readSpectrum(path, id, ms, values);
-                    pthread_mutex_lock(&lock);
-                    if (playing && id == generation && revision == seekVersion) {
-                        spectrumID = id;
-                        spectrumSeek = revision;
-                        spectrumPosition = ms;
-                        memcpy(latestSpectrum, values, sizeof latestSpectrum);
-                    }
-                    spectrumBusy = false;
-                    pthread_mutex_unlock(&lock);
-                }
-            });
-        }
-    }
-    pthread_mutex_unlock(&lock);
-}
-
-// Only the queue accesses these two values.
-static AVAudioPlayer *player;
-static NSString *playerOriginal;
-static NSString *playerScratch;
-static int64_t appliedSeek;
-
-static bool current(int64_t id) {
-    pthread_mutex_lock(&lock);
-    bool active = id == generation;
-    pthread_mutex_unlock(&lock);
-    return active;
-}
-
-static void closePlayer(void) {
-    [player stop];
-    [player release];
-    player = nil;
-    [playerOriginal release]; playerOriginal = nil;
-    removeCodecScratch(playerScratch);
-    [playerScratch release]; playerScratch = nil;
-}
-
-static void reportError(int64_t id, NSString *message) {
-    pthread_mutex_lock(&lock);
-    if (generation == id) {
-        fail(reason, sizeof reason, message);
-        status = -1;
-        playing = false;
-    }
-    pthread_mutex_unlock(&lock);
-}
-
-// Sample only the playing request. An older sample must never replace a newly requested seek.
-static void sampleLater(int64_t id) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_MSEC), audioQueue(), ^{
-        @autoreleasepool {
-            if (!current(id)) return;
-            bool running = player.isPlaying;
-            int64_t ms = milliseconds(player.currentTime);
-            pthread_mutex_lock(&lock);
-            if (id == generation && appliedSeek == seekVersion && playing) {
-                position = running ? ms : duration;
-                playing = running;
-            }
-            bool again = id == generation && playing;
-            pthread_mutex_unlock(&lock);
-            if (again) sampleLater(id);
-        }
-    });
-}
-
-// The serial queue alone touches hardware gain. A cancellation during a slow setter silences
-// the old player before the queue can start its successor.
-static void applyVolume(int64_t id) {
-    pthread_mutex_lock(&lock);
-    bool active = id == generation && playing;
-    int64_t requested = volume;
-    pthread_mutex_unlock(&lock);
-    if (!active) return;
-
-    player.volume = (float)requested / 100;
-    pthread_mutex_lock(&lock);
-    active = id == generation && playing;
-    pthread_mutex_unlock(&lock);
-    if (!active) player.volume = 0;
-    // A newer volume request has its own queued callback, which reads the latest gain.
-}
-
-static void beginPlayback(int64_t id, NSString *path, bool resume) {
+// Blocks, so it is called on a thread. `receive` gets the decoded file, or why there is none.
+void afterglow_decode(const char *path, int64_t ticket, void (*receive)(const char *, const char *)) {
     @autoreleasepool {
-        if (!current(id)) return;
-        if (!resume || ![playerOriginal isEqualToString:path]) {
-            closePlayer();
-            NSError *error = nil;
-            player = openFile(path, &error);
-            BOOL prepared = player && isfinite(player.duration) && player.duration > 0 && [player prepareToPlay];
-            if (!prepared && inputDemuxer(path)) {
-                [player release]; player = nil;
-                playerScratch = [codecScratch() copy];
-                NSString *decoded = decodedFile(path, playerScratch, ^BOOL{ return !current(id); }, &error);
-                if (decoded && current(id)) player = openFile(decoded, &error);
-                prepared = player && isfinite(player.duration) && player.duration > 0 && [player prepareToPlay];
-            }
-            if (!prepared) {
-                closePlayer();
-                reportError(id, error.localizedDescription ?: @"This audio file could not be prepared for playback.");
-                return;
-            }
-            playerOriginal = [path copy];
-        } else {
-            [player stop];
-            if (![player prepareToPlay]) { reportError(id, @"The audio file could not resume."); return; }
-        }
-        int64_t ms = milliseconds(player.duration);
-        pthread_mutex_lock(&lock);
-        bool active = id == generation;
-        int64_t from = MIN(position, ms);
-        appliedSeek = seekVersion;
-        pthread_mutex_unlock(&lock);
-        if (!active) return;
-
-        // A canceled start can finish inside AVFoundation. Keep it silent until the generation
-        // is checked again after play returns.
-        player.volume = 0;
-        player.currentTime = from / 1000.0;
-        if (![player play]) { reportError(id, @"The audio output could not start playback."); return; }
-
-        pthread_mutex_lock(&lock);
-        active = generation == id;
-        if (active) {
-            duration = status = ms;
-            [spectrumSource release]; spectrumSource = [player.url.path copy];
-            playing = true;
-            if (appliedSeek == seekVersion) position = from;
-        }
-        pthread_mutex_unlock(&lock);
-        if (active) {
-            applyVolume(id);
-            sampleLater(id);
-        } else {
-            [player pause];
-        }
+        BOOL (^dropped)(void) = ^BOOL{ return atomic_load(&wantedNow) != ticket && atomic_load(&wantedNext) != ticket; };
+        NSError *error = nil;
+        NSString *scratch = codecScratch();
+        NSString *file = scratch ? decodedFile([NSString stringWithUTF8String:path], scratch, dropped, &error) : nil;
+        if (!file) removeCodecScratch(scratch);
+        receive(file.UTF8String ?: "", file ? "" : (error.localizedDescription ?: @"This audio file could not be decoded.").UTF8String);
     }
 }
 
-static int64_t request(NSString *path, int64_t percent, bool resume) {
-    pthread_mutex_lock(&lock);
-    int64_t id = ++generation;
-    if (!resume) {
-        dispatch_async(spectrumQueue(), ^{ closeDecoder(); });
-        [selected release];
-        selected = [path copy];
-        volume = MAX(0, MIN(100, percent));
-        duration = position = 0;
-        seekVersion++;
-    } else if (duration > 0 && position >= duration) {
-        position = 0;
-        seekVersion++;
+// Only takes a file that `afterglow_decode` made.
+void afterglow_decode_remove(const char *file) {
+    @autoreleasepool {
+        NSString *directory = [[NSString stringWithUTF8String:file] stringByDeletingLastPathComponent];
+        bool ours;
+        @synchronized (codecDirectories) { ours = [codecDirectories containsObject:directory]; }
+        if (ours) removeCodecScratch(directory);
     }
-    playing = false;
-    status = 0;
-    NSString *file = selected;
-    // The copied block retains the path until the native queue has finished with it.
-    dispatch_async(audioQueue(), ^{ beginPlayback(id, file, resume); });
-    pthread_mutex_unlock(&lock);
-    return id;
-}
-
-int64_t afterglow_audio_start(const char *path, int64_t percent) {
-    @autoreleasepool { return request([NSString stringWithUTF8String:path], percent, false); }
-}
-
-int64_t afterglow_audio_resume(void) { return request(nil, 0, true); }
-
-int64_t afterglow_audio_ready(int64_t id, char *error, int64_t capacity) {
-    pthread_mutex_lock(&lock);
-    bool stale = id <= 0 || id != generation;
-    int64_t value = stale ? -1 : status;
-    if (value < 0 && capacity > 0) snprintf(error, (size_t)capacity, "%s", stale ? "Playback request superseded." : reason);
-    pthread_mutex_unlock(&lock);
-    return value;
-}
-
-static void cancel(bool unload) {
-    pthread_mutex_lock(&lock);
-    generation++;
-    playing = false;
-    status = 0;
-    if (unload) {
-        dispatch_async(spectrumQueue(), ^{ closeDecoder(); });
-        [selected release];
-        selected = nil;
-        [spectrumSource release]; spectrumSource = nil;
-        duration = position = 0;
-    }
-    dispatch_async(audioQueue(), ^{
-        @autoreleasepool { if (unload) closePlayer(); else [player pause]; }
-    });
-    pthread_mutex_unlock(&lock);
-}
-
-void afterglow_audio_pause(void) { cancel(false); }
-void afterglow_audio_unload(void) { cancel(true); }
-
-void afterglow_audio_seek(int64_t ms) {
-    pthread_mutex_lock(&lock);
-    if (!selected) { pthread_mutex_unlock(&lock); return; }
-    int64_t id = generation, version = ++seekVersion;
-    position = MAX(0, ms);
-    if (duration > 0) position = MIN(position, duration);
-    if (duration > 0 && position == duration) playing = false;
-    int64_t target = position;
-    dispatch_async(audioQueue(), ^{
-        @autoreleasepool {
-            pthread_mutex_lock(&lock);
-            bool active = id == generation && version == seekVersion;
-            pthread_mutex_unlock(&lock);
-            if (!active || !player) return;
-            bool end = target >= milliseconds(player.duration);
-            if (end) [player pause];
-            player.currentTime = end ? player.duration : target / 1000.0;
-            appliedSeek = version;
-            pthread_mutex_lock(&lock);
-            if (end && id == generation && version == seekVersion) { position = duration; playing = false; }
-            pthread_mutex_unlock(&lock);
-        }
-    });
-    pthread_mutex_unlock(&lock);
-}
-
-void afterglow_audio_volume(int64_t percent) {
-    pthread_mutex_lock(&lock);
-    volume = MAX(0, MIN(100, percent));
-    int64_t id = generation;
-    dispatch_async(audioQueue(), ^{
-        @autoreleasepool { applyVolume(id); }
-    });
-    pthread_mutex_unlock(&lock);
-}
-
-int64_t afterglow_audio_position(void) {
-    pthread_mutex_lock(&lock); int64_t ms = position; pthread_mutex_unlock(&lock);
-    return ms;
-}
-
-bool afterglow_audio_playing(void) {
-    pthread_mutex_lock(&lock); bool active = playing; pthread_mutex_unlock(&lock);
-    return active;
 }
 
 #import "import_picker.inc"

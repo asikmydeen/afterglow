@@ -2,7 +2,11 @@ mod std;
 mod catalog;
 mod store;
 mod wire;
+mod audio;
+mod dsp;
+mod media;
 mod sound;
+mod deck;
 mod import_picker;
 mod client;
 mod backend;
@@ -46,7 +50,6 @@ fn launch_afterglow(path: str) -> Result<(), String> {
         let albums = client::albums(e)?;
         let lists = client::playlists(e)?;
         player::run(e, albums, lists);
-        sound::unload();
         Result::Ok(())
     })
 }

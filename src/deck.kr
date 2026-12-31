@@ -1,0 +1,434 @@
+//! The transport. Afterglow owns the queue and hands the player one track ahead, so shuffle, repeat
+//! and queue edits only ever change what comes next, and tracks still follow without a gap.
+use audio::Event;
+use catalog::Track;
+use player::{Model, Msg, Repeat};
+use std::result::{Maybe, Result};
+use std::task::on_thread;
+use std::ui::Inbox;
+use std::vec::Vec;
+
+const WINDOW: i64 = 2048;
+
+/// A recording that FFmpeg turns, or has turned, into one that macOS plays. `file` is empty meanwhile.
+struct Copy { ticket: i64, path: String, file: String }
+
+struct Deck {
+    player: audio::Player, analyzer: dsp::Spectrum, system: media::Session,
+    now: i64, next: i64, // the numbers that the player gave the current track and the one after it
+    handed: Vec<(i64, i64)>, // each number since the last start, with the id of its track
+    ended: bool, wanted: bool, // the current track is over; the user wants sound
+    aim: i64, aimed: i64, // where the last seek went, or -1, and when
+    failed: Vec<i64>, copies: Vec<Copy>, tickets: i64,
+}
+
+/// Without a sound system the library can still be used, and playing says what is wrong.
+fn open() -> Deck {
+    let output = match audio::Player::new() { Result::Ok(p) => p, Result::Err(_) => audio::Player::to_file("", 48000).unwrap() };
+    Deck { player: output, analyzer: dsp::Spectrum::new(WINDOW), system: media::nothing(), now: 0, next: 0, handed: Vec::new(),
+        ended: false, wanted: false, aim: -1, aimed: 0, failed: Vec::new(), copies: Vec::new(), tickets: 0 }
+}
+
+fn connect(m: &Model, inbox: &Inbox<Msg>) {
+    inbox.send_later_all(m.deck.player.events(), |e: Event| -> Msg { Msg::Sound(e) });
+}
+
+/// The place `by` steps away, for the buttons.
+fn adjacent(m: &Model, by: i64) -> i64 {
+    if m.at < 0 || m.queue.is_empty() { return -1; }
+    let target = m.at + by;
+    if target >= 0 && target < m.queue.len() { return target; }
+    if let Repeat::All = m.repeat { return if by > 0 { 0 } else { m.queue.len() - 1 }; }
+    -1
+}
+
+/// What plays after this track by itself: the next one that has not failed, or -1.
+fn following(m: &Model) -> i64 {
+    if m.at < 0 || m.queue.is_empty() { return -1; }
+    if let Repeat::One = m.repeat { return if m.deck.failed.contains(m.queue[m.at].id) { -1 } else { m.at }; }
+    let wraps = if let Repeat::All = m.repeat { true } else { false };
+    for step in 1..m.queue.len() + 1 {
+        let i = m.at + step;
+        if i >= m.queue.len() && !wraps { return -1; }
+        let place = i % m.queue.len();
+        if !m.deck.failed.contains(m.queue[place].id) { return place; }
+    }
+    -1
+}
+
+fn copy_of(m: &Model, path: str) -> i64 {
+    for i in 0..m.deck.copies.len() { if m.deck.copies[i].path == path { return i; } }
+    -1
+}
+
+/// Keeps the copies of the current and the next track, and stops or removes all others.
+fn tidy(m: &mut Model, next: i64) {
+    let now_path = if m.at >= 0 { m.queue[m.at].path.clone() } else { str_new() };
+    let next_path = if next >= 0 { m.queue[next].path.clone() } else { str_new() };
+    let mut kept: Vec<Copy> = Vec::new();
+    let mut now_ticket = 0;
+    let mut next_ticket = 0;
+    for c in m.deck.copies.clone() {
+        if c.path == now_path { now_ticket = c.ticket; }
+        else if c.path == next_path { next_ticket = c.ticket; }
+        else { if c.file != "" { sound::remove_decoded(c.file); } continue; }
+        kept.push(c);
+    }
+    m.deck.copies = kept;
+    sound::keep_decoding(now_ticket, next_ticket);
+}
+
+fn decode(m: &mut Model, path: str, next: i64, inbox: &Inbox<Msg>) {
+    m.deck.tickets += 1;
+    let ticket = m.deck.tickets;
+    let source = str_from(path);
+    m.deck.copies.push(Copy { ticket: ticket, path: source.clone(), file: str_new() });
+    tidy(m, next);
+    inbox.send_later({
+        let task = on_thread(|| -> Result<String, String> { sound::decode(source, ticket) });
+        async { Msg::Decoded(ticket, task.await) }
+    });
+}
+
+/// The file to play for this path: itself, its copy, or nothing yet while FFmpeg works on it.
+fn playable(m: &mut Model, path: str, next: i64, inbox: &Inbox<Msg>) -> Maybe<String> {
+    let i = copy_of(m, path);
+    if i >= 0 { return if m.deck.copies[i].file == "" { Maybe::No } else { Maybe::Yes(m.deck.copies[i].file.clone()) }; }
+    if !sound::needs_decoder(path) { return Maybe::Yes(str_from(path)); }
+    decode(m, path, next, inbox);
+    Maybe::No
+}
+
+/// The user chose this track: what failed before may be tried again.
+fn play(m: &mut Model, index: i64, inbox: &Inbox<Msg>) {
+    if index < 0 || index >= m.queue.len() { return; }
+    m.deck.failed = Vec::new();
+    m.error = str_new();
+    start(m, index, 0, inbox);
+}
+
+fn start(m: &mut Model, index: i64, from: i64, inbox: &Inbox<Msg>) {
+    m.at = index;
+    m.elapsed = from;
+    m.duration = m.queue[index].duration;
+    m.loaded = false;
+    m.playing = false;
+    m.pending = true;
+    m.bands = [0; 12];
+    m.deck.wanted = true;
+    m.deck.ended = false;
+    m.deck.now = 0;
+    m.deck.next = 0;
+    m.deck.handed = Vec::new();
+    tidy(m, -1);
+    announce(m);
+    let path = m.queue[index].path.clone();
+    match playable(m, path, -1, inbox) {
+        Maybe::Yes(file) => { load(m, file); }
+        Maybe::No => { m.deck.player.pause(); }
+    }
+}
+
+fn load(m: &mut Model, file: String) {
+    m.deck.now = m.deck.player.open(file);
+    m.deck.aim = -1;
+    if m.elapsed > 0 { aim(m); }
+    m.deck.player.play();
+}
+
+fn pause(m: &mut Model) {
+    m.deck.player.pause();
+    if m.loaded { m.elapsed = place(m); }
+    m.deck.wanted = false;
+    m.pending = false;
+    m.playing = false;
+    m.generation += 1;
+    m.bands = [0; 12];
+    m.deck.system.paused(seconds(m.elapsed));
+}
+
+fn resume(m: &mut Model, inbox: &Inbox<Msg>) {
+    if m.at < 0 || m.playing || m.pending { return; }
+    m.error = str_new();
+    m.deck.failed = Vec::new();
+    if !m.loaded || m.deck.ended {
+        let from = if m.elapsed >= m.duration { 0 } else { m.elapsed };
+        let index = m.at;
+        start(m, index, from, inbox);
+        return;
+    }
+    m.deck.wanted = true;
+    m.deck.player.play();
+    playing(m, inbox);
+    arm(m, inbox);
+}
+
+fn toggle(m: &mut Model, inbox: &Inbox<Msg>) { if m.playing || m.pending { pause(m); } else { resume(m, inbox); } }
+
+fn aim(m: &mut Model) {
+    m.deck.aim = m.elapsed;
+    m.deck.aimed = monotonic_ms();
+    m.deck.player.seek(m.elapsed);
+}
+
+/// audio 0.1.0 can still give the old place for a moment after a seek, while it reads the new one.
+fn place(m: &mut Model) -> i64 {
+    let at = m.deck.player.position();
+    if m.deck.aim < 0 { return at; }
+    if abs(at - m.deck.aim) > 500 && monotonic_ms() - m.deck.aimed < 500 || at < m.deck.aim && monotonic_ms() - m.deck.aimed < 100 { return m.deck.aim; }
+    m.deck.aim = -1;
+    at
+}
+
+/// Before a track has started this is where it will.
+fn seek(m: &mut Model, ms: i64) {
+    if m.at < 0 { return; }
+    m.elapsed = max(0, min(ms, m.duration));
+    if m.deck.now > 0 && !m.deck.ended { aim(m); }
+    if m.playing { m.deck.system.playing(seconds(m.elapsed), 1.0); } else { m.deck.system.paused(seconds(m.elapsed)); }
+}
+
+fn volume(m: &mut Model, percent: i64) {
+    m.volume = max(0, min(percent, 100));
+    m.deck.player.set_volume(m.volume as f64 / 100.0);
+}
+
+/// Hands the player what comes next, after every change of the queue, the mode or the track.
+fn arm(m: &mut Model, inbox: &Inbox<Msg>) {
+    keys(m);
+    if !m.loaded || m.deck.ended { return; }
+    // It has moved on already, and the message about that is on its way.
+    if m.deck.next > 0 && m.deck.player.track() == m.deck.next { return; }
+    let next = following(m);
+    if m.deck.next > 0 && next >= 0 && m.deck.handed.last().1 == m.queue[next].id { return; }
+    if m.deck.next > 0 { m.deck.player.clear(); }
+    m.deck.next = 0;
+    tidy(m, next);
+    if next < 0 { return; }
+    let path = m.queue[next].path.clone();
+    if let Maybe::Yes(file) = playable(m, path, next, inbox) {
+        m.deck.next = m.deck.player.add(file);
+        let id = m.queue[next].id;
+        m.deck.handed.push((m.deck.next, id));
+    }
+}
+
+/// The player went on by itself. The queue may have changed since it was handed this track.
+fn advance(m: &mut Model, number: i64) -> bool {
+    let mut id = 0;
+    for pair in m.deck.handed { if pair.0 == number { id = pair.1; } }
+    if id == 0 { return false; }
+    let from = if let Repeat::One = m.repeat { m.at } else { m.at + 1 };
+    for step in 0..m.queue.len() {
+        let place = (from + step) % m.queue.len();
+        if m.queue[place].id == id {
+            m.at = place;
+            m.deck.now = number;
+            m.deck.next = 0;
+            m.deck.aim = -1;
+            m.elapsed = 0;
+            announce(m);
+            return true;
+        }
+    }
+    false
+}
+
+fn heard(m: &mut Model, e: Event, inbox: &Inbox<Msg>) {
+    match e {
+        Event::Started(n) => {
+            if n != m.deck.now && !advance(m, n) { return; }
+            m.loaded = true;
+            m.deck.ended = false;
+            let length = m.deck.player.length();
+            if length > 0 { m.duration = length; }
+            if m.deck.wanted { playing(m, inbox); }
+            arm(m, inbox);
+        }
+        Event::Ended(n) => {
+            if n != m.deck.now { return; }
+            m.deck.ended = true;
+            // The next one was handed over, and says itself when it is heard or cannot be.
+            if m.deck.next == 0 { go_on(m, inbox); }
+        }
+        Event::Failed(n, why) => {
+            if n == m.deck.now && m.deck.now > 0 { let at = m.at; failed(m, at, why, inbox); }
+            else if n == m.deck.next && m.deck.next > 0 {
+                m.deck.next = 0;
+                let next = following(m);
+                if next >= 0 { failed(m, next, why, inbox); }
+            }
+        }
+        Event::Device(_) => {}
+    }
+}
+
+/// Leaves out a track that cannot be played, or has FFmpeg try it.
+fn failed(m: &mut Model, index: i64, why: str, inbox: &Inbox<Msg>) {
+    let track = m.queue[index].clone();
+    if sound::has_decoder(track.path) && copy_of(m, track.path) < 0 {
+        if index == m.at { m.loaded = false; m.playing = false; m.pending = m.deck.wanted; m.deck.now = 0; }
+        let next = if index == m.at { -1 } else { index };
+        decode(m, track.path, next, inbox);
+        return;
+    }
+    m.deck.failed.push(track.id);
+    m.error = format("Could not play “{}”: {}", [track.title.clone(), str_from(why)]);
+    if index == m.at {
+        m.loaded = false;
+        m.deck.ended = true;
+        if m.deck.next == 0 { go_on(m, inbox); }
+    } else if m.deck.ended { go_on(m, inbox); }
+    else { arm(m, inbox); }
+}
+
+/// The current track is over and nothing was handed over.
+fn go_on(m: &mut Model, inbox: &Inbox<Msg>) {
+    let next = following(m);
+    if next >= 0 && m.deck.wanted { start(m, next, 0, inbox); return; }
+    let was_loaded = m.loaded;
+    m.deck.wanted = false;
+    m.deck.player.pause();
+    m.playing = false;
+    m.pending = false;
+    m.generation += 1;
+    m.bands = [0; 12];
+    m.elapsed = if was_loaded { m.duration } else { 0 };
+    m.deck.system.paused(seconds(m.elapsed));
+}
+
+fn decoded(m: &mut Model, ticket: i64, result: Result<String, String>, inbox: &Inbox<Msg>) {
+    let mut i = -1;
+    for k in 0..m.deck.copies.len() { if m.deck.copies[k].ticket == ticket { i = k; } }
+    if i < 0 {
+        // Nobody waits for it any more.
+        if let Result::Ok(file) = result { sound::remove_decoded(file); }
+        return;
+    }
+    let path = m.deck.copies[i].path.clone();
+    let is_current = m.at >= 0 && m.queue[m.at].path == path && !m.loaded;
+    match result {
+        Result::Ok(file) => {
+            m.deck.copies[i].file = file.clone();
+            if is_current { if m.deck.wanted { load(m, file); } } else { arm(m, inbox); }
+        }
+        Result::Err(why) => {
+            // The entry stays while this is handled, so that it is not decoded again.
+            let next = following(m);
+            if is_current { let at = m.at; failed(m, at, why, inbox); }
+            else if next >= 0 && m.queue[next].path == path { failed(m, next, why, inbox); }
+            let mut kept: Vec<Copy> = Vec::new();
+            for c in m.deck.copies.clone() { if c.ticket != ticket { kept.push(c); } }
+            m.deck.copies = kept;
+        }
+    }
+}
+
+fn playing(m: &mut Model, inbox: &Inbox<Msg>) {
+    m.playing = true;
+    m.pending = false;
+    m.elapsed = place(m);
+    m.deck.system.playing(seconds(m.elapsed), 1.0);
+    m.generation += 1;
+    later(m, inbox);
+}
+
+/// The spectrum moves with the sound, and nothing runs while it is quiet.
+fn later(m: &Model, inbox: &Inbox<Msg>) {
+    let generation = m.generation;
+    let wait = if m.spectrum { 33 } else { 80 };
+    inbox.send_later(async { sleep_ms(wait); Msg::Tick(generation) });
+}
+
+fn tick(m: &mut Model, generation: i64, inbox: &Inbox<Msg>) {
+    if !m.playing || generation != m.generation { return; }
+    if !m.deck.ended { m.elapsed = place(m); }
+    m.bands = levels(&m.deck.analyzer.of(&m.deck.player.heard(WINDOW)), m.deck.player.sample_rate());
+    later(m, inbox);
+}
+
+/// How loud each band is, from bass to treble. −60 to 0 dBFS are 0 to 100.
+fn levels(loud: &Vec<f64>, rate: i64) -> [i64; 12] {
+    let edges = [25, 60, 110, 180, 300, 500, 830, 1400, 2400, 4000, 6700, 11000, 20000];
+    let mut result = [0; 12];
+    let mut band = 0;
+    let mut energy = 0.0;
+    for i in 1..loud.len() {
+        let hertz = i * rate / WINDOW;
+        while band < 12 && hertz >= edges[band + 1] {
+            result[band] = percent_of(energy);
+            energy = 0.0;
+            band += 1;
+        }
+        if band == 12 { break; }
+        if hertz >= edges[0] { energy += loud[i] * loud[i]; }
+    }
+    if band < 12 { result[band] = percent_of(energy); }
+    result
+}
+
+/// A sine of full height has 1.5 in its three places of a Hann window, and a power of 0.5.
+fn percent_of(energy: f64) -> i64 { min(100, ((dsp::decibels(sqrt(energy / 3.0), -60.0) + 60.0) * 100.0 / 60.0 + 0.5) as i64) }
+
+fn seconds(ms: i64) -> f64 { ms as f64 / 1000.0 }
+
+fn keys(m: &Model) {
+    m.deck.system.take(media::Key::Next, adjacent(m, 1) >= 0);
+    m.deck.system.take(media::Key::Previous, m.at >= 0);
+}
+
+/// Tells the system about the current track. A cover that cannot be shown is left out.
+fn announce(m: &Model) {
+    let track = m.queue[m.at].clone();
+    let mut album = str_new();
+    let mut cover = track.cover.clone();
+    for a in m.library.albums { if a.id == track.album { album = a.title.clone(); cover = a.cover.clone(); break; } }
+    let picture = if cover == "" { str_new() } else { std::fs::read(cover).unwrap_or(str_new()) };
+    let shown = media::Track::new(track.title).with_artist(track.artist).with_album(album).with_length(seconds(track.duration));
+    if m.deck.system.now_playing(&shown.with_cover(picture)).is_err() { return; }
+}
+
+fn command(m: &mut Model, c: media::Command, inbox: &Inbox<Msg>) {
+    match c {
+        media::Command::Play => { resume(m, inbox); }
+        media::Command::Pause => { if m.playing || m.pending { pause(m); } }
+        media::Command::Toggle => { toggle(m, inbox); }
+        media::Command::Stop => { if m.playing || m.pending { pause(m); } seek(m, 0); }
+        media::Command::Next => { let next = adjacent(m, 1); play(m, next, inbox); }
+        media::Command::Previous => { previous(m, inbox); }
+        media::Command::SeekTo(at) => { seek(m, (at * 1000.0) as i64); }
+    }
+}
+
+/// Goes to the start of a track that has played for a while, as other players do.
+fn previous(m: &mut Model, inbox: &Inbox<Msg>) {
+    let before = adjacent(m, -1);
+    if m.elapsed > 3000 || before < 0 { seek(m, 0); } else { play(m, before, inbox); }
+}
+
+/// Before the window goes: no decoder and none of its files stay.
+fn close(m: &mut Model) {
+    pause(m);
+    m.at = -1;
+    tidy(m, -1);
+    m.deck.system.clear();
+}
+
+fn test_levels_of_tones() {
+    // A sine of full height is 0 dBFS less 3 dB, which is 95 of 100.
+    let mut tone: Vec<f64> = Vec::new();
+    for i in 0..WINDOW { tone.push(sin(2.0 * dsp::PI * 1000.0 * i as f64 / 48000.0)); }
+    let one = levels(&dsp::Spectrum::new(WINDOW).of(&tone), 48000);
+    for i in 0..12 { assert(if i == 6 { one[i] == 95 } else { one[i] < 20 }, format("band {}: {}", [int_to_str(i), int_to_str(one[i])])); }
+    let mut silence: Vec<f64> = Vec::new();
+    for i in 0..WINDOW { silence.push(0.0); }
+    assert(levels(&dsp::Spectrum::new(WINDOW).of(&silence), 48000) == [0; 12], "silence has no level");
+    // What the player says was heard, with a recording of 550 Hz and the output muted.
+    let p = audio::Player::to_memory(48000).unwrap();
+    p.set_volume(0.0);
+    p.open("tests/formats/native/05.flac");
+    p.play();
+    p.render(9600);
+    let heard = levels(&dsp::Spectrum::new(WINDOW).of(&p.heard(WINDOW)), p.sample_rate());
+    for i in 0..12 { assert(if i == 5 { heard[i] > 50 } else { heard[i] < heard[5] - 30 }, format("heard {}: {}", [int_to_str(i), int_to_str(heard[i])])); }
+}

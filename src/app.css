@@ -68,9 +68,13 @@
 .play { width: 43px; height: 43px; border-radius: 23px; background: #ffb99c; color: #321c26; font-size: 21px }
 .play:hover { background: #ffd0b6 }
 .timeline { flex: 1; min-width: 110px; gap: 5px }
-.progress { flex: 1; min-width: 35px; gap: 4px; padding-top: 9px }
-.rail { height: 4px; background: #554858; border-radius: 2px; overflow: hidden }
-.played { height: 4px; background: #a5e5cd }
+.progress { flex: 1; min-width: 35px; gap: 4px; padding-top: 3px }
+.seek-slider, .volume-slider { height: 16px; border-radius: 8px }
+.seek-slider::slider-track, .volume-slider::slider-track { height: 4px; background: #554858; border-radius: 2px }
+.seek-slider::slider-fill, .volume-slider::slider-fill { background: #a5e5cd; border-radius: 2px }
+.seek-slider::slider-thumb, .volume-slider::slider-thumb { width: 12px; height: 12px; background: #ede2eb; border-radius: 6px }
+.seek-slider:disabled { opacity: 0.45 }
+.volume-slider { width: 74px }
 .times { align-items: center }
 .seek-button { color: #d9c8d9; font-size: 11px; padding: 4px 5px }
 .play-options { gap: 3px }

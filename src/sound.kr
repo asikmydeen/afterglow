@@ -1,4 +1,4 @@
-// One local audio player, shared by the transport controls.
+// What Afterglow reads from recordings: length, tags, artwork, and FFmpeg copies of those that macOS cannot play.
 use std::result::Result;
 
 // One allowlist for the native picker and the recursive library scanner.
@@ -12,16 +12,9 @@ fn supported_extension(extension: str) -> bool {
 extern fn afterglow_audio_duration(path: CStr, error: Ptr, capacity: i64) -> i64;
 extern fn afterglow_audio_tags(path: CStr, receive: fn(Ptr, Ptr, Ptr, Ptr));
 extern fn afterglow_audio_cover(path: CStr, embedded: bool, directory: CStr, receive: fn(Ptr, Ptr));
-extern fn afterglow_audio_start(path: CStr, percent: i64) -> i64;
-extern fn afterglow_audio_resume() -> i64;
-extern fn afterglow_audio_ready(id: i64, error: Ptr, capacity: i64) -> i64;
-extern fn afterglow_audio_pause();
-extern fn afterglow_audio_seek(ms: i64);
-extern fn afterglow_audio_position() -> i64;
-extern fn afterglow_audio_playing() -> bool;
-extern fn afterglow_audio_spectrum(levels: Ptr);
-extern fn afterglow_audio_volume(percent: i64);
-extern fn afterglow_audio_unload();
+extern fn afterglow_decode(path: CStr, ticket: i64, receive: fn(Ptr, Ptr));
+extern fn afterglow_decode_keep(now: i64, next: i64);
+extern fn afterglow_decode_remove(file: CStr);
 
 fn duration(path: str) -> Result<i64, String> {
     let error: Buffer<u8> = buffer_filled(1024, 0);
@@ -66,127 +59,29 @@ fn cache_cover(path: str, embedded: bool, directory: str) -> Result<String, Stri
 fn artwork(path: str) -> String { cache_cover(path, true, env("AFTERGLOW_ARTWORK_DIR")).unwrap_or(str_new()) }
 fn image_cover(path: str) -> Result<String, String> { cache_cover(path, false, env("AFTERGLOW_ARTWORK_DIR")) }
 
-fn start_track(path: str, percent: i64) -> i64 { afterglow_audio_start(cstr_from(path), percent) }
-fn resume_track() -> i64 { afterglow_audio_resume() }
+/// macOS never plays these.
+fn needs_decoder(path: str) -> bool { "wma,wv,ape".split(",").contains(std::path::extension(path).to_lower()) }
 
-/// Zero while the native queue prepares output, then the duration in milliseconds.
-fn ready(id: i64) -> Result<i64, String> {
-    let error: Buffer<u8> = buffer_filled(1024, 0);
-    let ms = afterglow_audio_ready(id, buffer_ptr(error), buffer_len(error));
-    if ms < 0 { return Result::Err(str_from(ptr_read_str(buffer_ptr(error)))); }
-    Result::Ok(ms)
-}
-fn pause() { afterglow_audio_pause(); }
-fn seek(ms: i64) { afterglow_audio_seek(ms); }
-fn position() -> i64 { afterglow_audio_position() }
-fn playing() -> bool { afterglow_audio_playing() }
-/// Playhead band levels from bass to treble. −60 to 0 dBFS maps to 0–100.
-fn spectrum() -> [i64; 12] {
-    let values: Buffer<i64> = buffer_filled(12, 0);
-    afterglow_audio_spectrum(buffer_ptr(values));
-    let mut levels = [0; 12];
-    for i in 0..12 { levels[i] = buffer_get(values, i); }
-    levels
-}
-fn volume(percent: i64) { afterglow_audio_volume(percent); }
-fn unload() { afterglow_audio_unload(); }
+/// FFmpeg is worth a try with these after macOS has refused one.
+fn has_decoder(path: str) -> bool { needs_decoder(path) || "ogg,oga,opus".split(",").contains(std::path::extension(path).to_lower()) }
 
-fn await_test_request(id: i64) -> Result<i64, String> {
-    let deadline = monotonic_ms() + 10_000;
-    while monotonic_ms() < deadline {
-        let ms = ready(id)?;
-        if ms > 0 { return Result::Ok(ms); }
-        sleep_ms(10);
+/// The path of a copy that macOS plays. It blocks, and stops when `keep_decoding` leaves out its ticket.
+fn decode(path: str, ticket: i64) -> Result<String, String> {
+    let mut file = str_new();
+    let mut error = str_new();
+    {
+        let out = &mut file;
+        let why = &mut error;
+        afterglow_decode(cstr_from(path), ticket, |made: Ptr, message: Ptr| {
+            out = str_from(ptr_read_str(made));
+            why = str_from(ptr_read_str(message));
+        });
     }
-    Result::Err(str_from("Playback request timed out"))
+    if error != "" { return Result::Err(error); }
+    Result::Ok(file)
 }
-
-fn test_audio_plays_pauses_seeks_and_replays() {
-    let path = "tests/audio/transport.wav";
-    let length = duration(path).unwrap();
-    let play_id = start_track(path, 0);
-    assert(length > 1000 && await_test_request(play_id).unwrap() == length, "native startup reports the recording's duration");
-    let deadline = monotonic_ms() + 3000;
-    while position() < 30 && monotonic_ms() < deadline { sleep_ms(20); }
-    pause();
-    let stopped = position();
-    sleep_ms(50);
-    assert(stopped >= 30 && position() == stopped, "pause freezes the advancing playhead");
-    seek(length / 2);
-    assert(!playing() && abs(position() - length / 2) < 3, "seek while paused");
-    let info = tags(path);
-    assert(info.title == "" && duration(path).unwrap() == length && position() == length / 2, "probing preserves the paused track");
-    let resuming = resume_track();
-    seek(length - 180);
-    assert(position() == length - 180, "seek is visible before resume completes");
-    assert(await_test_request(resuming).unwrap() == length, "resume starts");
-    let end = monotonic_ms() + 3000;
-    while playing() && monotonic_ms() < end { sleep_ms(25); }
-    assert(!playing() && position() == length, "natural completion after the pending seek");
-    assert(await_test_request(resume_track()).unwrap() == length && playing() && position() < length / 2, "replay after completion");
-    unload();
-    assert(!playing() && await_test_request(resume_track()).is_err() && position() == 0, "unloaded transport cannot resume");
-}
-
-fn test_audio_canceled_and_failed_requests() {
-    let path = "tests/audio/transport.wav";
-    let paused = start_track(path, 0);
-    pause();
-    assert(ready(paused).is_err() && !playing(), "pause invalidates a pending start");
-    let first = start_track(path, 0);
-    let second = start_track("/afterglow-missing-test-file", 100);
-    assert(ready(first).is_err() && await_test_request(second).is_err() && !playing(), "a stale request cannot resurrect after a failed switch");
-    let removed = start_track(path, 0);
-    unload();
-    assert(ready(removed).is_err() && await_test_request(resume_track()).is_err() && position() == 0, "unload invalidates the request and selection");
-    let good = start_track(path, 0);
-    assert(await_test_request(good).unwrap() > 1000, "a valid track still starts after a failure");
-    pause();
-    seek(1000);
-    let canceled_resume = resume_track();
-    pause();
-    assert(ready(canceled_resume).is_err() && position() == 1000 && !playing(), "canceling a resume retains the paused selection");
-    assert(await_test_request(resume_track()).unwrap() > 1000 && position() >= 1000, "the next resume retains the playhead");
-    unload();
-}
-
-fn await_test_band(band: i64) -> bool {
-    let deadline = monotonic_ms() + 1500;
-    while monotonic_ms() < deadline && playing() {
-        let levels = spectrum();
-        let mut isolated = levels[band] >= 70;
-        for i in 0..12 { if i != band && levels[i] > 20 { isolated = false; } }
-        if isolated { return true; }
-        sleep_ms(10);
-    }
-    false
-}
-
-fn test_audio_spectrum_tones_seek_and_silence() {
-    // Each channel contains a second of 256 Hz, a second of silence, then a
-    // second of 3072 Hz. Opposite channel phases would cancel in a mono mix.
-    let length = await_test_request(start_track("tests/audio/spectrum.wav", 0)).unwrap();
-    assert(length == 3000 && await_test_band(3), "muted low tone occupies its frequency band");
-    seek(2200);
-    assert(spectrum() == [0; 12], "a seek immediately invalidates the old spectrum");
-    assert(await_test_band(8), "the high tone at the new playhead occupies a different band");
-    seek(1300);
-    let limit = monotonic_ms() + 220;
-    while monotonic_ms() < limit {
-        assert(spectrum() == [0; 12] && playing(), "digital silence has no spectral energy");
-        sleep_ms(10);
-    }
-    seek(1820);
-    assert(await_test_band(8) && position() >= 2000, "the advancing analysis window reaches the next tone");
-    seek(200);
-    assert(await_test_band(3), "seeking back restores the low tone");
-    pause();
-    assert(spectrum() == [0; 12], "a paused track has silent bands");
-    let missing = start_track("/afterglow-missing-spectrum-test-file", 0);
-    assert(spectrum() == [0; 12] && await_test_request(missing).is_err(), "switching tracks clears the previous spectrum");
-    unload();
-    assert(spectrum() == [0; 12], "an unloaded track has silent bands");
-}
+fn keep_decoding(now: i64, next: i64) { afterglow_decode_keep(now, next); }
+fn remove_decoded(file: str) { afterglow_decode_remove(cstr_from(file)); }
 
 extern fn mkdtemp(template: Ptr) -> Ptr;
 extern fn rmdir(path: CStr) -> i32;

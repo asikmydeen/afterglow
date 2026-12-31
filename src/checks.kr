@@ -36,7 +36,7 @@ fn exercise_window(e: &Endpoint) -> Result<(), String> {
         paths.push(chosen.clone());
         Result::Ok(paths)
     };
-    let mut w = std::ui::test::open_with(m, Inbox::new<Msg>(), player::update, player::view);
+    let mut w = player::window(m);
     assert(w.has_text("Your music library") && w.has_text("No tracks yet") && !w.spoken().contains("Album artwork"), "the empty window has no title or artwork from a recording");
     w.click("Import");
     while w.model.busy { w.wait(); }
@@ -59,12 +59,12 @@ fn exercise_window(e: &Endpoint) -> Result<(), String> {
     w.wait();
     w.click("Mute output");
     w.click("Play");
-    while w.model.pending > 0 { w.wait(); }
+    while w.model.pending { w.wait(); }
     assert(w.model.playing, "a track imported from disk plays");
     w.click("Forward 10 seconds");
     w.click("Pause");
     assert(!w.model.playing && w.model.elapsed >= 9900, "native transport pauses at the new position");
-    sound::unload();
+    deck::close(&mut w.model);
     Result::Ok(())
 }
 
@@ -75,7 +75,7 @@ fn exercise_library_controls(e: &Endpoint) -> Result<(), String> {
     client::import_track(e, desktop::absolute("tests/audio/spectrum.wav")?)?;
     let mut m = player::start(e, client::albums(e)?, client::playlists(e)?);
     m.library.tracks = client::tracks(e, "album", album)?;
-    let mut w = std::ui::test::open_with(m, Inbox::new<Msg>(), player::update, player::view);
+    let mut w = player::window(m);
     w.type_into("Search library", "spectrum");
     while w.model.searching { w.wait(); }
     assert(w.model.results.len() == 1 && w.has_text("spectrum") && w.has_text("Search results"), "search reaches an imported recording");
@@ -129,7 +129,7 @@ fn test_import_file_and_folder_in_one_selection() {
             paths.push(selected.clone());
             Result::Ok(paths)
         };
-        let mut w = std::ui::test::open_with(m, Inbox::new<Msg>(), player::update, player::view);
+        let mut w = player::window(m);
         let mut shortcut = std::ui::key(std::ui::KeyCode::Text(str_from("o")));
         shortcut.command = true;
         w.press("", shortcut);

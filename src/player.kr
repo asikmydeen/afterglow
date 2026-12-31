@@ -14,7 +14,7 @@ struct ImportPage { library: Library, summary: String }
 struct Model {
     library: Library, endpoint: Endpoint,
     choose_import: fn() -> Result<Vec<String>, String>, choosing: bool,
-    queue: Vec<Track>, at: i64, elapsed: i64, duration: i64, volume: i64, previous_volume: i64, loaded: bool, playing: bool, pending: i64, generation: i64,
+    queue: Vec<Track>, at: i64, elapsed: i64, scrub: i64, duration: i64, volume: i64, previous_volume: i64, loaded: bool, playing: bool, pending: bool, generation: i64, deck: deck::Deck,
     busy: bool, error: String, notice: String, editor: String, name: String, add_track: i64, destination: i64,
     spectrum: bool, bands: [i64; 12], repeat: Repeat,
     query: String, search_id: i64, searching: bool, results: Vec<Track>, search_error: String, show_queue: bool,
@@ -24,7 +24,8 @@ enum Repeat { Off, All, One }
 
 enum Msg {
     Browse(String, i64), Ready(Result<Library, String>), Import, PickedImport(Result<Vec<String>, String>),
-    Choose(i64), Toggle, Skip(i64), Seek(i64), Volume(i64), Mute, PlaybackReady(i64, Result<i64, String>), Tick(i64),
+    Choose(i64), Toggle, Skip(i64), Seek(i64), SeekTo(i64), Scrub(i64), Volume(i64), SetVolume(i64), Mute, Tick(i64),
+    Sound(audio::Event), Decoded(i64, Result<String, String>), Pressed(media::Command),
     NewPlaylist, AddTo(i64), Name(String), Destination(i64), Commit, Dismiss, Remove(i64), ConfirmRemove(i64), Nothing,
     StageMode(bool), CycleRepeat, ShowQueue, Shuffle, Query(String), SearchNow(i64), Found(i64, Result<Vec<Track>, String>),
     ChooseCover, PickedCover(i64, Maybe<String>), RenamePlaylist, DeletePlaylist, ConfirmDelete(i64),
@@ -37,8 +38,8 @@ fn start(endpoint: &Endpoint, albums: Vec<Album>, playlists: Vec<Playlist>) -> M
         library: Library { albums: albums, playlists: playlists, tracks: Vec::new(),
                            kind: str_from("album"), id: id },
         endpoint: endpoint.clone(), choose_import: import_picker::choose, choosing: false,
-        queue: Vec::new(), at: -1, elapsed: 0, duration: 0,
-        volume: 65, previous_volume: 65, loaded: false, playing: false, pending: 0, generation: 0, busy: false, error: str_from(""), notice: str_from(""),
+        queue: Vec::new(), at: -1, elapsed: 0, scrub: -1, duration: 0,
+        volume: 65, previous_volume: 65, loaded: false, playing: false, pending: false, generation: 0, deck: deck::open(), busy: false, error: str_from(""), notice: str_from(""),
         editor: str_from(""), name: str_from(""), add_track: 0, destination: 0,
         spectrum: false, bands: [0; 12], repeat: Repeat::Off,
         query: str_new(), search_id: 0, searching: false, results: Vec::new(), search_error: str_new(), show_queue: false,
@@ -99,10 +100,6 @@ fn clock(ms: i64) -> String {
     format("{}:{}{}", [int_to_str(s / 60), str_from(if s % 60 < 10 { "0" } else { "" }), int_to_str(s % 60)])
 }
 
-fn later(inbox: &Inbox<Msg>, generation: i64) {
-    inbox.send_later(async { sleep_ms(80); Msg::Tick(generation) });
-}
-
 fn tracks_in_view(m: &Model) -> Vec<Track> {
     if m.query != "" { return m.results.clone(); }
     if m.show_queue { return m.queue.clone(); }
@@ -122,14 +119,6 @@ fn repeat_label(mode: &Repeat) -> str {
     match mode { Repeat::Off => "Repeat off", Repeat::All => "Repeat all", Repeat::One => "Repeat one" }
 }
 
-fn adjacent(m: &Model, by: i64) -> i64 {
-    if m.at < 0 || m.queue.is_empty() { return -1; }
-    let target = m.at + by;
-    if target >= 0 && target < m.queue.len() { return target; }
-    if let Repeat::All = m.repeat { return if by > 0 { 0 } else { m.queue.len() - 1 }; }
-    -1
-}
-
 fn shuffle_from(m: &mut Model, first: i64) {
     // Only choose from the unshuffled suffix. Each queued song keeps one slot.
     for i in first..m.queue.len() {
@@ -142,52 +131,10 @@ fn shuffle_from(m: &mut Model, first: i64) {
     }
 }
 
-async fn playback_ready(request: i64) -> Msg {
-    loop {
-        match sound::ready(request) {
-            Result::Ok(ms) => { if ms > 0 { return Msg::PlaybackReady(request, Result::Ok(ms)); } }
-            Result::Err(why) => { return Msg::PlaybackReady(request, Result::Err(why)); }
-        }
-        sleep_ms(8);
-    }
-}
-
-fn play(m: &mut Model, index: i64, inbox: &Inbox<Msg>) {
-    if index < 0 || index >= m.queue.len() { return; }
-    m.generation += 1;
-    m.loaded = false;
-    m.playing = false;
-    m.bands = [0; 12];
-    m.elapsed = 0;
-    m.at = index;
-    m.duration = m.queue[index].duration;
-    m.error = str_from("");
-    m.pending = sound::start_track(m.queue[index].path, m.volume);
-    inbox.send_later(playback_ready(m.pending));
-}
-
-fn pause(m: &mut Model) {
-    sound::pause();
-    m.generation += 1;
-    m.pending = 0;
-    m.playing = false;
-    m.bands = [0; 12];
-    m.elapsed = sound::position();
-}
-
 fn toggle(m: &mut Model, inbox: &Inbox<Msg>) {
-    if m.at < 0 {
-        m.queue = tracks_in_view(m);
-        if !m.queue.is_empty() { play(m, 0, inbox); }
-        return;
-    }
-    if m.playing || m.pending > 0 { pause(m); return; }
-    // Pausing a pending start also preserves the selected file and its requested seek.
-    if m.loaded && m.elapsed >= m.duration { sound::seek(0); m.elapsed = 0; }
-    m.generation += 1;
-    m.error = str_from("");
-    m.pending = sound::resume_track();
-    inbox.send_later(playback_ready(m.pending));
+    if m.at >= 0 { deck::toggle(m, inbox); return; }
+    m.queue = tracks_in_view(m);
+    deck::play(m, 0, inbox);
 }
 
 fn update(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
@@ -195,12 +142,13 @@ fn update(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
         Msg::StageMode(spectrum) => { m.spectrum = spectrum; }
         Msg::CycleRepeat => {
             m.repeat = match m.repeat { Repeat::Off => Repeat::All, Repeat::All => Repeat::One, Repeat::One => Repeat::Off };
+            deck::arm(m, inbox);
         }
         Msg::Shuffle => {
             if m.at < 0 {
                 m.queue = tracks_in_view(m);
-                if !m.queue.is_empty() { shuffle_from(m, 0); play(m, 0, inbox); }
-            } else { let first = m.at + 1; shuffle_from(m, first); }
+                if !m.queue.is_empty() { shuffle_from(m, 0); deck::play(m, 0, inbox); }
+            } else { let first = m.at + 1; shuffle_from(m, first); deck::arm(m, inbox); }
         }
         Msg::ShowQueue => {
             if m.busy || m.editor != "" { return; }
@@ -323,56 +271,27 @@ fn update(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
             let rows = tracks_in_view(m);
             if i >= 0 && i < rows.len() {
                 if m.at >= 0 && m.queue[m.at].id == rows[i].id { toggle(m, inbox); }
-                else { m.queue = rows; play(m, i, inbox); }
+                else { m.queue = rows; deck::play(m, i, inbox); }
             }
         }
         Msg::Toggle => toggle(m, inbox),
         Msg::Skip(by) => {
-            let target = adjacent(m, by);
-            if target >= 0 { play(m, target, inbox); }
+            let target = deck::adjacent(m, by);
+            if target >= 0 { deck::play(m, target, inbox); }
         }
-        Msg::Seek(by) => {
-            if m.loaded || m.pending > 0 {
-                m.elapsed = max(0, min(m.elapsed + by, m.duration));
-                sound::seek(m.elapsed);
-            }
-        }
-        Msg::Volume(by) => {
-            m.volume = max(0, min(m.volume + by, 100));
-            sound::volume(m.volume);
-        }
+        Msg::Seek(by) => { let to = m.elapsed + by; deck::seek(m, to); }
+        Msg::SeekTo(ms) => { m.scrub = -1; deck::seek(m, ms); }
+        Msg::Scrub(ms) => { m.scrub = ms; }
+        Msg::Volume(by) => { let to = m.volume + by; deck::volume(m, to); }
+        Msg::SetVolume(percent) => { deck::volume(m, percent); }
         Msg::Mute => {
-            if m.volume > 0 { m.previous_volume = m.volume; m.volume = 0; }
-            else { m.volume = m.previous_volume; }
-            sound::volume(m.volume);
+            let to = if m.volume > 0 { m.previous_volume = m.volume; 0 } else { m.previous_volume };
+            deck::volume(m, to);
         }
-        Msg::PlaybackReady(request, result) => {
-            if m.pending == 0 || m.pending != request { return; }
-            m.pending = 0;
-            match result {
-                Result::Err(why) => { m.playing = false; m.loaded = false; m.error = why; }
-                Result::Ok(ms) => {
-                    m.duration = ms;
-                    m.elapsed = sound::position();
-                    m.playing = true;
-                    m.loaded = true;
-                    later(inbox, m.generation);
-                }
-            }
-        }
-        Msg::Tick(generation) => {
-            if m.playing && generation == m.generation {
-                if sound::playing() {
-                    m.elapsed = sound::position();
-                    m.bands = sound::spectrum();
-                    later(inbox, generation);
-                } else {
-                    let next = match m.repeat { Repeat::One => m.at, _ => adjacent(m, 1) };
-                    if next >= 0 { play(m, next, inbox); }
-                    else { m.playing = false; m.elapsed = m.duration; m.bands = [0; 12]; }
-                }
-            }
-        }
+        Msg::Sound(event) => { deck::heard(m, event, inbox); }
+        Msg::Decoded(ticket, result) => { deck::decoded(m, ticket, result, inbox); }
+        Msg::Pressed(command) => { deck::command(m, command, inbox); }
+        Msg::Tick(generation) => { deck::tick(m, generation, inbox); }
         Msg::NewPlaylist => {
             if m.busy || m.editor != "" { return; }
             m.editor = str_from("new"); m.name = str_from(""); m.add_track = 0; m.destination = 0; m.error = str_from("");
@@ -450,7 +369,7 @@ fn view(m: &Model) -> Ui<Msg> {
             if album.id == featured.album { featured.cover = album.cover.clone(); break; }
         }
     }
-    let state = if !active && rows.is_empty() { "No track selected" } else if m.pending > 0 { "Starting…" } else if m.playing { "Now playing" } else if active && m.elapsed < m.duration { "Paused" } else { "On deck" };
+    let state = if !active && rows.is_empty() { "No track selected" } else if m.pending { "Starting…" } else if m.playing { "Now playing" } else if active && m.elapsed < m.duration { "Paused" } else { "On deck" };
     ui {
         menu("File") {
             item("Import", shortcut = "cmd+o", disabled = blocked, on_click = Msg::Import)
@@ -458,13 +377,15 @@ fn view(m: &Model) -> Ui<Msg> {
             item("Refresh", shortcut = "cmd+r", disabled = blocked, on_click = Msg::Browse(m.library.kind.clone(), m.library.id))
         }
         menu("Playback") {
-            item(if m.playing || m.pending > 0 { "Pause" } else { "Play" }, shortcut = "cmd+p", disabled = !active && rows.is_empty(), on_click = Msg::Toggle)
-            item("Previous Track", shortcut = "cmd+left", disabled = adjacent(m,-1) < 0, on_click = Msg::Skip(-1))
-            item("Next Track", shortcut = "cmd+right", disabled = adjacent(m,1) < 0, on_click = Msg::Skip(1))
+            item(if m.playing || m.pending { "Pause" } else { "Play" }, shortcut = "cmd+p", disabled = !active && rows.is_empty(), on_click = Msg::Toggle)
+            item("Previous Track", shortcut = "cmd+left", disabled = deck::adjacent(m,-1) < 0, on_click = Msg::Skip(-1))
+            item("Next Track", shortcut = "cmd+right", disabled = deck::adjacent(m,1) < 0, on_click = Msg::Skip(1))
             separator()
             item("Show Queue", shortcut = "cmd+u", disabled = blocked, on_click = Msg::ShowQueue)
             item("Shuffle", disabled = if active { m.queue.len() - m.at <= 2 } else { rows.is_empty() }, on_click = Msg::Shuffle)
             item(repeat_label(&m.repeat), on_click = Msg::CycleRepeat)
+            item("Volume Up", shortcut = "cmd+up", disabled = m.volume == 100, on_click = Msg::Volume(5))
+            item("Volume Down", shortcut = "cmd+down", disabled = m.volume == 0, on_click = Msg::Volume(-5))
             item(if m.volume == 0 { "Unmute" } else { "Mute" }, shortcut = "cmd+shift+m", on_click = Msg::Mute)
         }
         menu("View") {
@@ -616,32 +537,31 @@ fn track_browser(m: &Model, rows: &Vec<Track>) -> Ui<Msg> {
 
 fn transport(m: &Model, active: bool, available: bool, preview_duration: i64) -> Ui<Msg> {
     let duration = if active { m.duration } else { preview_duration };
-    let percent = if duration <= 0 { 0 } else { min(100, max(0, m.elapsed) * 100 / duration) };
+    let shown = if m.scrub >= 0 { m.scrub } else { m.elapsed };
     ui {
         row(class = "transport") {
             row(class = "controls") {
-                button(label = "Previous track", disabled = adjacent(m,-1) < 0, on_click = Msg::Skip(-1), class = "step") { icon("chevron-left") }
-                button(label = if m.playing || m.pending > 0 { "Pause" } else { "Play" }, disabled = !active && !available, on_click = Msg::Toggle, class = "play") {
-                    icon(if m.playing || m.pending > 0 { "pause" } else { "play" })
+                button(label = "Previous track", disabled = deck::adjacent(m,-1) < 0, on_click = Msg::Skip(-1), class = "step") { icon("chevron-left") }
+                button(label = if m.playing || m.pending { "Pause" } else { "Play" }, disabled = !active && !available, on_click = Msg::Toggle, class = "play") {
+                    icon(if m.playing || m.pending { "pause" } else { "play" })
                 }
-                button(label = "Next track", disabled = adjacent(m,1) < 0, on_click = Msg::Skip(1), class = "step") { icon("chevron-right") }
+                button(label = "Next track", disabled = deck::adjacent(m,1) < 0, on_click = Msg::Skip(1), class = "step") { icon("chevron-right") }
             }
             row(class = "timeline") {
-                button(label = "Back 10 seconds", on_click = Msg::Seek(-10000), disabled = !m.loaded && m.pending == 0, class = "seek-button") { text("−10 s") }
+                button(label = "Back 10 seconds", on_click = Msg::Seek(-10000), disabled = !active, class = "seek-button") { text("−10 s") }
                 column(class = "progress") {
-                    row(class = "rail") { column(class = "played", flex_grow = percent as f64) {} column(flex_grow = (100 - percent) as f64) {} }
-                    row(class = "times") { text(clock(m.elapsed)) column(class = "spring") {} text(clock(duration)) }
+                    slider(label = "Position", value = shown, max = max(1, duration), step = 1000, disabled = !active, on_input = Msg::Scrub, on_change = Msg::SeekTo, class = "seek-slider")
+                    row(class = "times") { text(clock(shown)) column(class = "spring") {} text(clock(duration)) }
                 }
-                button(label = "Forward 10 seconds", on_click = Msg::Seek(10000), disabled = !m.loaded && m.pending == 0, class = "seek-button") { text("+10 s") }
+                button(label = "Forward 10 seconds", on_click = Msg::Seek(10000), disabled = !active, class = "seek-button") { text("+10 s") }
             }
             row(class = "play-options") {
                 button(label = "Shuffle", disabled = if active { m.queue.len() - m.at <= 2 } else { !available }, on_click = Msg::Shuffle, class = "play-option") { text("Shuffle") }
                 button(label = "Cycle repeat", on_click = Msg::CycleRepeat, class = if let Repeat::Off = m.repeat { "play-option" } else { "play-option repeat-on" }) { text(repeat_label(&m.repeat)) }
             }
             row(class = "volume") {
-                button(label = "Volume down", disabled = m.volume == 0, on_click = Msg::Volume(-5), class = "volume-button") { icon("minus") }
                 button(label = if m.volume == 0 { "Unmute output" } else { "Mute output" }, on_click = Msg::Mute, class = "level") { text(format("{}%", [int_to_str(m.volume)])) }
-                button(label = "Volume up", disabled = m.volume == 100, on_click = Msg::Volume(5), class = "volume-button") { icon("plus") }
+                slider(label = "Volume", value = m.volume, max = 100, step = 1, on_input = Msg::SetVolume, class = "volume-slider")
             }
         }
     }
@@ -651,7 +571,7 @@ fn track_row(m: &Model, t: &Track, i: i64, playlist: bool) -> Ui<Msg> {
     let selected = m.at >= 0 && m.queue[m.at].id == t.id;
     ui {
         row(class = if selected { "track selected-track" } else { "track" }) {
-            button(label = format("{} {}", [str_from(if selected && (m.playing || m.pending > 0) { "Pause" } else { "Play" }), t.title.clone()]), on_click = Msg::Choose(i), class = "song-button") {
+            button(label = format("{} {}", [str_from(if selected && (m.playing || m.pending) { "Pause" } else { "Play" }), t.title.clone()]), on_click = Msg::Choose(i), class = "song-button") {
                 row(class = "song-line") {
                     if selected && m.playing { icon("play", class = "track-number") } else { text(int_to_str(i + 1), class = "track-number") }
                     column(class = "song-copy") { text(t.title, class = "song-name", line_clamp = 1) text(t.artist, class = "song-artist", line_clamp = 1) }
@@ -703,10 +623,23 @@ fn run(endpoint: &Endpoint, albums: Vec<Album>, playlists: Vec<Playlist>) {
         }
     }
     let inbox = Inbox::new<Msg>();
+    deck::connect(&model, &inbox);
+    // Without the system's controls Afterglow works all the same.
+    if let Result::Ok(system) = media::open("app.afterglow.player", "Afterglow") {
+        system.take_all();
+        inbox.send_later_all(system.port(), |n: i64| -> Msg { Msg::Pressed(media::command(n)) });
+        model.deck.system = system;
+    }
     let mut options = std::ui::options("Afterglow");
     options.width = 1100; options.height = 790; options.least_width = 780; options.least_height = 610;
     std::ui::run_as(options, model, inbox, update, view);
-    sound::unload();
+    sound::keep_decoding(0, 0);
+}
+
+fn window(m: Model) -> std::ui::test::Window<Model, Msg> {
+    let inbox = Inbox::new<Msg>();
+    deck::connect(&m, &inbox);
+    std::ui::test::open_with(m, inbox, update, view)
 }
 
 fn fixture(count: i64) -> Model {
@@ -724,7 +657,7 @@ fn fixture(count: i64) -> Model {
 }
 
 fn test_virtual_track_library() {
-    let mut w = std::ui::test::open_with(fixture(10000), Inbox::new<Msg>(), update, view);
+    let mut w = window(fixture(10000));
     w.resize(780, 610);
     assert(w.has_text("10000 tracks") && w.has_text("Cut 2") && !w.has_text("Cut 10000"), "window starts with the first rows");
     w.scroll("Tracks", 550000);
@@ -742,7 +675,7 @@ fn test_picker_and_volume() {
     let mut m = fixture(2);
     m.notice = str_from("1 imported · 0 already in library · 0 skipped");
     m.choose_import = || -> Result<Vec<String>, String> { Result::Ok(Vec::new()) };
-    let mut w = std::ui::test::open_with(m, Inbox::new<Msg>(), update, view);
+    let mut w = window(m);
     w.click("Import");
     while w.model.busy { w.wait(); }
     assert(!w.model.choosing && w.model.library.tracks.len() == 2 && w.model.error == "" &&
@@ -750,16 +683,16 @@ fn test_picker_and_volume() {
     w.choose_menu("File/New Playlist");
     w.type_into("Playlist name", "After dark");
     w.click("Cancel");
-    w.click("Volume up");
-    assert(w.has_text("70%"), "volume up");
+    w.slide("Volume", 70);
+    assert(w.has_text("70%") && w.model.volume == 70, "the slider sets the volume");
     w.choose_menu("Playback/Mute");
     assert(w.has_text("0%"), "muting sets output to zero");
     w.choose_menu("Playback/Unmute");
     assert(w.has_text("70%"), "unmuting restores the previous volume");
-    w.click("Volume down");
-    assert(w.has_text("65%"), "volume down");
+    w.choose_menu("Playback/Volume Down");
+    assert(w.has_text("65%") && w.value("Volume") == "65", "the menu moves the slider");
     w.click("Play Cut 2");
-    while w.model.pending > 0 { w.wait(); }
+    while w.model.pending { w.wait(); }
     assert(!w.model.playing && w.model.error != "" && w.model.at == 1, "decoder failure is visible without starting the timer");
 }
 
@@ -770,7 +703,7 @@ fn test_queue_order_and_modes() {
     let first = m.queue[0].id;
     let second = m.queue[1].id;
     let playing = m.queue[2].id;
-    let mut w = std::ui::test::open_with(m, Inbox::new<Msg>(), update, view);
+    let mut w = window(m);
     w.click("Spectrum");
     assert(w.model.spectrum && w.has_text("Treble"), "spectrum selector changes the native scene");
     w.choose_menu("View/Turntable");
@@ -783,21 +716,20 @@ fn test_queue_order_and_modes() {
     assert(w.has_text("Play queue") && ids.len() == 8 && w.model.queue[0].id == first && w.model.queue[1].id == second && w.model.queue[2].id == playing, "shuffle preserves history and current song");
     for i in 0..8 { assert(ids[i] == i + 1 && w.model.library.tracks[i].id == i + 1, "shuffle preserves every track and library order"); }
     w.click("Cycle repeat");
-    let mut boundary = w.model.clone();
-    boundary.at = 7;
-    assert(w.has_text("Repeat all") && adjacent(&boundary,1) == 0, "repeat all wraps the queue");
+    w.model.at = 7;
+    w.refresh();
+    assert(w.has_text("Repeat all") && deck::adjacent(&w.model,1) == 0 && deck::following(&w.model) == 0, "repeat all wraps the queue");
     w.click("Cycle repeat");
     assert(w.has_text("Repeat one"), "repeat one selects the single track mode");
     w.click("Cycle repeat");
-    boundary.repeat = Repeat::Off;
-    assert(w.has_text("Repeat off") && adjacent(&boundary,1) == -1, "repeat off ends at the last track");
+    assert(w.has_text("Repeat off") && deck::adjacent(&w.model,1) == -1 && deck::following(&w.model) == -1, "repeat off ends at the last track");
 }
 
 fn test_playlist_membership_confirmation() {
     let mut m = fixture(2);
     m.library.kind = str_from("playlist");
     m.library.id = 5;
-    let mut w = std::ui::test::open_with(m, Inbox::new<Msg>(), update, view);
+    let mut w = window(m);
     assert(w.has_text("Favourites"), "playlist selected");
     w.click("Remove Cut 1 from playlist");
     assert(w.question() == "Remove this track?", "remove asks first");
@@ -806,80 +738,102 @@ fn test_playlist_membership_confirmation() {
 }
 
 
-// Hold the first completion until the test delivers it. This exercises the same
-// out-of-order messages on machines where the audio device starts immediately.
-fn preparing_fixture() -> Model {
-    let mut m = fixture(2);
-    m.volume = 0;
-    m.library.tracks[0].path = desktop::absolute("tests/audio/transport.wav").unwrap();
-    m.library.tracks[1].path = desktop::absolute("tests/audio/spectrum.wav").unwrap();
-    m.queue = m.library.tracks.clone();
-    m.at = 0;
-    m.duration = m.queue[0].duration;
-    m.pending = sound::start_track(m.queue[0].path, 0);
+fn recordings(names: &Vec<String>) -> Model {
+    let mut m = fixture(names.len());
+    for i in 0..names.len() { m.library.tracks[i].path = desktop::absolute(names[i]).unwrap_or(names[i].clone()); }
     m
 }
 
-fn test_cancel_during_playback_start() {
-    let m = preparing_fixture();
-    let first = m.pending;
-    let inbox = Inbox::new<Msg>();
-    let sender = inbox.clone();
-    let mut w = std::ui::test::open_with(m, inbox, update, view);
+fn test_pause_while_starting_keeps_the_place() {
+    let mut w = window(recordings(&"tests/audio/transport.wav|tests/audio/spectrum.wav".split("|")));
+    w.click("Play Cut 1");
     assert(w.has_text("Starting…") && !w.model.busy, "the transport is starting and browsing stays available");
     w.choose_menu("File/New Playlist");
     w.type_into("Playlist name", "While opening");
     w.click("Cancel");
     w.click("Forward 10 seconds");
-    assert(w.model.elapsed == 10000 && w.model.pending == first, "the pending track accepts a seek");
+    assert(w.model.elapsed == 10000 && w.model.pending, "the pending track accepts a seek");
+    w.click("Pause");
+    assert(w.model.elapsed == 10000 && !w.model.pending && !w.model.playing, "pause keeps the requested place");
+    w.click("Play");
+    while w.model.pending { w.wait(); }
+    assert(w.model.playing && abs(w.model.elapsed - 10000) < 1000, "playback starts there");
+    w.slide("Position", 20000);
+    assert(abs(w.model.elapsed - 20000) < 200 && abs(w.model.deck.player.position() - 20000) < 500, "the slider seeks");
     w.click("Pause");
     let stopped = w.model.elapsed;
-    assert(stopped >= 10000 && stopped < 12000 && sound::position() == stopped, "pause preserves the pending seek in the UI and the native player");
-    sender.send(Msg::PlaybackReady(first, Result::Ok(32000)));
-    w.wait();
-    assert(w.model.pending == 0 && !w.model.playing && !w.model.loaded && w.model.error == "", "a canceled start cannot revive playback");
     w.click("Play");
-    while w.model.pending > 0 { w.wait(); }
-    assert(w.model.playing && abs(w.model.elapsed - stopped) < 1000 && abs(sound::position() - stopped) < 1000, "resume starts the audio from the saved seek");
-    w.click("Pause");
-    sound::unload();
-}
-
-fn test_next_track_supersedes_pending_start() {
-    let m = preparing_fixture();
-    let first = m.pending;
-    let inbox = Inbox::new<Msg>();
-    let sender = inbox.clone();
-    let mut w = std::ui::test::open_with(m, inbox, update, view);
+    assert(w.model.playing && abs(w.model.elapsed - stopped) < 500, "a paused track goes on at once");
     w.click("Next track");
-    assert(w.model.at == 1 && w.model.pending != first, "the transport switched without waiting for the first request");
-    sender.send(Msg::PlaybackReady(first, Result::Err(str_from("stale audio failure"))));
-    w.wait();
-    while w.model.pending > 0 { w.wait(); }
-    assert(w.model.at == 1 && w.model.playing && w.model.error == "", "the latest track wins even after an obsolete failure");
-    w.click("Pause");
-    sound::unload();
+    while w.model.pending { w.wait(); }
+    assert(w.model.at == 1 && w.model.playing && w.model.error == "", "the next track plays");
+    deck::close(&mut w.model);
 }
 
 fn test_playback_advances_and_stops_at_queue_end() {
-    let mut m = fixture(2);
-    m.volume = 0;
-    m.library.tracks[0].path = desktop::absolute("tests/audio/transport.wav").unwrap();
-    m.library.tracks[1].path = desktop::absolute("tests/audio/spectrum.wav").unwrap();
-    let mut w = std::ui::test::open_with(m, Inbox::new<Msg>(), update, view);
+    let mut w = window(recordings(&"tests/audio/spectrum.wav|tests/formats/native/05.flac".split("|")));
     w.click("Play Cut 1");
-    while w.model.pending > 0 { w.wait(); }
-    assert(w.model.playing && w.model.at == 0, "first track plays");
-    while w.model.elapsed < w.model.duration && w.model.at == 0 { w.click("Forward 10 seconds"); }
-    while w.model.at == 0 && w.model.playing { w.wait(); }
-    while w.model.pending > 0 { w.wait(); }
-    assert(w.model.at == 1 && w.model.playing, "end-of-track advances within the queue");
-    while w.model.elapsed < w.model.duration && w.model.playing { w.click("Forward 10 seconds"); }
+    while w.model.pending { w.wait(); }
+    assert(w.model.deck.next > 0, "the next track is handed over ahead of time");
+    w.slide("Position", 2000);
+    while w.model.at == 0 { w.wait(); assert(!w.model.pending, "no start between two tracks"); }
+    assert(w.model.at == 1 && w.model.playing && w.model.duration == 1000, "end-of-track advances within the queue");
     while w.model.playing { w.wait(); }
     assert(w.model.at == 1 && w.model.elapsed == w.model.duration, "the final track stops at its end");
     w.click("Play");
-    while w.model.pending > 0 { w.wait(); }
-    assert(w.model.playing && w.model.elapsed < 2000, "Play restarts the last track");
-    w.click("Pause");
-    sound::unload();
+    while w.model.pending { w.wait(); }
+    assert(w.model.playing && w.model.elapsed < 900, "Play restarts the last track");
+    deck::close(&mut w.model);
+}
+
+fn test_a_bad_file_is_left_out() {
+    let mut w = window(recordings(&"/afterglow-missing-1.wav|tests/audio/spectrum.wav|/afterglow-missing-2.wav|tests/formats/native/05.flac".split("|")));
+    w.click("Play Cut 1");
+    while !w.model.playing { w.wait(); }
+    assert(w.model.at == 1 && w.model.error.contains("Cut 1"), "the first playable track plays, and the error names the other");
+    while !w.model.error.contains("Cut 3") { w.wait(); }
+    while w.model.deck.next == 0 { w.wait(); }
+    w.slide("Position", 2000);
+    while w.model.at == 1 { w.wait(); }
+    assert(w.model.at == 3 && w.model.playing, "a bad track ahead leaves no stop");
+    deck::close(&mut w.model);
+}
+
+fn test_repeat_and_queue_changes_reach_the_player() {
+    let mut w = window(recordings(&"tests/formats/native/05.flac|tests/audio/spectrum.wav".split("|")));
+    w.click("Cycle repeat");
+    w.click("Cycle repeat");
+    w.click("Play Cut 1");
+    while w.model.pending { w.wait(); }
+    let first = w.model.deck.now;
+    while w.model.deck.now == first { w.wait(); }
+    assert(w.model.at == 0 && w.model.playing, "repeat one plays it again");
+    w.click("Cycle repeat");
+    while w.model.at == 0 { w.wait(); }
+    assert(w.model.at == 1 && w.model.playing, "after repeat is off the next track follows");
+    while w.model.playing { w.wait(); }
+    deck::close(&mut w.model);
+}
+
+fn test_system_commands() {
+    let mut w = window(recordings(&"tests/audio/transport.wav|tests/audio/spectrum.wav".split("|")));
+    let inbox = Inbox::new<Msg>();
+    deck::connect(&w.model, &inbox);
+    update(&mut w.model, Msg::Pressed(media::Command::Toggle), &inbox);
+    assert(!w.model.pending, "without a queue a key does nothing");
+    w.click("Play Cut 1");
+    while w.model.pending { w.wait(); }
+    update(&mut w.model, Msg::Pressed(media::Command::SeekTo(12.5)), &inbox);
+    assert(w.model.elapsed == 12500, "a place in seconds");
+    update(&mut w.model, Msg::Pressed(media::Command::Previous), &inbox);
+    assert(w.model.at == 0 && w.model.elapsed == 0, "previous goes to the start first");
+    update(&mut w.model, Msg::Pressed(media::Command::Pause), &inbox);
+    assert(!w.model.playing, "pause");
+    update(&mut w.model, Msg::Pressed(media::Command::Pause), &inbox);
+    assert(!w.model.playing, "pause is no toggle");
+    update(&mut w.model, Msg::Pressed(media::Command::Play), &inbox);
+    assert(w.model.playing, "play");
+    update(&mut w.model, Msg::Pressed(media::Command::Next), &inbox);
+    assert(w.model.at == 1, "next");
+    deck::close(&mut w.model);
 }
