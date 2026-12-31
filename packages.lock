@@ -4,7 +4,8 @@ version = 1
 [[package]]
 name = "audio"
 version = "0.1.1"
-path = "packages/audio"
+registry = "https://github.com/asikmydeen/krait#registry"
+sha256 = "aa1c964fa68bf80cce7d48c46bf712a87f97fa71f22602837185d81735e4b06e"
 
 [[package]]
 name = "dsp"
