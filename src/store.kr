@@ -667,33 +667,32 @@ fn place_others(db: Ptr, share: &Share, place: str) -> Result<(), String> {
     finish(db, &q)
 }
 
-/// Every flagged folder with this title is one album, so one of them can change the credit of all.
+// The folders with a title that a compilation flag joins: any flag counts for all tracks there, unless one album artist decides.
+const FLAGGED_FOLDERS: str = "SELECT folder, count(DISTINCT iif(by_album_artist OR credit_key='',NULL,credit_key)) AS artists,
+    coalesce(max(iif(by_album_artist,NULL,credit_key)),'') AS artist FROM tracks WHERE album_key=?1 GROUP BY folder
+    HAVING max(iif(by_album_artist,0,compilation))=1 AND count(DISTINCT iif(by_album_artist,credit_key,NULL))<>1";
+
+/// Every flagged folder with this title is one album, so one of them can change the credit of all. Returns its place, or "".
+/// One query for all folders, as there can be thousands.
 fn place_compilation(db: Ptr, key: str) -> Result<String, String> {
-    let mut flagged: Vec<Share> = Vec::new();
-    {
-        let q = prepare(db, "SELECT DISTINCT folder FROM tracks WHERE album_key=? AND compilation=1 AND by_album_artist=0")?;
+    if album_with(db, "SELECT 1 FROM tracks WHERE album_key=? AND compilation=1 AND by_album_artist=0 LIMIT 1", key)? == 0 { return Result::Ok(str_new()); }
+    let artist = {
+        let q = prepare(db, format("SELECT count(*), max(artists)>1 OR count(DISTINCT nullif(artist,''))>1, coalesce(max(artist),'') FROM ({})", [str_from(FLAGGED_FOLDERS)]))?;
         bind_text(db, &q, 1, key)?;
-        while next_row(db, &q)? { flagged.push(Share { key: str_from(key), folder: column_text(db, &q, 0)? }); }
-    }
-    let mut artist = str_new();
-    let mut members: Vec<Share> = Vec::new();
-    for share in flagged {
-        let c = credits(db, &share)?;
-        if c.album_artists == 1 { continue; }
-        if c.artists > 1 || (artist != "" && c.artist != "" && c.artist != artist) { artist = name_key(MANY_ARTISTS)?; }
-        else if artist == "" { artist = c.artist; }
-        members.push(share);
-    }
-    if members.is_empty() { return Result::Ok(str_new()); }
+        next_row(db, &q)?;
+        if sqlite3_column_int64(&q, 0) == 0 { return Result::Ok(str_new()); }
+        if sqlite3_column_int64(&q, 1) == 1 { name_key(MANY_ARTISTS)? } else { column_text(db, &q, 2)? }
+    };
     let place = artist_album(key, artist);
-    for share in &members { place_others(db, &share, place)?; }
+    let q = prepare(db, format("UPDATE tracks SET place=?2 WHERE album_key=?1 AND by_album_artist=0 AND place<>?2 AND folder IN (SELECT folder FROM ({}))", [str_from(FLAGGED_FOLDERS)]))?;
+    bind_text(db, &q, 1, key)?;
+    bind_text(db, &q, 2, place)?;
+    finish(db, &q)?;
     Result::Ok(place)
 }
 
-/// Decides for the tracks that this share matters to, and returns all places that they have now.
-fn place_share(db: Ptr, share: &Share) -> Result<Vec<String>, String> {
-    let mut places: Vec<String> = Vec::new();
-    if share.key == "" { return Result::Ok(places); }
+/// Decides for the tracks of this share, except those that `place_compilation` decides for.
+fn place_share(db: Ptr, share: &Share) -> Result<(), String> {
     {
         let q = prepare(db, "UPDATE tracks SET place=?3||credit_key WHERE album_key=?1 AND folder=?2 AND by_album_artist=1 AND place<>?3||credit_key")?;
         bind_text(db, &q, 1, share.key)?;
@@ -702,29 +701,32 @@ fn place_share(db: Ptr, share: &Share) -> Result<Vec<String>, String> {
         finish(db, &q)?;
     }
     let c = credits(db, share)?;
-    if c.album_artists == 1 { place_others(db, share, artist_album(share.key, c.album_artist))?; }
-    else if !c.flagged { place_others(db, share, if c.artists < 2 { artist_album(share.key, c.artist) } else { shared_folder_album(share.key, share.folder) })?; }
-    let compilation = place_compilation(db, share.key)?;
-    if compilation != "" { places.push(compilation); }
-    {
-        let q = prepare(db, "SELECT DISTINCT place FROM tracks WHERE album_key=? AND folder=?")?;
-        bind_text(db, &q, 1, share.key)?;
-        bind_text(db, &q, 2, share.folder)?;
-        while next_row(db, &q)? { places.push(column_text(db, &q, 0)?); }
-    }
-    Result::Ok(places)
+    if c.album_artists == 1 { return place_others(db, share, artist_album(share.key, c.album_artist)); }
+    if c.flagged { return Result::Ok(()); }
+    place_others(db, share, if c.artists < 2 { artist_album(share.key, c.artist) } else { shared_folder_album(share.key, share.folder) })
 }
 
 /// Puts all tracks that these shares matter to into the albums where they belong. The decisions come first,
 /// as an album can only go on under another name when all its tracks go there.
 fn regroup(db: Ptr, shares: &Vec<Share>) -> Result<(), String> {
-    let mut seen: std::map::Map<String, bool> = std::map::new();
-    let mut places: std::map::Map<String, bool> = std::map::new();
+    let mut distinct: std::map::Map<String, Share> = std::map::new();
+    let mut titles: std::map::Map<String, bool> = std::map::new();
     for share in shares {
-        let name = shared_folder_album(share.key, share.folder);
-        if seen.contains(name) { continue; }
-        seen.insert(name, true);
-        for place in place_share(db, &share)? { places.insert(place, true); }
+        if share.key == "" { continue; }
+        distinct.insert(shared_folder_album(share.key, share.folder), share.clone());
+        titles.insert(share.key, true);
+    }
+    let mut places: std::map::Map<String, bool> = std::map::new();
+    for share in distinct.values() { place_share(db, &share)?; }
+    for title in titles.keys() {
+        let place = place_compilation(db, title)?;
+        if place != "" { places.insert(place, true); }
+    }
+    for share in distinct.values() {
+        let q = prepare(db, "SELECT DISTINCT place FROM tracks WHERE album_key=? AND folder=?")?;
+        bind_text(db, &q, 1, share.key)?;
+        bind_text(db, &q, 2, share.folder)?;
+        while next_row(db, &q)? { places.insert(column_text(db, &q, 0)?, true); }
     }
     for place in places.keys() { settle(db, place)?; }
     Result::Ok(())
@@ -1945,4 +1947,33 @@ fn test_an_import_before_the_rescan_leaves_the_earlier_album_alone() {
     assert(shelf(db) == expected && albums(db).unwrap()[0].id == queen && albums(db).unwrap()[0].cover == "/mine.jpg" && albums(db).unwrap()[1].cover == "", "the rescan agrees");
     close(db);
     assert(remove_migration_file(path), "remove fixture");
+}
+
+fn test_a_compilation_over_many_folders_takes_no_long() {
+    let db = open(":memory:").unwrap();
+    let start = monotonic_ms();
+    begin(db).unwrap();
+    for i in 0..3000 {
+        let mut tags = sound::no_tags();
+        tags.album = str_from("Pack");
+        tags.artist = format("Artist {}", [int_to_str(i)]);
+        tags.compilation = true;
+        add_song(db, format("/m/{}/1", [int_to_str(i)]), 1000, &tags, &a_stamp()).unwrap();
+    }
+    let imported = monotonic_ms() - start;
+    let mut files: Vec<Fresh> = Vec::new();
+    for known in known_tracks(db, 2000, 128).unwrap() {
+        let mut tags = sound::no_tags();
+        tags.album = str_from("Pack");
+        tags.artist = str_from("Someone");
+        tags.compilation = true;
+        files.push(Fresh { known: known, duration: 1000, tags: tags, stamp: a_stamp() });
+    }
+    let again = monotonic_ms();
+    take_over(db, &files).unwrap();
+    let took = monotonic_ms() - again;
+    commit(db).unwrap();
+    println("a compilation in 3,000 folders: import", imported, "ms, a rescan of 128 changed files", took, "ms");
+    assert(albums(db).unwrap().len() == 1 && imported < 30000 && took < 1000, "one album, soon");
+    close(db);
 }
