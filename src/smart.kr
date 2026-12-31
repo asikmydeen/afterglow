@@ -166,6 +166,9 @@ fn open_card(m: &mut Model, i: i64) {
     }
 }
 
+/// The newest songs are always the same ones.
+fn has_others(m: &Model) -> bool { match m.mind.plan.order { tunemind::request::Order::Newest | tunemind::request::Order::MostPlayed => false, _ => true } }
+
 /// Other songs for the same request.
 fn again(m: &mut Model) {
     m.mind.seed += 1;

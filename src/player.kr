@@ -747,7 +747,7 @@ fn track_browser(m: &Model, rows: &Vec<Track>) -> Ui<Msg> {
                 }
                 if search && smart::can_make(m) { button(label = "Make a mix", class = "queue-button", disabled = blocked, on_click = Msg::MakeMix) { row(class = "inline") { icon("star") text("Make a mix") } } }
                 if is_mix && !rows.is_empty() {
-                    button(label = "Other songs", tip = "Other songs for the same mix", class = "track-action", disabled = blocked || m.mind.is_thinking, on_click = Msg::AnotherMix) { icon("refresh") }
+                    if smart::has_others(m) { button(label = "Other songs", tip = "Other songs for the same mix", class = "track-action", disabled = blocked || m.mind.is_thinking, on_click = Msg::AnotherMix) { icon("refresh") } }
                     button(label = "Save as playlist", class = "queue-button", disabled = blocked || m.mind.is_thinking, on_click = Msg::SaveMix) { text("Save") }
                 }
                 if queue { button(label = "Clear queue", disabled = m.queue.len() <= 1, class = "queue-button", on_click = Msg::ClearQueue) { text("Clear") } }

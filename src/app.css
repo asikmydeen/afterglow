@@ -14,7 +14,7 @@
 .primary:hover { background: #ffceb2 }
 .quiet-button, .queue-button { color: #e9e1ea; background: #2b2832; border: 1px solid #4b414f }
 .quiet-button:hover, .queue-button:hover, .new-playlist:hover, .play-option:hover, .level:hover { background: #423848 }
-.search-box { width: 255px; height: 34px; align-items: center; gap: 4px; padding: 0 8px; border-radius: 8px; border: 1px solid #48404d; background: #242129 }
+.search-box { width: 380px; height: 34px; align-items: center; gap: 4px; padding: 0 8px; border-radius: 8px; border: 1px solid #48404d; background: #242129 }
 .search-icon { width: 15px; height: 15px; color: #c6b8c6 }
 .search-input { flex: 1; min-width: 0; color: #fff3f0; font-size: 12px; padding: 5px 2px; border: 0; background: transparent }
 .clear-search { width: 21px; height: 25px; color: #e9d4e5; align-items: center; justify-content: center }

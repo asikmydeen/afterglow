@@ -44,7 +44,8 @@ fn pick(index: &Index, plan: &Plan, count: i64, seed: i64, now: i64) -> Vec<i64>
         keep(&mut found, Hit { id: i, score: rank }, count * 6 + 60);
     }
     let least = if let Order::Fitting = plan.order { if asks_for_feeling(plan) || !wanted.is_empty() || example.name != "" { best * 6 / 10 } else { 0 } } else { 0 };
-    let many = by == "";
+    // The newest songs and the most played ones are a fact, whoever made them.
+    let many = by == "" && match plan.order { Order::Newest | Order::MostPlayed => false, _ => true };
     let mut chosen: Vec<i64> = Vec::new();
     let mut of_artist: Map<String, i64> = Map::new();
     let mut titles: Map<String, bool> = Map::new();
