@@ -33,7 +33,7 @@ enum Msg {
     ChooseCover, PickedCover(i64, Maybe<String>), RenamePlaylist, DeletePlaylist, ConfirmDelete(i64),
     ImportReady(Result<ImportPage, String>), ClearNotice, BrowseArtist(String), Refresh, Rescanned(Result<client::Rescan, String>),
     PlayNext(Track), Enqueue(Track), Dequeue(i64), MoveInQueue(i64, i64), ClearQueue,
-    RemoveTrack(Track), ConfirmRemoveTrack(i64), RemoveAlbum(i64), ConfirmRemoveAlbum(i64),
+    RemoveTrack(Track), ConfirmRemoveTrack(i64), RemoveAlbum(i64), ConfirmRemoveAlbum(i64), Removed(i64, i64, Result<Library, String>),
     Dropped(Vec<String>), Opened(Vec<String>), Save,
 }
 
@@ -174,7 +174,7 @@ fn shuffle_from(m: &mut Model, first: i64) {
 
 fn toggle(m: &mut Model, inbox: &Inbox<Msg>) {
     if m.at >= 0 { deck::toggle(m, inbox); return; }
-    if m.queue.is_empty() { m.queue = tracks_in_view(m); }
+    if m.queue.is_empty() { m.queue = queue::copy(&tracks_in_view(m)); }
     deck::play(m, 0, inbox);
 }
 
@@ -243,13 +243,12 @@ fn handle(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
         }
         Msg::ConfirmRemoveTrack(id) => {
             if m.busy { return; }
-            queue::forget(m, |t: &Track| -> bool { t.id == id }, inbox);
             let endpoint = m.endpoint.clone();
             let kind = m.library.kind.clone();
             let place = m.library.id;
             let artist = m.library.artist.clone();
             begin(m, "Removing track…");
-            inbox.send_later(async { Msg::Ready(track_removed_page(&endpoint, id, kind, place, artist)) });
+            inbox.send_later(async { Msg::Removed(id, 0, track_removed_page(&endpoint, id, kind, place, artist)) });
         }
         Msg::RemoveAlbum(id) => {
             if m.busy || m.editor != "" || id <= 0 { return; }
@@ -260,10 +259,13 @@ fn handle(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
         }
         Msg::ConfirmRemoveAlbum(id) => {
             if m.busy { return; }
-            queue::forget(m, |t: &Track| -> bool { t.album == id }, inbox);
             let endpoint = m.endpoint.clone();
             begin(m, "Removing album…");
-            inbox.send_later(async { Msg::Ready(album_removed_page(&endpoint, id)) });
+            inbox.send_later(async { Msg::Removed(0, id, album_removed_page(&endpoint, id)) });
+        }
+        Msg::Removed(track, album, result) => {
+            if result.is_ok() { queue::forget(m, |t: &Track| -> bool { t.id == track || t.album == album }, inbox); }
+            handle(m, Msg::Ready(result), inbox);
         }
         Msg::Dropped(paths) => { if !m.busy && m.editor == "" { import(m, paths, false, inbox); } }
         Msg::Opened(what) => {
@@ -280,7 +282,7 @@ fn handle(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
         }
         Msg::Shuffle => {
             if m.at < 0 {
-                if m.queue.is_empty() { m.queue = tracks_in_view(m); }
+                if m.queue.is_empty() { m.queue = queue::copy(&tracks_in_view(m)); }
                 if !m.queue.is_empty() { shuffle_from(m, 0); deck::play(m, 0, inbox); }
             } else { let first = m.at + 1; shuffle_from(m, first); deck::arm(m, inbox); }
         }
@@ -396,7 +398,7 @@ fn handle(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
                     if data.play != "" && !m.library.tracks.is_empty() {
                         let mut at = 0;
                         for i in 0..m.library.tracks.len() { if m.library.tracks[i].path == data.play { at = i; } }
-                        m.queue = m.library.tracks.clone();
+                        m.queue = queue::copy(&m.library.tracks);
                         deck::play(m, at, inbox);
                     }
                 }
@@ -408,7 +410,7 @@ fn handle(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
             let rows = tracks_in_view(m);
             if i >= 0 && i < rows.len() {
                 if m.at >= 0 && m.queue[m.at].id == rows[i].id { toggle(m, inbox); }
-                else { m.queue = rows; deck::play(m, i, inbox); }
+                else { m.queue = queue::copy(&rows); deck::play(m, i, inbox); }
             }
         }
         Msg::Toggle => toggle(m, inbox),
@@ -763,7 +765,7 @@ fn track_row(m: &Model, t: &Track, i: i64, playlist: bool, queue: bool) -> Ui<Ms
             menu("Track") {
                 item("Play Next", disabled = selected, on_click = Msg::PlayNext(t.clone()))
                 item("Add to Queue", disabled = selected, on_click = Msg::Enqueue(t.clone()))
-                item("Add to Playlist…", disabled = m.busy, on_click = Msg::AddTo(t.id))
+                item("Add to Playlist…", disabled = m.busy || t.id < 0, on_click = Msg::AddTo(t.id))
                 if queue {
                     separator()
                     item("Move Up", icon = "arrow-up", disabled = !queue::can_move(m, i, -1), on_click = Msg::MoveInQueue(i, -1))
@@ -772,7 +774,7 @@ fn track_row(m: &Model, t: &Track, i: i64, playlist: bool, queue: bool) -> Ui<Ms
                 }
                 separator()
                 if playlist { item("Remove from Playlist", disabled = m.busy, on_click = Msg::Remove(t.id)) }
-                item("Remove from Library…", icon = "trash", disabled = m.busy, on_click = Msg::RemoveTrack(t.clone()))
+                item("Remove from Library…", icon = "trash", disabled = m.busy || t.id < 0, on_click = Msg::RemoveTrack(t.clone()))
             }
             button(label = format("{} {}", [str_from(if selected && (m.playing || m.pending) { "Pause" } else { "Play" }), t.title.clone()]), on_click = Msg::Choose(i), class = "song-button") {
                 row(class = "song-line") {
@@ -854,8 +856,7 @@ fn run(endpoint: &Endpoint, albums: Vec<Album>, playlists: Vec<Playlist>, rememb
     }
     let mut options = std::ui::options("Afterglow");
     options.width = 1100; options.height = 790; options.least_width = 780; options.least_height = 610;
-    std::ui::run_guarded(options, model, inbox, update, view, |m: &mut Model| -> bool { session::save(m); true });
-    sound::keep_decoding(0, 0);
+    std::ui::run_guarded(options, model, inbox, update, view, |m: &mut Model| -> bool { session::save(m); deck::stop_decoding(m); true });
 }
 
 fn window(m: Model) -> std::ui::test::Window<Model, Msg> {
@@ -1060,6 +1061,72 @@ fn test_system_commands() {
     deck::close(&mut w.model);
 }
 
+fn send(w: &mut std::ui::test::Window<Model, Msg>, e: audio::Event) { let inbox = w.inbox.clone(); update(&mut w.model, Msg::Sound(e), &inbox); w.refresh(); }
+
+fn test_a_lost_device_keeps_the_place() {
+    let mut w = window(recordings(&"tests/audio/transport.wav|tests/audio/spectrum.wav|tests/formats/native/05.flac".split("|")));
+    w.click("Play Cut 1");
+    while w.model.deck.next == 0 { w.wait(); }
+    w.slide("Position", 12000);
+    // As the player does it: it stops, keeps the track, and says why.
+    w.model.deck.player.pause();
+    let now = w.model.deck.now;
+    send(&mut w, audio::Event::Failed(now, str_from("no device")));
+    assert(!w.model.playing && !w.model.pending && w.model.at == 0 && abs(w.model.elapsed - 12000) < 300 && w.model.deck.failed.is_empty(), "it stops where it was");
+    assert(w.model.error.contains("no sound output"), "and says so");
+    w.click("Play");
+    while w.model.pending { w.wait(); }
+    assert(w.model.at == 0 && abs(w.model.elapsed - 12000) < 600, "and goes on there");
+    deck::close(&mut w.model);
+}
+
+fn test_late_messages_do_not_stop_the_queue() {
+    let mut w = window(recordings(&"tests/formats/native/05.flac|tests/audio/spectrum.wav|tests/audio/transport.wav".split("|")));
+    w.model.library.tracks = w.model.library.tracks.slice(0, 1);
+    w.refresh();
+    let more = recordings(&"tests/formats/native/05.flac|tests/audio/spectrum.wav".split("|")).library.tracks[1].clone();
+    w.click("Play Cut 1");
+    while w.model.pending { w.wait(); }
+    // The player is over before anybody hears of it, and then a track is added.
+    while w.model.deck.player.is_playing() { sleep_ms(5); }
+    let inbox = w.inbox.clone();
+    queue::add(&mut w.model, &more, false, &inbox);
+    w.refresh();
+    while w.model.at == 0 || !w.model.playing { w.wait(); }
+    assert(w.model.at == 1 && w.model.deck.player.is_playing(), "the added track is heard");
+    deck::close(&mut w.model);
+}
+
+fn test_a_track_taken_as_it_begins_is_not_heard() {
+    let mut w = window(recordings(&"tests/formats/native/05.flac|tests/audio/transport.wav|tests/audio/spectrum.wav".split("|")));
+    w.click("Play Cut 1");
+    while w.model.deck.next == 0 { w.wait(); }
+    let next = w.model.deck.next;
+    while w.model.deck.player.track() != next { sleep_ms(5); }
+    let inbox = w.inbox.clone();
+    queue::remove(&mut w.model, 1, &inbox);
+    w.refresh();
+    while w.model.queue[w.model.at].id != 3 || !w.model.playing { w.wait(); }
+    assert(w.model.duration == 3000 && w.model.queue.len() == 2, "the one after it plays, and the window says so");
+    deck::close(&mut w.model);
+}
+
+fn test_a_removed_track_ends_and_does_not_come_back() {
+    let mut m = fixture(3);
+    m.queue = m.library.tracks.clone();
+    m.at = 2;
+    m.repeat = Repeat::All;
+    let mut w = window(m);
+    let inbox = w.inbox.clone();
+    queue::forget(&mut w.model, |t: &Track| -> bool { t.id == 3 }, &inbox);
+    assert(w.model.at == 2 && deck::following(&w.model) == 0, "it ends first");
+    w.model.at = 1;
+    assert(deck::following(&w.model) == 0, "and is passed over afterwards");
+    let again = fixture(3).library.tracks[2].clone();
+    queue::add(&mut w.model, &again, true, &inbox);
+    assert(w.model.queue[2].id == 3 && w.model.queue.len() == 4, "a new track with its old number is another one");
+}
+
 fn queue_ids(m: &Model) -> String { m.queue.map(|t: &Track| -> String { int_to_str(t.id) }).join(",") }
 
 fn test_queue_editing() {
@@ -1079,6 +1146,20 @@ fn test_queue_editing() {
     assert(queue_ids(&w.model) == "2,6,1,5,4", "moved and removed");
     w.click("Clear queue");
     assert(queue_ids(&w.model) == "2" && w.model.at == 0 && w.model.library.tracks.len() == 6, "only the current track stays, and the library as it was");
+}
+
+fn library_ids(m: &Model) -> String { m.library.tracks.map(|t: &Track| -> String { int_to_str(t.id) }).join(",") }
+
+fn test_the_queue_leaves_the_library_alone() {
+    let mut w = window(fixture(5));
+    w.click("Play Cut 2");
+    let inbox = w.inbox.clone();
+    queue::move_by(&mut w.model, 3, 1, &inbox);
+    queue::remove(&mut w.model, 2, &inbox);
+    assert(queue_ids(&w.model) == "1,2,5,4" && library_ids(&w.model) == "1,2,3,4,5", "what is in view keeps its order and its tracks");
+    shuffle_from(&mut w.model, 0);
+    assert(library_ids(&w.model) == "1,2,3,4,5", "also after a shuffle");
+    deck::close(&mut w.model);
 }
 
 fn test_queue_edits_are_heard() {

@@ -4,6 +4,9 @@ use player::{Model, Msg};
 use std::ui::Inbox;
 use std::vec::Vec;
 
+/// A `clone` of a `Vec` shares its elements, so a change of the queue would reach the list it came from.
+fn copy(tracks: &Vec<Track>) -> Vec<Track> { tracks.slice(0, tracks.len()) }
+
 fn place_of(m: &Model, id: i64) -> i64 {
     for i in 0..m.queue.len() { if m.queue[i].id == id { return i; } }
     -1
@@ -50,11 +53,12 @@ fn clear(m: &mut Model, inbox: &Inbox<Msg>) {
     changed(m, inbox);
 }
 
-/// Tracks that left the library leave the queue too, but one that is heard ends first.
+/// Tracks that left the library leave the queue too. One that is heard ends first: it gets a number that no track in the
+/// library has, since SQLite can give the old one to the next import.
 fn forget(m: &mut Model, is_gone: fn(&Track) -> bool, inbox: &Inbox<Msg>) {
     let mut i = m.queue.len() - 1;
     while i >= 0 {
-        if i != m.at && is_gone(&m.queue[i]) { take(m, i); }
+        if is_gone(&m.queue[i]) { if i == m.at { m.queue[i].id = -abs(m.queue[i].id); } else { take(m, i); } }
         i -= 1;
     }
     changed(m, inbox);

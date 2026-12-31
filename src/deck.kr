@@ -45,13 +45,14 @@ fn adjacent(m: &Model, by: i64) -> i64 {
 /// What plays after this track by itself: the next one that has not failed, or -1.
 fn following(m: &Model) -> i64 {
     if m.at < 0 || m.queue.is_empty() { return -1; }
-    if let Repeat::One = m.repeat { return if m.deck.failed.contains(m.queue[m.at].id) { -1 } else { m.at }; }
+    // A track that left the library is heard to its end, and not again: `queue::forget`.
+    if let Repeat::One = m.repeat { if m.queue[m.at].id > 0 { return if m.deck.failed.contains(m.queue[m.at].id) { -1 } else { m.at }; } }
     let wraps = if let Repeat::All = m.repeat { true } else { false };
     for step in 1..m.queue.len() + 1 {
         let i = m.at + step;
         if i >= m.queue.len() && !wraps { return -1; }
         let place = i % m.queue.len();
-        if !m.deck.failed.contains(m.queue[place].id) { return place; }
+        if m.queue[place].id > 0 && !m.deck.failed.contains(m.queue[place].id) { return place; }
     }
     -1
 }
@@ -241,7 +242,11 @@ fn advance(m: &mut Model, number: i64) -> bool {
 fn heard(m: &mut Model, e: Event, inbox: &Inbox<Msg>) {
     match e {
         Event::Started(n) => {
-            if n != m.deck.now && !advance(m, n) { return; }
+            if n != m.deck.now && !advance(m, n) {
+                // It was taken from the queue just as it began.
+                if m.deck.wanted && m.deck.handed.position(|pair: &(i64, i64)| -> bool { pair.0 == n }).is_yes() { go_on(m, inbox); }
+                return;
+            }
             m.loaded = true;
             m.deck.ended = false;
             let length = m.deck.player.length();
@@ -253,9 +258,12 @@ fn heard(m: &mut Model, e: Event, inbox: &Inbox<Msg>) {
             if n != m.deck.now { return; }
             m.deck.ended = true;
             // The next one was handed over, and says itself when it is heard or cannot be.
-            if m.deck.next == 0 { go_on(m, inbox); }
+            // One that came after the player had stopped does neither.
+            if m.deck.next == 0 || m.deck.wanted && !m.deck.player.is_playing() { go_on(m, inbox); }
         }
         Event::Failed(n, why) => {
+            // The player drops a bad file. When it keeps the track and stops, there is nothing to play it on.
+            if n > 0 && n == m.deck.player.track() && !m.deck.player.is_playing() { silent(m, why); return; }
             // Files are read ahead. macOS can call the end of an Opus file an error after a seek; what was read is
             // still heard, and then the track ends as others do.
             if n == m.deck.now && m.loaded && m.duration - place(m) < 1500 { return; }
@@ -268,6 +276,15 @@ fn heard(m: &mut Model, e: Event, inbox: &Inbox<Msg>) {
         }
         Event::Device(_) => {}
     }
+}
+
+/// No device plays. The place stays, for when there is one again.
+fn silent(m: &mut Model, why: str) {
+    pause(m);
+    m.loaded = false;
+    m.deck.now = 0;
+    m.deck.next = 0;
+    m.error = format("There is no sound output: {}", [str_from(why)]);
 }
 
 /// Leaves out a track that cannot be played, or has FFmpeg try it.
@@ -411,6 +428,12 @@ fn command(m: &mut Model, c: media::Command, inbox: &Inbox<Msg>) {
 fn previous(m: &mut Model, inbox: &Inbox<Msg>) {
     let before = adjacent(m, -1);
     if m.elapsed > 3000 || before < 0 { seek(m, 0); } else { play(m, before, inbox); }
+}
+
+/// Before the program ends: a decoder looks every 20 ms whether it is still wanted.
+fn stop_decoding(m: &Model) {
+    sound::keep_decoding(0, 0);
+    for c in &m.deck.copies { if c.file == "" { sleep_ms(80); return; } }
 }
 
 /// Before the window goes: no decoder and none of its files stay.
