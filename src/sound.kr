@@ -30,10 +30,11 @@ fn duration(path: str) -> Result<i64, String> {
     Result::Ok(ms)
 }
 
-struct Tags { title: String, artist: String, album: String, album_artist: String }
+/// `track` and `disc` are 0 when the file does not say them.
+struct Tags { title: String, artist: String, album: String, album_artist: String, track: i64, disc: i64 }
 
 fn tags(path: str) -> Tags {
-    let mut tags = Tags { title: str_new(), artist: str_new(), album: str_new(), album_artist: str_new() };
+    let mut tags = Tags { title: str_new(), artist: str_new(), album: str_new(), album_artist: str_new(), track: 0, disc: 0 };
     {
         let result = &mut tags;
         afterglow_audio_tags(cstr_from(path), |title: Ptr, artist: Ptr, album: Ptr, album_artist: Ptr| {

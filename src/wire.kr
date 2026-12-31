@@ -59,14 +59,14 @@ fn tracks(body: str) -> Result<Vec<Track>, String> {
     for line in body.lines() {
         let f = line.split("\t");
         if f.len() < 7 || f.len() > 8 { return Result::Err(str_from("Invalid track record.")); }
-        out.push(Track { id: number(f[0])?, album: number(f[1])?, title: std::http::decode(f[2]), artist: std::http::decode(f[3]),
+        out.push(Track { id: number(f[0])?, album: number(f[1])?, number: 0, disc: 0, title: std::http::decode(f[2]), artist: std::http::decode(f[3]),
             path: std::http::decode(f[4]), duration: number(f[5])?, art: number(f[6])?, cover: optional_cover(&f, 7) });
     }
     Result::Ok(out)
 }
 
 fn test_track_wire_roundtrip() {
-    let t = Track { id: 2, album: 4, title: str_from("Hôtel\t\n100% +"), artist: str_from("楽団"),
+    let t = Track { id: 2, album: 4, number: 0, disc: 0, title: str_from("Hôtel\t\n100% +"), artist: str_from("楽団"),
         path: str_from("/Mix & Match/My song.m4a"), duration: 1200, art: 5, cover: str_from("/covers/楽団 + 100%.jpg") };
     let decoded = tracks(track(&t)).unwrap();
     assert(decoded.len() == 1 && decoded[0].title == t.title && decoded[0].artist == t.artist && decoded[0].path == t.path && decoded[0].cover == t.cover, "metadata survives transport");

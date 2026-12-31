@@ -231,7 +231,7 @@ fn tracks(db: Ptr, kind: str, id: i64) -> Result<Vec<Track>, String> {
 }
 
 fn track_row(db: Ptr, q: &Statement) -> Result<Track, String> {
-    Result::Ok(Track { id: sqlite3_column_int64(q, 0), album: sqlite3_column_int64(q, 1), title: column_text(db, q, 2)?,
+    Result::Ok(Track { id: sqlite3_column_int64(q, 0), album: sqlite3_column_int64(q, 1), number: 0, disc: 0, title: column_text(db, q, 2)?,
         artist: column_text(db, q, 3)?, path: column_text(db, q, 4)?, duration: sqlite3_column_int64(q, 5), art: sqlite3_column_int64(q, 6), cover: column_text(db, q, 7)? })
 }
 

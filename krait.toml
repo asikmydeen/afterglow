@@ -6,5 +6,14 @@ entry = "src/main.kr"
 [link]
 libs = ["sqlite3"]
 
+[link.macos]
+frameworks = ["AVFoundation", "AudioToolbox", "Foundation", "ImageIO", "CoreGraphics"]
+sources = ["macos/playback.m"]
+
 [ui]
 styles = ["src/app.css", "src/stage.css"]
+
+[dependencies]
+audio = "0.1.0"
+dsp = "0.1.0"
+media = "0.1.0"

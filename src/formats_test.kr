@@ -45,19 +45,19 @@ fn exercise_codec_set(e: &client::Endpoint, directory: str, names: &[str; 5], co
                 }
             }
             if label == "FLAC" {
-                if audio::tags(file).album_artist != "Afterglow test" { return Result::Err(str_from("Missing FLAC album artist")); }
+                if sound::tags(file).album_artist != "Afterglow test" { return Result::Err(str_from("Missing FLAC album artist")); }
                 if !item.cover.starts_with(artwork) || !file_exists(item.cover) {
                     return Result::Err(str_from("The FLAC picture block did not yield a local cover"));
                 }
             }
-            let opened = audio::await_test_request(audio::start_track(item.path, 0))?;
+            let opened = sound::await_test_request(sound::start_track(item.path, 0))?;
             if item.duration < 650 || item.duration > 1500 || opened < 650 || opened > 1500 {
                 return Result::Err(format("Incorrect duration for {}", [str_from(label)]));
             }
             let until = monotonic_ms() + 3000;
-            while audio::position() < 30 && audio::playing() && monotonic_ms() < until { sleep_ms(10); }
-            if audio::position() < 30 || !audio::playing() { return Result::Err(format("{} playback did not advance", [str_from(label)])); }
-            audio::pause();
+            while sound::position() < 30 && sound::playing() && monotonic_ms() < until { sleep_ms(10); }
+            if sound::position() < 30 || !sound::playing() { return Result::Err(format("{} playback did not advance", [str_from(label)])); }
+            sound::pause();
         }
         if !found { return Result::Err(format("Missing imported recording {}", [file])); }
     }
@@ -68,7 +68,7 @@ fn test_import_and_play_audio_formats() {
     let template = "/tmp/afterglow-formats-test-XXXXXX";
     let bytes: Buffer<u8> = buffer_filled(template.len() + 1, 0);
     for i in 0..template.len() { buffer_set(bytes, i, template.byte(i)); }
-    let created = audio::mkdtemp(buffer_ptr(bytes));
+    let created = sound::mkdtemp(buffer_ptr(bytes));
     assert(!ptr_is_null(created), "private artwork cache");
     let directory = str_from(ptr_read_str(created));
     let key = "AFTERGLOW_ARTWORK_DIR";
@@ -84,9 +84,9 @@ fn test_import_and_play_audio_formats() {
         }
         Result::Ok(())
     });
-    audio::unload();
+    sound::unload();
     if original == "" { client::unsetenv(cstr_from(key)); } else { client::setenv(cstr_from(key), cstr_from(original), 1); }
     for name in list_dir(directory).lines() { remove_file(std::path::join(directory, name)); }
-    assert(audio::rmdir(cstr_from(directory)) == 0, "remove temporary artwork");
+    assert(sound::rmdir(cstr_from(directory)) == 0, "remove temporary artwork");
     result.unwrap();
 }

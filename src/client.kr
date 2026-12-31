@@ -227,7 +227,7 @@ fn test_legacy_library_artwork_and_playlist_api() {
     let template = "/tmp/afterglow-library-test-XXXXXX";
     let bytes: Buffer<u8> = buffer_filled(template.len() + 1, 0);
     for i in 0..template.len() { buffer_set(bytes, i, template.byte(i)); }
-    let created = audio::mkdtemp(buffer_ptr(bytes));
+    let created = sound::mkdtemp(buffer_ptr(bytes));
     assert(!ptr_is_null(created), "create a private test library");
     let directory = str_from(ptr_read_str(created));
     let key = "AFTERGLOW_ARTWORK_DIR";
@@ -236,7 +236,7 @@ fn test_legacy_library_artwork_and_playlist_api() {
     let checked = exercise_artwork_and_playlist_api(std::path::join(directory, "Library.sqlite3"), directory);
     if original != "" { setenv(cstr_from(key), cstr_from(original), 1); } else { unsetenv(cstr_from(key)); }
     for name in list_dir(directory).lines() { remove_file(std::path::join(directory, name)); }
-    assert(audio::rmdir(cstr_from(directory)) == 0, "remove the private library and cover cache");
+    assert(sound::rmdir(cstr_from(directory)) == 0, "remove the private library and cover cache");
     checked.unwrap();
 }
 
@@ -246,7 +246,7 @@ fn test_import_folder_mixed_files_and_repeat() {
     let template = "/tmp/afterglow-folder-test-XXXXXX";
     let bytes: Buffer<u8> = buffer_filled(template.len() + 1, 0);
     for i in 0..template.len() { buffer_set(bytes, i, template.byte(i)); }
-    let temporary = audio::mkdtemp(buffer_ptr(bytes));
+    let temporary = sound::mkdtemp(buffer_ptr(bytes));
     assert(!ptr_is_null(temporary), "create a private album folder");
     let root = desktop::absolute(ptr_read_str(temporary)).unwrap();
     let library = std::path::join(root, "Ripped & Ready");
@@ -315,10 +315,10 @@ fn test_import_folder_mixed_files_and_repeat() {
     if original != "" { setenv(cstr_from(key), cstr_from(original), 1); } else { unsetenv(cstr_from(key)); }
     for name in keys { remove_file(std::path::join(library, name)); }
     for name in list_dir(cache).lines() { remove_file(std::path::join(cache, name)); }
-    audio::rmdir(cstr_from(cache));
-    audio::rmdir(cstr_from(nested));
-    audio::rmdir(cstr_from(library));
-    assert(audio::rmdir(cstr_from(root)) == 0, "remove temporary import files");
+    sound::rmdir(cstr_from(cache));
+    sound::rmdir(cstr_from(nested));
+    sound::rmdir(cstr_from(library));
+    assert(sound::rmdir(cstr_from(root)) == 0, "remove temporary import files");
     result.unwrap();
     empty.unwrap();
 }

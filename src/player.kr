@@ -144,7 +144,7 @@ fn shuffle_from(m: &mut Model, first: i64) {
 
 async fn playback_ready(request: i64) -> Msg {
     loop {
-        match audio::ready(request) {
+        match sound::ready(request) {
             Result::Ok(ms) => { if ms > 0 { return Msg::PlaybackReady(request, Result::Ok(ms)); } }
             Result::Err(why) => { return Msg::PlaybackReady(request, Result::Err(why)); }
         }
@@ -162,17 +162,17 @@ fn play(m: &mut Model, index: i64, inbox: &Inbox<Msg>) {
     m.at = index;
     m.duration = m.queue[index].duration;
     m.error = str_from("");
-    m.pending = audio::start_track(m.queue[index].path, m.volume);
+    m.pending = sound::start_track(m.queue[index].path, m.volume);
     inbox.send_later(playback_ready(m.pending));
 }
 
 fn pause(m: &mut Model) {
-    audio::pause();
+    sound::pause();
     m.generation += 1;
     m.pending = 0;
     m.playing = false;
     m.bands = [0; 12];
-    m.elapsed = audio::position();
+    m.elapsed = sound::position();
 }
 
 fn toggle(m: &mut Model, inbox: &Inbox<Msg>) {
@@ -183,10 +183,10 @@ fn toggle(m: &mut Model, inbox: &Inbox<Msg>) {
     }
     if m.playing || m.pending > 0 { pause(m); return; }
     // Pausing a pending start also preserves the selected file and its requested seek.
-    if m.loaded && m.elapsed >= m.duration { audio::seek(0); m.elapsed = 0; }
+    if m.loaded && m.elapsed >= m.duration { sound::seek(0); m.elapsed = 0; }
     m.generation += 1;
     m.error = str_from("");
-    m.pending = audio::resume_track();
+    m.pending = sound::resume_track();
     inbox.send_later(playback_ready(m.pending));
 }
 
@@ -334,17 +334,17 @@ fn update(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
         Msg::Seek(by) => {
             if m.loaded || m.pending > 0 {
                 m.elapsed = max(0, min(m.elapsed + by, m.duration));
-                audio::seek(m.elapsed);
+                sound::seek(m.elapsed);
             }
         }
         Msg::Volume(by) => {
             m.volume = max(0, min(m.volume + by, 100));
-            audio::volume(m.volume);
+            sound::volume(m.volume);
         }
         Msg::Mute => {
             if m.volume > 0 { m.previous_volume = m.volume; m.volume = 0; }
             else { m.volume = m.previous_volume; }
-            audio::volume(m.volume);
+            sound::volume(m.volume);
         }
         Msg::PlaybackReady(request, result) => {
             if m.pending == 0 || m.pending != request { return; }
@@ -353,7 +353,7 @@ fn update(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
                 Result::Err(why) => { m.playing = false; m.loaded = false; m.error = why; }
                 Result::Ok(ms) => {
                     m.duration = ms;
-                    m.elapsed = audio::position();
+                    m.elapsed = sound::position();
                     m.playing = true;
                     m.loaded = true;
                     later(inbox, m.generation);
@@ -362,9 +362,9 @@ fn update(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
         }
         Msg::Tick(generation) => {
             if m.playing && generation == m.generation {
-                if audio::playing() {
-                    m.elapsed = audio::position();
-                    m.bands = audio::spectrum();
+                if sound::playing() {
+                    m.elapsed = sound::position();
+                    m.bands = sound::spectrum();
                     later(inbox, generation);
                 } else {
                     let next = match m.repeat { Repeat::One => m.at, _ => adjacent(m, 1) };
@@ -442,7 +442,7 @@ fn view(m: &Model) -> Ui<Msg> {
     let blocked = m.busy || m.editor != "";
     let rows = tracks_in_view(m);
     let active = m.at >= 0 && m.at < m.queue.len();
-    let mut featured = Track { id: 0, album: 0, title: str_from(if m.library.albums.is_empty() { "Your music library" } else { "Choose a track" }), artist: str_new(), path: str_new(), duration: 0, art: -1, cover: str_new() };
+    let mut featured = Track { id: 0, album: 0, number: 0, disc: 0, title: str_from(if m.library.albums.is_empty() { "Your music library" } else { "Choose a track" }), artist: str_new(), path: str_new(), duration: 0, art: -1, cover: str_new() };
     if active { featured = m.queue[m.at]; } else if !rows.is_empty() { featured = rows[0]; }
     // A queue can outlive a cover edit, so resolve its album against the current catalog.
     if active {
@@ -706,7 +706,7 @@ fn run(endpoint: &Endpoint, albums: Vec<Album>, playlists: Vec<Playlist>) {
     let mut options = std::ui::options("Afterglow");
     options.width = 1100; options.height = 790; options.least_width = 780; options.least_height = 610;
     std::ui::run_as(options, model, inbox, update, view);
-    audio::unload();
+    sound::unload();
 }
 
 fn fixture(count: i64) -> Model {
@@ -717,7 +717,7 @@ fn fixture(count: i64) -> Model {
     playlists.push(Playlist { id: 5, title: str_from("Favourites"), count: 0, art: -1, cover: str_new() });
     let mut m = start(&endpoint, albums, playlists);
     for i in 0..count {
-        m.library.tracks.push(Track { id: i + 1, album: 7, title: format("Cut {}", [int_to_str(i + 1)]), artist: str_from("Test artist"),
+        m.library.tracks.push(Track { id: i + 1, album: 7, number: i + 1, disc: 0, title: format("Cut {}", [int_to_str(i + 1)]), artist: str_from("Test artist"),
                                       path: str_from("/afterglow-missing-test-song.wav"), duration: 92000, art: 0, cover: str_new() });
     }
     m
@@ -816,7 +816,7 @@ fn preparing_fixture() -> Model {
     m.queue = m.library.tracks.clone();
     m.at = 0;
     m.duration = m.queue[0].duration;
-    m.pending = audio::start_track(m.queue[0].path, 0);
+    m.pending = sound::start_track(m.queue[0].path, 0);
     m
 }
 
@@ -834,15 +834,15 @@ fn test_cancel_during_playback_start() {
     assert(w.model.elapsed == 10000 && w.model.pending == first, "the pending track accepts a seek");
     w.click("Pause");
     let stopped = w.model.elapsed;
-    assert(stopped >= 10000 && stopped < 12000 && audio::position() == stopped, "pause preserves the pending seek in the UI and the native player");
+    assert(stopped >= 10000 && stopped < 12000 && sound::position() == stopped, "pause preserves the pending seek in the UI and the native player");
     sender.send(Msg::PlaybackReady(first, Result::Ok(32000)));
     w.wait();
     assert(w.model.pending == 0 && !w.model.playing && !w.model.loaded && w.model.error == "", "a canceled start cannot revive playback");
     w.click("Play");
     while w.model.pending > 0 { w.wait(); }
-    assert(w.model.playing && abs(w.model.elapsed - stopped) < 1000 && abs(audio::position() - stopped) < 1000, "resume starts the audio from the saved seek");
+    assert(w.model.playing && abs(w.model.elapsed - stopped) < 1000 && abs(sound::position() - stopped) < 1000, "resume starts the audio from the saved seek");
     w.click("Pause");
-    audio::unload();
+    sound::unload();
 }
 
 fn test_next_track_supersedes_pending_start() {
@@ -858,7 +858,7 @@ fn test_next_track_supersedes_pending_start() {
     while w.model.pending > 0 { w.wait(); }
     assert(w.model.at == 1 && w.model.playing && w.model.error == "", "the latest track wins even after an obsolete failure");
     w.click("Pause");
-    audio::unload();
+    sound::unload();
 }
 
 fn test_playback_advances_and_stops_at_queue_end() {
@@ -881,5 +881,5 @@ fn test_playback_advances_and_stops_at_queue_end() {
     while w.model.pending > 0 { w.wait(); }
     assert(w.model.playing && w.model.elapsed < 2000, "Play restarts the last track");
     w.click("Pause");
-    audio::unload();
+    sound::unload();
 }

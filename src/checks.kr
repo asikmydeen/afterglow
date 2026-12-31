@@ -64,7 +64,7 @@ fn exercise_window(e: &Endpoint) -> Result<(), String> {
     w.click("Forward 10 seconds");
     w.click("Pause");
     assert(!w.model.playing && w.model.elapsed >= 9900, "native transport pauses at the new position");
-    audio::unload();
+    sound::unload();
     Result::Ok(())
 }
 
@@ -114,7 +114,7 @@ fn test_import_file_and_folder_in_one_selection() {
     let template = "/tmp/afterglow-ui-import-XXXXXX";
     let bytes: Buffer<u8> = buffer_filled(template.len() + 1, 0);
     for i in 0..template.len() { buffer_set(bytes, i, template.byte(i)); }
-    let created = audio::mkdtemp(buffer_ptr(bytes));
+    let created = sound::mkdtemp(buffer_ptr(bytes));
     assert(!ptr_is_null(created), "create a private test folder");
     let folder = desktop::absolute(ptr_read_str(created)).unwrap();
     let recording = std::path::join(folder, "folder track.wav");
@@ -139,6 +139,6 @@ fn test_import_file_and_folder_in_one_selection() {
         Result::Ok(())
     });
     remove_file(recording);
-    audio::rmdir(cstr_from(folder));
+    sound::rmdir(cstr_from(folder));
     result.unwrap();
 }

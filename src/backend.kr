@@ -63,7 +63,7 @@ fn text_ok(value: str) -> bool {
 
 struct Imported { album: i64, added: bool }
 
-fn import_song(db: Ptr, path: str, length: i64, tags: &audio::Tags, cover: str, directory: str) -> Result<Imported, String> {
+fn import_song(db: Ptr, path: str, length: i64, tags: &sound::Tags, cover: str, directory: str) -> Result<Imported, String> {
     // Check again under the write transaction when another instance imports the same file.
     let existing = store::imported_album(db, path)?;
     if existing > 0 {
@@ -87,11 +87,11 @@ fn import_song(db: Ptr, path: str, length: i64, tags: &audio::Tags, cover: str, 
     Result::Ok(Imported { album: album_id, added: true })
 }
 
-struct PreparedSong { duration: i64, tags: audio::Tags, cover: String }
+struct PreparedSong { duration: i64, tags: sound::Tags, cover: String }
 
 fn read_song(path: str) -> Result<PreparedSong, String> {
-    let duration = audio::duration(path)?;
-    Result::Ok(PreparedSong { duration: duration, tags: audio::tags(path), cover: audio::artwork(path) })
+    let duration = sound::duration(path)?;
+    Result::Ok(PreparedSong { duration: duration, tags: sound::tags(path), cover: sound::artwork(path) })
 }
 
 fn prepare_song(path: str) -> Result<PreparedSong, String> {
@@ -109,8 +109,8 @@ fn prepare_cover(path: str, embedded: bool) -> Result<String, String> {
     {
         let out = &mut result;
         let worker = spawn(|| {
-            if embedded { out = Result::Ok(audio::artwork(path)); }
-            else { out = audio::image_cover(path); }
+            if embedded { out = Result::Ok(sound::artwork(path)); }
+            else { out = sound::image_cover(path); }
         });
         worker.await;
     }
@@ -206,7 +206,7 @@ fn read_folder(path: str) -> Result<Folder,String> {
         if !text_ok(file) || readlink(cstr_from(file), buffer_ptr(link), 1) >= 0 { found.skipped += 1; continue; }
         if is_dir(file) { found.directories.push(str_from(file)); continue; }
         if !is_file(file) { found.skipped += 1; continue; }
-        if audio::supported_extension(std::path::extension(file).to_lower()) { found.songs.push(str_from(file)); }
+        if sound::supported_extension(std::path::extension(file).to_lower()) { found.songs.push(str_from(file)); }
         else {
             found.skipped += 1;
             if cover_name(std::path::basename(file)) { found.covers.push(str_from(file)); }
@@ -384,8 +384,8 @@ fn server(db: Ptr, token: str) -> Server {
 
 fn test_import_reuses_paths_and_groups_by_album_artist() {
     let db = store::open(":memory:").unwrap();
-    let mut tags = audio::Tags { title: str_from("First"), album: str_from("Together"),
-        artist: str_from("Soloist"), album_artist: str_from("Ensemble") };
+    let mut tags = sound::Tags { title: str_from("First"), album: str_from("Together"),
+        artist: str_from("Soloist"), album_artist: str_from("Ensemble"), track: 0, disc: 0 };
     let first = import_song(db, "/music/one.mp3", 1000, &tags, "/covers/first.jpg", "Folder title").unwrap().album;
     assert(store::albums(db).unwrap()[0].title == "Together", "embedded album tags take precedence over the folder title");
     assert(import_song(db, "/music/one.mp3", 1000, &tags, "", "Imports").unwrap().album == first, "re-import returns the same album");
@@ -412,7 +412,7 @@ fn test_import_folder_keeps_a_shared_album_cover_local() {
 
 fn test_untagged_albums_follow_directories_with_matching_names() {
     let db = store::open(":memory:").unwrap();
-    let mut tags = audio::Tags { title: str_new(), artist: str_new(), album: str_new(), album_artist: str_new() };
+    let mut tags = sound::Tags { title: str_new(), artist: str_new(), album: str_new(), album_artist: str_new(), track: 0, disc: 0 };
     let one = import_song(db, "/A/Live/one.wav", 100, &tags, "", "/A/Live").unwrap().album;
     let two = import_song(db, "/B/Live/two.wav", 100, &tags, "", "/B/Live").unwrap().album;
     assert(one != two && store::albums(db).unwrap()[1].title == "Live", "equal directory names have separate untagged albums");
