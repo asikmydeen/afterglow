@@ -20,7 +20,11 @@ Embedded album art appears on the shelf and the turntable sleeve. For a folder c
 
 Choose **Playlists** or **New playlist** (⌘N). The **+** on a track adds it to a new or existing playlist. The pencil renames the selected playlist. The trash button deletes it after confirmation. The **−** on a playlist track removes just that membership. Playlists take their cover from their first track.
 
-Search by song, artist or album name across the active library. Search ignores case and accents and shows the first 100 matches. Clearing the field restores the previous collection.
+**Search** answers while you type, by song, artist, album or genre. It ignores case and accents and forgives typing mistakes.
+
+Or say what you want to hear: “calm music for reading”, “90s rock, no metal”, “something like Bon Iver”. Afterglow picks songs that fit from your whole library. Years, artists and exclusions are taken literally. On macOS 26 with Apple Intelligence, Apple’s on-device model judges the mood and the genres. It reads only your request and the names of your genres, and nothing leaves your Mac. **Save** keeps the result as a playlist.
+
+**Mixes** has ready ones, such as Calm, Energetic, The 90s and Most Played. To know how your songs sound, Afterglow listens to them once in the background after an import.
 
 ## Playing music
 
@@ -58,7 +62,7 @@ From the project directory, run `python3 tools/profile_window.py --headless` to 
 
 ## How it works
 
-The `std::ui` window talks to its own `std::http` service on a kernel-assigned loopback port. The UI supplies a new bearer token on each launch. The backend accesses SQLite through its C API and uses prepared statements. The service stops when the window closes. Krait’s `audio` package plays, `dsp` measures the spectrum and `media` talks to the system’s media controls. `src/deck.kr` hands the player one track ahead. A small Objective-C adapter reads tags and artwork, and has FFmpeg decode what macOS cannot.
+The `std::ui` window talks to its own `std::http` service on a kernel-assigned loopback port. The UI supplies a new bearer token on each launch. The backend accesses SQLite through its C API and uses prepared statements. The service stops when the window closes. Krait’s `audio` package plays, `dsp` measures the spectrum and `media` talks to the system’s media controls. `src/deck.kr` hands the player one track ahead. Search and mixes are the package [`tunemind`](packages/tunemind/README.md), which other programs can use too. A small Objective-C adapter reads tags and artwork, and has FFmpeg decode what macOS cannot.
 
 ## Krait regression examples
 
