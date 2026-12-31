@@ -171,9 +171,22 @@ static NSString *decodedFile(NSString *original, NSString *scratch, BOOL (^cance
         return nil;
     }
     NSString *output = [scratch stringByAppendingPathComponent:@"playback.caf"];
+    // A small file can hold hours of silence. A copy takes at most half of the free space; FFmpeg calls it a
+    // success when it stops there, so its size tells.
+    NSFileManager *files = NSFileManager.defaultManager;
+    int64_t limit = [[files attributesOfFileSystemForPath:scratch error:NULL][NSFileSystemFreeSize] longLongValue] / 2;
+    if (limit < 16 << 20) {
+        if (error) *error = codecError(@"There is not enough free disk space to decode this file.");
+        return nil;
+    }
     NSArray *args = [input arrayByAddingObjectsFromArray:@[@"-nostdin", @"-map", @"0:a:0", @"-vn", @"-sn", @"-dn",
-        @"-map_metadata", @"-1", @"-c:a", @"pcm_f32le", @"-f", @"caf", output]];
-    return runCodec(bin, args, nil, 1800, cancelled, error) ? output : nil;
+        @"-map_metadata", @"-1", @"-c:a", @"pcm_f32le", @"-fs", [NSString stringWithFormat:@"%lld", (long long)limit], @"-f", @"caf", output]];
+    if (!runCodec(bin, args, nil, 1800, cancelled, error)) return nil;
+    if ((int64_t)[[files attributesOfItemAtPath:output error:NULL] fileSize] > limit - (8 << 20)) {
+        if (error) *error = codecError(@"This file is too long to decode with the free disk space.");
+        return nil;
+    }
+    return output;
 }
 
 static NSData *codecPicture(NSString *file, NSDictionary *probe) {

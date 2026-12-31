@@ -128,6 +128,22 @@ fn read_numbers(path: str) -> [i64; 2] {
     match numbers(path) { Numbers::Read(track, disc) => [track, disc], Numbers::Missing => [-1, -1], Numbers::Unreadable => [-2, -2] }
 }
 
+/// A WAV without sound whose INFO has this title.
+fn titled_wav(title: str) -> String {
+    let word = |n: i64| -> String { let b: Buffer<u8> = buffer_filled(4, 0); for i in 0..4 { buffer_set(b, i, ((n >> (8 * i)) & 255) as u8); } str_from_bytes(b, 4) };
+    let info = format("INFOINAM{}{}", [word(title.len()), str_from(title)]);
+    let body = format("WAVELIST{}{}", [word(info.len()), info]);
+    format("RIFF{}{}", [word(body.len()), body])
+}
+
+fn test_a_huge_tag_is_cut() {
+    let path = format("/tmp/afterglow-tag-{}.wav", [int_to_str(monotonic_ms())]);
+    assert(file_write(path, titled_wav("é".repeat(100000))), "write a crafted file");
+    let title = tags(path).title;
+    remove_file(path);
+    assert(title == "é".repeat(1024), "cut between two characters");
+}
+
 fn test_audio_tags_read_track_and_disc_numbers() {
     for name in ["id3.mp3", "itunes.m4a", "vorbis.flac", "comments.ogg"] {
         let found = tags(std::path::join("tests/formats/numbered", name));

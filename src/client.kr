@@ -482,7 +482,7 @@ fn test_rescan_covers_many_files_and_lets_other_requests_through() {
     let album = store::add_album(db, "Large", "Artist", -1).unwrap();
     let path = desktop::absolute("tests/formats/numbered/id3.mp3").unwrap();
     store::begin(db).unwrap();
-    for i in 0..300 { store::add_track(db, album, int_to_str(i), "Artist", path, 300).unwrap(); }
+    for i in 0..1500 { store::add_track(db, album, int_to_str(i), "Artist", path, 300).unwrap(); }
     store::commit(db).unwrap();
     let result = session(db, |e: &Endpoint| -> Result<(), String> {
         let shared = Endpoint { url: e.url.clone(), token: e.token.clone() };
@@ -491,12 +491,12 @@ fn test_rescan_covers_many_files_and_lets_other_requests_through() {
         while !work.is_done() {
             assert(albums(e)?.len() == 1, "browsing works during a rescan");
             if !work.is_done() { answered += 1; }
-            if answered == 1 { remove_track(e, 300)?; }
+            if answered == 1 { remove_track(e, 1400)?; }
         }
         let report = work.await?;
         assert(answered > 3, "requests are answered while files are read");
-        assert(report.updated == 299 && report.missing == 0, "all files but the removed one are read, over several requests");
-        assert(tracks(e, "album", album)?.len() == 299, "a track removed during the rescan stays removed");
+        assert(report.updated == 1499 && report.missing == 0, "all files but the removed one are read, over several requests");
+        assert(tracks(e, "album", album)?.len() == 1499, "a track removed during the rescan stays removed");
         Result::Ok(())
     });
     store::close(db);

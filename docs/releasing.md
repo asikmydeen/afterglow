@@ -55,3 +55,5 @@ Afterglow has none. The hardened runtime restricts the memory, libraries and deb
 `base64 -i FILE | pbcopy` copies a file in base64. The workflow puts both credentials into a keychain that it deletes after the build.
 
 Both workflows install the Krait release named in [setup-krait](../.github/actions/setup-krait/action.yml) and compare its SHA-256. To move to another release, change the version and the sum there. Actions are pinned by commit.
+
+Before the first run, create the GitHub environment `release`, restrict it to `main` and require a reviewer. GitHub creates a missing environment without any protection.

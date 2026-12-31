@@ -275,6 +275,11 @@ int64_t afterglow_audio_numbers(const char *path, int64_t numbers[2]) {
     }
 }
 
+// A crafted tag can have many megabytes, and then no list of the library fits into a reply any more.
+static NSString *shortTag(NSString *text) {
+    return text.length <= 1024 ? text : [text substringToIndex:[text rangeOfComposedCharacterSequenceAtIndex:1024].location];
+}
+
 // Krait copies the four UTF-8 views inside this synchronous callback.
 void afterglow_audio_tags(const char *path, void (*receive)(const char *, const char *, const char *, const char *, int64_t, int64_t)) {
     @autoreleasepool {
@@ -315,6 +320,7 @@ void afterglow_audio_tags(const char *path, void (*receive)(const char *, const 
             if (!albumArtist.length) albumArtist = info[@"album_artist"];
         }
         TrackNumbers numbers = trackNumbers(asset, file, filename);
+        title = shortTag(title); artist = shortTag(artist); album = shortTag(album); albumArtist = shortTag(albumArtist);
         receive(title.UTF8String ?: "", artist.UTF8String ?: "", album.UTF8String ?: "", albumArtist.UTF8String ?: "",
                 numbers.track, numbers.disc);
     }

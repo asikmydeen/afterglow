@@ -115,11 +115,17 @@ fn migrate(db: Ptr, name: str, script: str) -> Result<(),String> {
     execute(db, script)
 }
 
+// Tags had no limit before. One of many megabytes keeps the lists of the library from being read, and so Afterglow from starting.
+const SHORTEN_TAGS: str = "UPDATE albums SET title=substr(title,1,1024), artist=substr(artist,1,1024) WHERE length(title)>1024 OR length(artist)>1024;
+UPDATE tracks SET title=substr(title,1,1024), artist=substr(artist,1,1024) WHERE length(title)>1024 OR length(artist)>1024;
+INSERT INTO library_migrations(name) VALUES('shorten_tags_v1');";
+
 /// Called under the same SQLite write transaction as the schema setup.
 /// An interrupted migration leaves the rows, columns and markers as they were.
 fn migrate_library(db: Ptr) -> Result<(),String> {
     migrate(db, "retire_factory_samples_v1", RETIRE_SAMPLES)?;
     migrate(db, "number_tracks_v1", NUMBER_TRACKS)?;
+    migrate(db, "shorten_tags_v1", SHORTEN_TAGS)?;
     commit(db)
 }
 
@@ -822,7 +828,7 @@ fn test_number_migration_keeps_an_existing_library() {
         assert(mine.len() == 2 && mine[0].id == 9 && mine[1].id == 4, "the playlist keeps its members and their order");
         assert(folder_album(db, "/Music/Folder", "Folder", "Local files").unwrap() == 5, "the folder keeps its album");
         assert(unread_tracks(db, 0, 10).unwrap().len() == 3, "every earlier import awaits a rescan");
-        assert(count_rows(db, "SELECT count(*) FROM library_migrations") == 2, "each migration ran once");
+        assert(count_rows(db, "SELECT count(*) FROM library_migrations") == 3, "each migration ran once");
         close(db);
     }
     let db = open(path).unwrap();
@@ -834,6 +840,18 @@ fn test_number_migration_keeps_an_existing_library() {
     assert(songs[0].id == 7 && songs[0].number == 1 && songs[1].id == 4 && unread_tracks(again, 0, 10).unwrap()[0].id == 9, "numbers survive a reopen");
     close(again);
     assert(remove_migration_file(path), "remove upgrade fixture");
+}
+
+fn test_oversized_tags_are_shortened_once() {
+    let path = migration_test_file();
+    let old = unnumbered_library(path);
+    execute(old, "UPDATE albums SET title=printf('%.*c',3000000,'x') WHERE id=3; UPDATE tracks SET title=printf('%.*c',3000000,'y') WHERE id=4;").unwrap();
+    close(old);
+    let db = open(path).unwrap();
+    assert(albums(db).unwrap()[0].title.len() == 1024 && albums(db).unwrap()[1].title == "Folder", "only what is too long changes");
+    for t in tracks(db, "album", 3).unwrap() { assert(t.title.len() <= 1024 && t.title != "", "tracks too"); }
+    close(db);
+    assert(remove_migration_file(path), "remove fixture");
 }
 
 fn test_number_migration_rolls_back_and_retries() {
