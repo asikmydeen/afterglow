@@ -19,7 +19,7 @@ fn view(title: str, artist: str, cover: str, art: i64, state: str, playing: bool
             5 => "ag-stage ag-violet",
             _ => "ag-stage ag-neon",
         }) {
-            column(class = "ag-info") {
+            column(class = if lyrics { "ag-info ag-info-lyrics" } else { "ag-info" }) {
                 row(class = "ag-status-line") {
                     column(class = if playing { "ag-lamp ag-lit" } else { "ag-lamp" }) {}
                     text(state, class = "ag-status")

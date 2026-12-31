@@ -1,3 +1,7 @@
+@font-face { font-family: "Inter"; src: url("fonts/Inter.ttf"); font-weight: 100 900 }
+@font-face { font-family: "Bricolage Grotesque"; src: url("fonts/BricolageGrotesque.ttf"); font-weight: 200 800 }
+@font-face { font-family: "IBM Plex Mono"; src: url("fonts/IBMPlexMono-Regular.ttf"); font-weight: 400 }
+@font-face { font-family: "IBM Plex Mono"; src: url("fonts/IBMPlexMono-SemiBold.ttf"); font-weight: 600 }
 .studio { height: 100%; background: #191820; color: #f6f1f4; font-family: Inter, system-ui; font-size: 14px }
 .masthead { height: 62px; flex-shrink: 0; padding: 0 24px; align-items: center; gap: 10px; background: #191820; border-bottom: 1px solid #36313d }
 .brand { align-items: center; gap: 10px }

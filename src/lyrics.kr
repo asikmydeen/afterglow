@@ -7,8 +7,8 @@ use std::vec::Vec;
 
 /// How long the network is left alone after it had no words for a song.
 const WEEK: i64 = 7 * 86400000;
-/// Lines shown at once, with the one being sung in the middle.
-const SHOWN: i64 = 3;
+/// Lines above and below the one being sung.
+const SHOWN: i64 = 2;
 
 /// A line of words in time with the music, and when it is sung, in milliseconds.
 struct Line { at: i64, words: String }
@@ -294,9 +294,11 @@ fn scene(words: &Words, elapsed: i64) -> Ui<Msg> {
                 column(class = "ag-lyric-lines") {
                     for i in window {
                         if i >= 0 && i < words.synced.len() {
-                            text(words.synced[i].words, line_clamp = 1,
-                                 class = if i == now { "ag-lyric ag-lyric-now" } else if i == now - 1 || i == now + 1 { "ag-lyric ag-lyric-near" } else { "ag-lyric" })
-                        } else { text("", class = "ag-lyric") }
+                            column(class = "ag-lyric-row") {
+                                text(words.synced[i].words, line_clamp = 2,
+                                     class = if i == now { "ag-lyric ag-lyric-now" } else if i == now - 1 || i == now + 1 { "ag-lyric ag-lyric-near" } else { "ag-lyric" })
+                            }
+                        } else { column(class = "ag-lyric-row") { text("", class = "ag-lyric") } }
                     }
                 }
             } else if words.plain != "" {
@@ -400,13 +402,13 @@ fn test_lyrics_scene_follows_the_playhead() {
     m.stage = player::Stage::Lyrics;
     m.lyrics = Words { track: 1, synced: lines, plain: str_new(), source: str_new(), looking: false };
     let mut w = player::window(m);
-    assert(w.has_text("Ten") && w.has_text("Twenty") && w.has_text("Thirty") && !w.has_text("Forty"), "before the first line, the first ones are in sight");
+    assert(w.has_text("Ten") && w.has_text("Twenty") && !w.has_text("Thirty") && !w.has_text("Forty"), "before the first line, the first ones are in sight");
     w.model.elapsed = 25000;
     w.refresh();
     assert(w.has_text("Ten") && w.has_text("Twenty") && w.has_text("Thirty") && w.has_text("Forty"), "the lines around the one being sung");
     w.model.elapsed = 60000;
     w.refresh();
-    assert(w.has_text("Ten") && w.has_text("Forty"), "after the last line, the last ones stay");
+    assert(!w.has_text("Ten") && w.has_text("Twenty") && w.has_text("Forty"), "after the last line, the last ones stay");
     // A text without times is shown whole, to read at one's own pace.
     w.model.lyrics = Words { track: 1, synced: Vec::new(), plain: str_from("First stanza\n\nSecond stanza"), source: str_from("tags"), looking: false };
     w.refresh();
