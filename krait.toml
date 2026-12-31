@@ -28,7 +28,8 @@ sources = ["macos/playback.m"]
 styles = ["src/app.css", "src/stage.css"]
 
 [dependencies]
-audio = "0.1.0"
+# audio 0.1.1 is not in the registry yet. Once it is: `krait install audio@0.1.1`, and packages/audio can go.
+audio = "packages/audio"
 dsp = "0.1.0"
 media = "0.1.0"
 tunemind = "packages/tunemind"

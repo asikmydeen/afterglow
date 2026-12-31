@@ -55,7 +55,7 @@ fn exercise_playback(e: &client::Endpoint, songs: &Vec<catalog::Track>) -> Resul
         if w.model.duration < 650 || w.model.duration > 1500 { return Result::Err(format("Incorrect length of {}", [songs[i].path.clone()])); }
         w.click("Pause");
         deck::seek(&mut w.model, 500);
-        assert(!w.model.playing && w.model.elapsed == 500 && deck::place(&mut w.model) == 500, "seek while paused");
+        assert(!w.model.playing && w.model.elapsed == 500 && w.model.deck.player.position() == 500, "seek while paused");
         w.click("Play");
         assert(w.model.playing && w.model.elapsed >= 500, format("{} goes on from {}", [songs[i].path.clone(), int_to_str(w.model.elapsed)]));
     }
