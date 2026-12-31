@@ -30,7 +30,7 @@ Or say what you want to hear: “calm music for reading”, “90s rock, no meta
 
 **Turntable** (⌘1) shows the active album sleeve and spinning record in perspective. **Spectrum** (⌘2) displays twelve frequency bands measured from the current recording. The levels follow the playhead even with the output muted. The system’s Reduce Motion preference makes the visualizer static. **Lyrics** (⌘3) shows the words of the song with the line being sung in the middle. The words come from a `.lrc` file beside the recording, from the file itself, or from [LRCLIB](https://lrclib.net), which is asked once per song and keeps no record. Words with times follow the playhead; others are shown to read at your own pace. **Look Up Lyrics Online** in the Playback menu turns the network off, and Afterglow remembers that.
 
-When more than one device can play, a menu at the lower right names the one that does, as AirPods or a HomePod, and sends the sound to another. The track goes on where it was, the choice is remembered, and a device that goes away gives the sound back to the one of the system.
+When more than one device can play, a menu at the lower right names the one that does and sends the sound to another, as AirPods once they are connected. The track goes on where it was, the choice is remembered, and a device that goes away gives the sound back to the one of the system. AirPlay receivers, as a HomePod or an Apple TV, are chosen by the system: **AirPlay or Another Output…** in the Playback menu opens its Sound settings, and Afterglow follows.
 
 Tracks follow each other without a gap. Drag the position slider to seek, or use the ±10 s buttons. A recording that cannot be played is named above the player and left out.
 

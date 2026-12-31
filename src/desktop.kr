@@ -7,6 +7,7 @@ extern fn access(path: CStr, mode: i32) -> i32;
 extern fn realpath(path: CStr, destination: Ptr) -> Ptr;
 extern fn free(pointer: Ptr);
 extern fn arc4random() -> u32;
+extern fn afterglow_open_sound_settings();
 
 fn absolute(path: str) -> Result<String, String> {
     let resolved = realpath(cstr_from(path), null_ptr());
@@ -25,6 +26,9 @@ fn database_path() -> Result<String, String> {
     }
     Result::Ok(std::path::join(directory, "Library.sqlite3"))
 }
+
+/// Where AirPlay receivers are chosen, as the system alone routes to them.
+fn sound_settings() { afterglow_open_sound_settings(); }
 
 fn token() -> String {
     let mut s = str_from("");

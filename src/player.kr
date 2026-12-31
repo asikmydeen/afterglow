@@ -37,7 +37,7 @@ enum Msg {
     Sound(audio::Event), Decoded(i64, Result<String, String>), Pressed(media::Command),
     NewPlaylist, AddTo(i64), Name(String), Destination(i64), Commit, Dismiss, Remove(i64), ConfirmRemove(i64), Nothing,
     StageMode(Stage), CycleRepeat, ShowQueue, Shuffle, Query(String), Indexed(Result<smart::Snapshot, String>), MakeMix, AskModel(i64), Thought(String), AnotherMix, SaveMix, OpenMix(String), Measured(i64, String, String),
-    Lyrics(i64, Result<lyrics::Record, String>), OnlineLyrics, Output(String), Outputs,
+    Lyrics(i64, Result<lyrics::Record, String>), OnlineLyrics, Output(String), Outputs, SoundSettings,
     ChooseCover, PickedCover(i64, Maybe<String>), RenamePlaylist, DeletePlaylist, ConfirmDelete(i64),
     ImportReady(Result<ImportPage, String>), ClearNotice, BrowseArtist(String), Refresh, Rescanned(Result<client::Rescan, String>),
     PlayNext(Track), Enqueue(Track), Dequeue(i64), MoveInQueue(i64, i64), ClearQueue,
@@ -371,6 +371,7 @@ fn handle(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
             deck::devices(m);
         }
         Msg::Outputs => { deck::devices(m); }
+        Msg::SoundSettings => { desktop::sound_settings(); }
         Msg::CycleRepeat => {
             m.repeat = match m.repeat { Repeat::Off => Repeat::All, Repeat::All => Repeat::One, Repeat::One => Repeat::Off };
             deck::arm(m, inbox);
@@ -657,6 +658,8 @@ fn view(m: &Model) -> Ui<Msg> {
             item(if m.volume == 0 { "Unmute" } else { "Mute" }, shortcut = "cmd+shift+m", on_click = Msg::Mute)
             separator()
             item("Look Up Lyrics Online", checked = m.online, on_click = Msg::OnlineLyrics)
+            separator()
+            item("AirPlay or Another Output…", on_click = Msg::SoundSettings)
         }
         menu("View") {
             item("Turntable", shortcut = "cmd+1", checked = shown(m, Stage::Turntable), on_click = Msg::StageMode(Stage::Turntable))

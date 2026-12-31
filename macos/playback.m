@@ -1,3 +1,4 @@
+#import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioFile.h>
 #import <ImageIO/ImageIO.h>
@@ -380,6 +381,15 @@ int64_t afterglow_lyrics(const char *path, void (*receive)(const char *)) {
         }
         receive(words.UTF8String ?: "");
         return 0;
+    }
+}
+
+// Opens the Sound pane of System Settings. AirPlay receivers, as a HomePod or an Apple TV, are chosen there or in Control
+// Center: macOS lets only the system route to them, and every program follows.
+void afterglow_open_sound_settings(void) {
+    @autoreleasepool {
+        NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.Sound-Settings.extension"];
+        if (url) [NSWorkspace.sharedWorkspace openURL:url];
     }
 }
 
