@@ -15,10 +15,14 @@ fn pick(index: &Index, plan: &Plan, count: i64, seed: i64, now: i64) -> Vec<i64>
     let example = Example::of(index, text::fold(plan.like));
     let wanted = plan.genres.map(|g: &String| -> String { text::fold(g) });
     let avoid = plan.avoid.map(|g: &String| -> String { text::fold(g) });
+    let without = plan.without.map(|a: &String| -> String { text::fold(a) });
     let mut kinds: Map<String, i64> = Map::new(); // how well each genre fits, worked out once: -1 is excluded
     let mut best = 0;
     for i in 0..n {
         if by != "" && index.artists[i] != by && !text::has(index.artists[i], by) { continue; }
+        let mut is_out = false;
+        for a in &without { if text::has(index.artists[i], a) { is_out = true; } }
+        if is_out { continue; }
         let year = buffer_get(index.years, i);
         if (plan.from > 0 || plan.to > 0) && (year == 0 || year < plan.from || plan.to > 0 && year > plan.to) { continue; }
         let genre = index.genres[i];

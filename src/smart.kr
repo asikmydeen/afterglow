@@ -32,12 +32,13 @@ struct Mind {
     plan: Plan, is_mix: bool, seed: i64, // what `m.results` came from
     cards: Vec<Card>,
     silent: Vec<Track>, running: i64, measured: i64, total: i64, fresh: i64,
+    tried: Map<String, bool>, // each file once in a run, whatever became of it
 }
 
 fn open() -> Mind {
     let none: Vec<Song> = Vec::new();
     Mind { index: Index::new(&none), tracks: Vec::new(), is_ready: false, is_loading: false, again: false, model: tunemind::ai::open(""), is_thinking: false,
-        plan: tunemind::request::nothing(), is_mix: false, seed: clock_ms() / DAY, cards: Vec::new(), silent: Vec::new(), running: 0, measured: 0, total: 0, fresh: 0 }
+        plan: tunemind::request::nothing(), is_mix: false, seed: clock_ms() / DAY, cards: Vec::new(), silent: Vec::new(), running: 0, measured: 0, total: 0, fresh: 0, tried: Map::new() }
 }
 
 /// Reads the library again, after each change of it.
@@ -74,13 +75,15 @@ fn indexed(m: &mut Model, result: Result<Snapshot, String>, inbox: &Inbox<Msg>) 
         Result::Ok(s) => {
             m.mind.index = s.index;
             m.mind.tracks = s.tracks;
-            m.mind.silent = s.silent;
-            m.mind.measured = 0;
-            m.mind.total = m.mind.silent.len();
+            let mut silent: Vec<Track> = Vec::new();
+            for t in s.silent { if !m.mind.tried.contains(try_of(&t)) { silent.push(t); } }
+            m.mind.silent = silent;
+            if m.mind.running == 0 { m.mind.measured = 0; }
+            m.mind.total = m.mind.measured + m.mind.running + m.mind.silent.len();
             m.mind.is_ready = true;
             deal(m);
             if m.query != "" && !m.mind.is_mix { find(m, inbox); }
-            if m.library.kind == "mix" && m.library.tracks.is_empty() { let i = max(m.library.id - 1, 0); open_card(m, i); }
+            if m.library.kind == "mix" { let name = m.library.artist.clone(); open_card(m, name); }
             listen(m, inbox);
         }
     }
@@ -131,6 +134,8 @@ fn make(m: &mut Model, wait: i64, inbox: &Inbox<Msg>) {
         let id = m.search_id;
         inbox.send_later(async { sleep_ms(wait); Msg::AskModel(id) });
     } else if fits.is_empty() { return; }
+    // What was found as a text stays until there is something else to show.
+    if fits.is_empty() && !m.results.is_empty() { return; }
     m.mind.is_mix = true;
     m.results = fits;
 }
@@ -148,37 +153,61 @@ fn thought(m: &mut Model, line: str) {
     // Without an answer the songs that the rules found stay.
     if let Result::Ok(feeling) = reply.1 {
         let plan = tunemind::request::improve(&m.mind.plan, &feeling);
-        m.results = picked(m, &plan);
+        let fits = picked(m, &plan);
+        if fits.is_empty() && !m.results.is_empty() { return; }
+        m.results = fits;
+        m.mind.is_mix = true;
         m.mind.plan = plan;
     }
 }
 
-fn open_card(m: &mut Model, i: i64) {
+/// The place of a card. Its name is what stays when the library changes, as other cards come and go.
+fn card_of(m: &Model, name: str) -> i64 {
+    for i in 0..m.mind.cards.len() { if m.mind.cards[i].name == name { return i; } }
+    -1
+}
+
+/// The mix with this name, or the first one.
+fn open_card(m: &mut Model, name: String) {
     m.library.kind = str_from("mix");
-    m.library.id = i + 1;
+    m.library.id = 0;
     m.library.artist = str_new();
     m.library.tracks = Vec::new();
-    if i < m.mind.cards.len() {
-        let tracks = queue::copy(&m.mind.cards[i].tracks);
-        let plan = m.mind.cards[i].plan.clone();
-        m.library.tracks = tracks;
-        m.mind.plan = plan;
+    if m.mind.cards.is_empty() { return; }
+    let i = max(card_of(m, name), 0);
+    let tracks = queue::copy(&m.mind.cards[i].tracks);
+    m.library.artist = m.mind.cards[i].name.clone();
+    m.library.tracks = tracks;
+}
+
+/// What the songs in view were picked by.
+fn plan_in_view(m: &Model) -> Plan {
+    if m.query == "" && m.library.kind == "mix" { let i = card_of(m, m.library.artist); if i >= 0 { return m.mind.cards[i].plan.clone(); } }
+    m.mind.plan.clone()
+}
+
+/// Songs that left the library leave the mixes at once. The new index comes a moment later.
+fn forget(m: &mut Model, track: i64, album: i64) {
+    for i in 0..m.mind.cards.len() {
+        let kept = m.mind.cards[i].tracks.filter(|t: &Track| -> bool { t.id != track && t.album != album });
+        m.mind.cards[i].tracks = kept;
     }
 }
 
 /// The newest songs are always the same ones.
-fn has_others(m: &Model) -> bool { match m.mind.plan.order { tunemind::request::Order::Newest | tunemind::request::Order::MostPlayed => false, _ => true } }
+fn has_others(m: &Model) -> bool { match plan_in_view(m).order { tunemind::request::Order::Newest | tunemind::request::Order::MostPlayed => false, _ => true } }
 
 /// Other songs for the same request.
 fn again(m: &mut Model) {
     m.mind.seed += 1;
-    let plan = m.mind.plan.clone();
+    let plan = plan_in_view(m);
     let tracks = picked(m, &plan);
-    if m.query != "" { m.results = tracks; } else if m.library.kind == "mix" {
-        let i = m.library.id - 1;
-        if i < m.mind.cards.len() { m.mind.cards[i].tracks = queue::copy(&tracks); }
-        m.library.tracks = tracks;
-    }
+    if m.query != "" { m.results = tracks; return; }
+    let name = m.library.artist.clone();
+    let i = card_of(m, name);
+    if m.library.kind != "mix" || i < 0 { return; }
+    m.mind.cards[i].tracks = queue::copy(&tracks);
+    m.library.tracks = tracks;
 }
 
 /// Measures songs in the background, a few at a time, until all are known.
@@ -186,6 +215,7 @@ fn listen(m: &mut Model, inbox: &Inbox<Msg>) {
     while m.mind.running < WORKERS && !m.mind.silent.is_empty() {
         let t = m.mind.silent.pop();
         m.mind.running += 1;
+        m.mind.tried.insert(try_of(&t), true);
         let id = t.id;
         let path = t.path.clone();
         inbox.send_later({
@@ -196,11 +226,24 @@ fn listen(m: &mut Model, inbox: &Inbox<Msg>) {
     }
 }
 
+/// SQLite can give the number of a removed track to another one.
+fn try_of(t: &Track) -> String { f"{t.id} {t.path}" }
+
 /// Empty when the file is not there now, and so is tried again another time.
 fn features(path: str) -> String {
     pthread_set_qos_class_self_np(UTILITY, 0);
     if !is_file(path) { return str_new(); }
-    match tunemind::sound::measure(path) { Result::Ok(s) => tunemind::sound::encode(&s), Result::Err(_) => tunemind::sound::unmeasurable() }
+    if !sound::needs_decoder(path) {
+        if let Result::Ok(s) = tunemind::sound::measure(path) { return tunemind::sound::encode(&s); }
+        if !sound::has_decoder(path) { return tunemind::sound::unmeasurable(); }
+    }
+    // FFmpeg can be installed later.
+    if !sound::has_ffmpeg() { return str_new(); }
+    let result = match sound::decode_start(path) {
+        Result::Ok(copy) => { let r = tunemind::sound::measure(copy); sound::remove_decoded(copy); r }
+        Result::Err(why) => Result::Err(why),
+    };
+    match result { Result::Ok(s) => tunemind::sound::encode(&s), Result::Err(_) => tunemind::sound::unmeasurable() }
 }
 
 fn heard(m: &mut Model, id: i64, path: String, features: String, inbox: &Inbox<Msg>) {
@@ -270,6 +313,7 @@ fn test_search_and_mixes_in_the_window() {
     assert(!w.model.mind.is_mix && w.model.results.len() == 5, "a genre is found as a text");
     w.click("Make a mix");
     assert(w.model.mind.is_mix, "and can be a request");
+    w.press("Search library", std::ui::key(std::ui::KeyCode::Enter));
     w.type_into("Search library", "xqzzk");
     assert(w.has_text("No matching tracks"), "nothing there");
     w.click("Clear search");
@@ -277,6 +321,18 @@ fn test_search_and_mixes_in_the_window() {
     assert(w.has_text("The 90s") && !w.has_text("Most played"), "only mixes that this library is enough for");
     w.click("Open The 90s");
     assert(w.model.library.kind == "mix" && w.model.library.tracks.len() == 7, int_to_str(w.model.library.tracks.len()));
+    w.type_into("Search library", "folk");
+    w.click("Clear search");
+    w.click("Other songs");
+    assert(w.has_text("The 90s") && w.model.library.tracks.len() == 7, "a card has its own plan, whatever was searched for since");
+    let gone = w.model.library.tracks[0].id;
+    forget(&mut w.model, gone, 0);
+    let first = w.model.mind.cards.remove(0);
+    w.model.mind.cards.push(first);
+    let name = w.model.library.artist.clone();
+    open_card(&mut w.model, name);
+    w.refresh();
+    assert(w.has_text("The 90s") && w.model.library.tracks.len() == 6, "its name stays when other cards move, and a removed song is out");
 }
 
 fn test_the_answer_of_the_model() {
@@ -294,4 +350,14 @@ fn test_the_answer_of_the_model() {
     w.model.mind.is_thinking = true;
     player::update(&mut w.model, Msg::Thought(f"{id}\terror\tbusy"), &inbox);
     assert(!w.model.results.is_empty() && !w.model.mind.is_thinking, "without an answer the songs stay");
+}
+
+fn test_measuring_formats_that_need_ffmpeg() {
+    if !sound::has_ffmpeg() { return; }
+    for name in ["08.wma", "09.wv", "10.ape", "07.opus"] {
+        let text = features(desktop::absolute(f"tests/formats/extended/{name}").unwrap());
+        assert(tunemind::sound::decode(text).is_yes(), f"{name}: {text}");
+    }
+    assert(features("/nowhere.mp3") == "", "tried again when it is there");
+    assert(features(desktop::absolute("README.md").unwrap()) == tunemind::sound::unmeasurable(), "never again");
 }

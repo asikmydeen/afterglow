@@ -80,7 +80,7 @@ fn test_import_and_play_audio_formats() {
     let result = with_database(":memory:", |e: &client::Endpoint| -> Result<(),String> {
         exercise_codec_set(e, "tests/formats/native", &["01.mp3", "02.m4a", "03.m4a", "04.aac", "05.flac"],
             &["MP3", "AAC", "ALAC", "ADTS", "FLAC"], cache)?;
-        if sound::codec_test_tools_present() {
+        if sound::has_ffmpeg() {
             exercise_codec_set(e, "tests/formats/extended", &["06.ogg", "07.opus", "08.wma", "09.wv", "10.ape"],
                 &["Vorbis", "Opus", "WMA", "WavPack", "APE"], cache)?;
         }

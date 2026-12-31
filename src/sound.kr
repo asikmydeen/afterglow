@@ -18,6 +18,8 @@ extern fn afterglow_audio_tags(path: CStr, receive: fn(Ptr, Ptr, Ptr, Ptr, Ptr, 
 extern fn afterglow_file_stamp(path: CStr, stamp: Ptr) -> bool;
 extern fn afterglow_audio_cover(path: CStr, embedded: bool, directory: CStr, receive: fn(Ptr, Ptr));
 extern fn afterglow_decode(path: CStr, ticket: i64, receive: fn(Ptr, Ptr));
+extern fn afterglow_decode_start(path: CStr, receive: fn(Ptr, Ptr));
+extern fn afterglow_decode_stop();
 extern fn afterglow_decode_keep(now: i64, next: i64);
 extern fn afterglow_decode_remove(file: CStr);
 
@@ -132,6 +134,22 @@ fn decode(path: str, ticket: i64) -> Result<String, String> {
     if error != "" { return Result::Err(error); }
     Result::Ok(file)
 }
+/// A copy of the first minutes, to measure it. It only stops with the program.
+fn decode_start(path: str) -> Result<String, String> {
+    let mut file = str_new();
+    let mut error = str_new();
+    {
+        let out = &mut file;
+        let why = &mut error;
+        afterglow_decode_start(cstr_from(path), |made: Ptr, message: Ptr| {
+            out = str_from(ptr_read_str(made));
+            why = str_from(ptr_read_str(message));
+        });
+    }
+    if error != "" { return Result::Err(error); }
+    Result::Ok(file)
+}
+fn stop_decoding() { afterglow_decode_stop(); }
 fn keep_decoding(now: i64, next: i64) { afterglow_decode_keep(now, next); }
 fn remove_decoded(file: str) { afterglow_decode_remove(cstr_from(file)); }
 
@@ -180,7 +198,7 @@ fn test_audio_tags_read_track_and_disc_numbers() {
     }
     let info = tags("tests/formats/numbered/info.wav");
     assert(info.track == 7 && info.disc == 0, "RIFF INFO has a track number and no disc");
-    if codec_test_tools_present() {
+    if has_ffmpeg() {
         for name in ["asf.wma", "pack.wv", "apev2.ape"] {
             let found = tags(desktop::absolute(std::path::join("tests/formats/numbered", name)).unwrap());
             assert(found.track == 7 && found.disc == 2, format("ffprobe reads the numbers in {}", [str_from(name)]));
@@ -198,7 +216,7 @@ fn outcome(path: str) -> str {
 
 fn test_tags_read_genre_year_and_compilation() {
     let mut names = "id3.mp3 id3v24.mp3 itunes.m4a predefined.m4a vorbis.flac comments.ogg info.wav".split(" ");
-    if codec_test_tools_present() { for name in "asf.wma pack.wv apev2.ape".split(" ") { names.push(name); } }
+    if has_ffmpeg() { for name in "asf.wma pack.wv apev2.ape".split(" ") { names.push(name); } }
     for name in names {
         let found = tags(desktop::absolute(std::path::join("tests/formats/described", name)).unwrap());
         assert(found.title == "Described" && found.artist == "Soloist feat. Guest" && found.album == "Sampler" && found.album_artist == "", format("names in {}", [name.clone()]));
@@ -222,7 +240,7 @@ fn test_stamps_follow_the_file() {
     assert(second.size == 3 && second.modified > first.modified, "the time tells");
 }
 
-fn codec_test_tools_present() -> bool {
+fn has_ffmpeg() -> bool {
     let mut paths = str_from("/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:");
     str_push(paths, env("PATH"));
     let mut encoder = false;

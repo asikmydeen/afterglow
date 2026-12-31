@@ -11,19 +11,19 @@ enum Order { Fitting, Newest, MostPlayed, LeastPlayed, Forgotten }
 /// `like` is an artist whose music is the example, `by` one whose music it has to be. Years are 0 when nobody asked.
 struct Plan {
     title: String, energy: Level, tempo: Level, tone: Level,
-    genres: Vec<String>, avoid: Vec<String>, by: String, like: String,
+    genres: Vec<String>, avoid: Vec<String>, by: String, like: String, without: Vec<String>, // artists
     from: i64, to: i64, order: Order,
 }
 
 fn nothing() -> Plan {
     Plan { title: str_new(), energy: Level::Any, tempo: Level::Any, tone: Level::Any, genres: Vec::new(), avoid: Vec::new(),
-        by: str_new(), like: str_new(), from: 0, to: 0, order: Order::Fitting }
+        by: str_new(), like: str_new(), without: Vec::new(), from: 0, to: 0, order: Order::Fitting }
 }
 
 impl Plan {
     fn is_empty(&self) -> bool {
         is_any(&self.energy) && is_any(&self.tempo) && is_any(&self.tone) && self.genres.is_empty() && self.avoid.is_empty() &&
-            self.by == "" && self.like == "" && self.from == 0 && self.to == 0 && if let Order::Fitting = self.order { true } else { false }
+            self.by == "" && self.like == "" && self.without.is_empty() && self.from == 0 && self.to == 0 && if let Order::Fitting = self.order { true } else { false }
     }
 }
 
@@ -76,12 +76,19 @@ fn understand(text: str, index: &Index) -> Plan {
     for name in &index.names {
         let f = text::fold(name);
         if f.len() < 3 || !rest.contains(f" {f} ") { continue; }
+        let mut is_out = false;
+        for no in "nothing,no,not,without,except,excluding,avoid,never".split(",") {
+            for link in ["", "by ", "from ", "like ", "anything by ", "any "] {
+                if rest.contains(f" {no} {link}{f} ") { is_out = true; rest = rest.replace(f" {no} {link}{f} or ", f" {no} ").replace(f" {no} {link}{f} ", " "); }
+            }
+        }
+        if is_out { p.without.push(name.clone()); continue; }
+        if p.by != "" || p.like != "" { continue; }
         let is_like = rest.contains(f" like {f} ") || rest.contains(f" similar to {f} ") || rest.contains(f" as {f} ");
         // A name that is also a usual word, such as "Rain" or "Love", needs "by" or "like" before it.
         if !is_like && !rest.contains(f" by {f} ") && !rest.contains(f" from {f} ") && is_usual(f) { continue; }
         if is_like { p.like = name.clone(); } else { p.by = name.clone(); }
         rest = rest.replace(f" {f} ", " ");
-        break;
     }
     years(&mut p, rest);
     let words = text::words(rest);
@@ -201,7 +208,7 @@ struct Feeling { title: String, energy: Level, tempo: Level, tone: Level, genres
 
 fn improve(plan: &Plan, f: &Feeling) -> Plan {
     let mut p = Plan { title: if is_name(f.title, plan.title) { f.title.clone() } else { plan.title.clone() }, energy: better(&f.energy, &plan.energy), tempo: better(&f.tempo, &plan.tempo),
-        tone: better(&f.tone, &plan.tone), genres: plan.genres.slice(0, plan.genres.len()), avoid: plan.avoid.slice(0, plan.avoid.len()), by: plan.by.clone(), like: plan.like.clone(),
+        tone: better(&f.tone, &plan.tone), genres: plan.genres.slice(0, plan.genres.len()), avoid: plan.avoid.slice(0, plan.avoid.len()), by: plan.by.clone(), like: plan.like.clone(), without: plan.without.slice(0, plan.without.len()),
         from: plan.from, to: plan.to, order: plan.order };
     // An artist says more about what is wanted than a guess at the genre.
     if p.genres.is_empty() && p.by == "" && p.like == "" { for g in &f.genres { if !p.avoid.contains(g) { add(&mut p.genres, g.clone()); } } }

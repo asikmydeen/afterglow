@@ -20,14 +20,14 @@ struct Deck {
     ended: bool, wanted: bool, // the current track is over; the user wants sound
     aim: i64, aimed: i64, // where the last seek went, or -1, and when
     failed: Vec<i64>, copies: Vec<Copy>, tickets: i64,
-    is_counted: bool, // this playing is in the history
+    is_counted: bool, listened: i64, last: i64, // whether this playing is in the history, how long it was heard, and up to where
 }
 
 /// Without a sound system the library can still be used, and playing says what is wrong.
 fn open() -> Deck {
     let output = match audio::Player::new() { Result::Ok(p) => p, Result::Err(_) => audio::Player::to_file("", 48000).unwrap() };
     Deck { player: output, analyzer: dsp::Spectrum::new(WINDOW), system: media::nothing(), now: 0, next: 0, handed: Vec::new(),
-        ended: false, wanted: false, aim: -1, aimed: 0, failed: Vec::new(), copies: Vec::new(), tickets: 0, is_counted: false }
+        ended: false, wanted: false, aim: -1, aimed: 0, failed: Vec::new(), copies: Vec::new(), tickets: 0, is_counted: false, listened: 0, last: 0 }
 }
 
 fn connect(m: &Model, inbox: &Inbox<Msg>) {
@@ -124,6 +124,8 @@ fn start(m: &mut Model, index: i64, from: i64, inbox: &Inbox<Msg>) {
     m.deck.handed = Vec::new();
     tidy(m, -1);
     announce(m);
+    // It goes on where it was left, and was counted then.
+    if from >= min(30000, m.duration / 2) { m.deck.is_counted = true; }
     let path = m.queue[index].path.clone();
     match playable(m, path, -1, inbox) {
         Maybe::Yes(file) => { load(m, file); }
@@ -367,7 +369,11 @@ fn later(m: &Model, inbox: &Inbox<Msg>) {
 
 /// A track was played once half of it, or half a minute, was heard.
 fn count(m: &mut Model, inbox: &Inbox<Msg>) {
-    if m.deck.is_counted || m.elapsed < min(30000, m.duration / 2) { return; }
+    // A jump is not listening.
+    let step = m.elapsed - m.deck.last;
+    m.deck.last = m.elapsed;
+    if step > 0 && step < 2000 { m.deck.listened += step; }
+    if m.deck.is_counted || m.deck.listened < min(30000, m.duration / 2) { return; }
     m.deck.is_counted = true;
     let id = m.queue[m.at].id;
     let endpoint = m.endpoint.clone();
@@ -415,6 +421,8 @@ fn keys(m: &Model) {
 /// Tells the system about the current track. A cover that cannot be shown is left out.
 fn announce(m: &mut Model) {
     m.deck.is_counted = false;
+    m.deck.listened = 0;
+    m.deck.last = m.elapsed;
     let track = m.queue[m.at].clone();
     let mut album = str_new();
     let mut cover = track.cover.clone();
@@ -445,6 +453,8 @@ fn previous(m: &mut Model, inbox: &Inbox<Msg>) {
 /// Before the program ends: a decoder looks every 20 ms whether it is still wanted.
 fn stop_decoding(m: &Model) {
     sound::keep_decoding(0, 0);
+    sound::stop_decoding();
+    if m.mind.running > 0 { sleep_ms(80); return; }
     for c in &m.deck.copies { if c.file == "" { sleep_ms(80); return; } }
 }
 

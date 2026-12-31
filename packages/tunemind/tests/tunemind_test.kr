@@ -63,6 +63,10 @@ fn test_requests() {
     assert(tunemind::request::understand("after 2005", &x).from == 2006 && tunemind::request::understand("from 1976 to 1978", &x).to == 1978, "more limits");
     let r = tunemind::request::understand("focus while coding, nothing with rapping", &x);
     assert(r.avoid.join(",") == "Hip Hop" && r.genres.is_empty() && r.from == 0, "no year that nobody asked for");
+    let q = tunemind::request::understand("rock but not Queen, and nothing by AC/DC or metal", &x);
+    assert(q.by == "" && q.without.contains("Queen") && q.genres.len() == 2, "an artist that is not wanted");
+    assert(tunemind::request::understand("anything except metallica", &x).without.join(",") == "Metallica", "the same with except");
+    assert(!mix(&x, "rock without queen").contains("10") && mix(&x, "rock without queen") == "2", "and it stays out");
     assert(tunemind::request::understand("xyzzy", &x).is_empty(), "nothing understood");
 }
 

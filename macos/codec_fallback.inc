@@ -164,7 +164,8 @@ static NSDictionary *codecTags(NSDictionary *info) {
     return result;
 }
 
-static NSString *decodedFile(NSString *original, NSString *scratch, BOOL (^cancelled)(void), NSError **error) {
+// `seconds` is how much of it, or 0 for all.
+static NSString *decodedFile(NSString *original, NSString *scratch, int seconds, BOOL (^cancelled)(void), NSError **error) {
     NSArray *input = codecInput(original);
     NSString *bin = codecTool(@"ffmpeg");
     if (!input || !scratch) return nil;
@@ -182,7 +183,9 @@ static NSString *decodedFile(NSString *original, NSString *scratch, BOOL (^cance
         return nil;
     }
     NSArray *args = [input arrayByAddingObjectsFromArray:@[@"-nostdin", @"-map", @"0:a:0", @"-vn", @"-sn", @"-dn",
-        @"-map_metadata", @"-1", @"-c:a", @"pcm_f32le", @"-fs", [NSString stringWithFormat:@"%lld", (long long)limit], @"-f", @"caf", output]];
+        @"-map_metadata", @"-1", @"-c:a", @"pcm_f32le", @"-fs", [NSString stringWithFormat:@"%lld", (long long)limit]]];
+    if (seconds > 0) args = [args arrayByAddingObjectsFromArray:@[@"-t", [NSString stringWithFormat:@"%d", seconds]]];
+    args = [args arrayByAddingObjectsFromArray:@[@"-f", @"caf", output]];
     if (!runCodec(bin, args, nil, 1800, cancelled, error)) return nil;
     if ((int64_t)[[files attributesOfItemAtPath:output error:NULL] fileSize] > limit - (8 << 20)) {
         if (error) *error = codecError(@"This file is too long to decode with the free disk space.");

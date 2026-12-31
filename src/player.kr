@@ -29,7 +29,7 @@ enum Msg {
     Choose(i64), Toggle, Skip(i64), Seek(i64), SeekTo(i64), Scrub(i64), Volume(i64), SetVolume(i64), Mute, Tick(i64),
     Sound(audio::Event), Decoded(i64, Result<String, String>), Pressed(media::Command),
     NewPlaylist, AddTo(i64), Name(String), Destination(i64), Commit, Dismiss, Remove(i64), ConfirmRemove(i64), Nothing,
-    StageMode(bool), CycleRepeat, ShowQueue, Shuffle, Query(String), Indexed(Result<smart::Snapshot, String>), MakeMix, AskModel(i64), Thought(String), AnotherMix, SaveMix, OpenMix(i64), Measured(i64, String, String),
+    StageMode(bool), CycleRepeat, ShowQueue, Shuffle, Query(String), Indexed(Result<smart::Snapshot, String>), MakeMix, AskModel(i64), Thought(String), AnotherMix, SaveMix, OpenMix(String), Measured(i64, String, String),
     ChooseCover, PickedCover(i64, Maybe<String>), RenamePlaylist, DeletePlaylist, ConfirmDelete(i64),
     ImportReady(Result<ImportPage, String>), ClearNotice, BrowseArtist(String), Refresh, Rescanned(Result<client::Rescan, String>),
     PlayNext(Track), Enqueue(Track), Dequeue(i64), MoveInQueue(i64, i64), ClearQueue,
@@ -69,7 +69,9 @@ fn shelf_page(endpoint: &Endpoint, kind: str, id: i64, artist: str) -> Result<Li
     let first = if id != 0 { id } else if kind == "album" && albums.len() > 0 { albums[0].id }
                 else if kind == "playlist" && playlists.len() > 0 { playlists[0].id } else { 0 };
     let mut rows: Vec<Track> = Vec::new();
+    // A mix is no collection of the service: `smart::open_card` has its tracks.
     if kind == "song" { rows = client::all_tracks(endpoint)?; }
+    else if kind == "mix" {}
     else if kind == "artist" { if name != "" { rows = client::artist_tracks(endpoint, name)?; } }
     else if first != 0 { rows = client::tracks(endpoint, kind, first)?; }
     Result::Ok(Library { albums: albums, artists: artists, playlists: playlists, tracks: rows,
@@ -153,6 +155,7 @@ fn tracks_in_view(m: &Model) -> Vec<Track> {
 }
 
 fn reset_browse(m: &mut Model) {
+    m.mind.is_thinking = false;
     m.query = str_new();
     m.search_id += 1;
     m.searching = false;
@@ -270,7 +273,7 @@ fn handle(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
             inbox.send_later(async { Msg::Removed(0, id, album_removed_page(&endpoint, id)) });
         }
         Msg::Removed(track, album, result) => {
-            if result.is_ok() { queue::forget(m, |t: &Track| -> bool { t.id == track || t.album == album }, inbox); smart::load(m, inbox); }
+            if result.is_ok() { smart::forget(m, track, album); queue::forget(m, |t: &Track| -> bool { t.id == track || t.album == album }, inbox); smart::load(m, inbox); }
             handle(m, Msg::Ready(result), inbox);
         }
         Msg::Dropped(paths) => { if !m.busy && m.editor == "" { import(m, paths, false, inbox); } }
@@ -306,6 +309,7 @@ fn handle(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
             m.results = Vec::new();
             m.searching = false;
             m.mind.is_mix = false;
+            m.mind.is_thinking = false;
             if m.query.trim() == "" { m.query = str_new(); } else { smart::find(m, inbox); }
         }
         Msg::MakeMix => {
@@ -316,10 +320,10 @@ fn handle(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
         Msg::AskModel(id) => { smart::ask(m, id); }
         Msg::Thought(line) => { smart::thought(m, line); }
         Msg::AnotherMix => { smart::again(m); }
-        Msg::OpenMix(i) => {
+        Msg::OpenMix(name) => {
             if m.busy || m.editor != "" { return; }
             reset_browse(m);
-            smart::open_card(m, i);
+            smart::open_card(m, name);
         }
         Msg::SaveMix => {
             let tracks = tracks_in_view(m);
@@ -379,7 +383,7 @@ fn handle(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
                     reset_browse(m);
                     m.library = library;
                     m.editor = str_from("");
-                    if m.library.kind == "mix" { let i = max(m.library.id - 1, 0); smart::open_card(m, i); }
+                    if m.library.kind == "mix" { let name = m.library.artist.clone(); smart::open_card(m, name); }
                 }
             }
         }
@@ -506,13 +510,12 @@ fn collection_artist(library: &Library) -> String {
 
 /// The name of the mix in view, or of the playlist that it would become.
 fn mix_title(m: &Model) -> String {
-    let i = m.library.id - 1;
-    if m.query == "" && i >= 0 && i < m.mind.cards.len() { return m.mind.cards[i].name.clone(); }
+    if m.query == "" && m.library.kind == "mix" { return if m.library.artist == "" { str_from("Mixes") } else { m.library.artist.clone() }; }
     if m.mind.plan.title != "" { m.mind.plan.title.clone() } else { str_from("Mix") }
 }
 
 fn back(m: &Model) -> Msg {
-    if m.library.kind == "mix" { return Msg::OpenMix(max(m.library.id - 1, 0)); }
+    if m.library.kind == "mix" { return Msg::OpenMix(m.library.artist.clone()); }
     if m.library.kind == "artist" { Msg::BrowseArtist(m.library.artist.clone()) } else { Msg::Browse(m.library.kind.clone(), m.library.id) }
 }
 
@@ -607,7 +610,7 @@ fn view(m: &Model) -> Ui<Msg> {
 fn shelf_tab(m: &Model, name: str, kind: str, blocked: bool) -> Ui<Msg> {
     ui {
         button(label = format("Browse {}", [str_from(name).to_lower()]), class = if m.library.kind == kind { "tab chosen" } else { "tab" },
-               disabled = blocked, on_click = if kind == "artist" { Msg::BrowseArtist(str_new()) } else if kind == "mix" { Msg::OpenMix(0) } else { Msg::Browse(str_from(kind), 0) }) { text(name) }
+               disabled = blocked, on_click = if kind == "artist" { Msg::BrowseArtist(str_new()) } else if kind == "mix" { Msg::OpenMix(str_new()) } else { Msg::Browse(str_from(kind), 0) }) { text(name) }
     }
 }
 
@@ -657,9 +660,9 @@ fn playlist_card(p: &Playlist, is_open: bool, blocked: bool) -> Ui<Msg> {
     }
 }
 
-fn mix_card(c: &smart::Card, i: i64, is_open: bool, blocked: bool) -> Ui<Msg> {
+fn mix_card(c: &smart::Card, is_open: bool, blocked: bool) -> Ui<Msg> {
     ui {
-        button(label = format("Open {}", [c.name.clone()]), disabled = blocked, on_click = Msg::OpenMix(i), class = if is_open { "shelf-card selected-art" } else { "shelf-card" }) {
+        button(label = format("Open {}", [c.name.clone()]), disabled = blocked, on_click = Msg::OpenMix(c.name.clone()), class = if is_open { "shelf-card selected-art" } else { "shelf-card" }) {
             row(class = "shelf-entry") {
                 if c.tracks.is_empty() { row(class = "playlist-tile") { icon("star") } } else { stage::thumbnail(c.tracks[0].cover, palette(c.tracks[0].art, c.tracks[0].album)) }
                 column(class = "shelf-caption") {
@@ -697,7 +700,7 @@ fn shelf(m: &Model, blocked: bool) -> Ui<Msg> {
                 }
             } else if m.library.kind == "mix" {
                 list(label = "Mixes", row_height = 50, class = "shelf-scroll") {
-                    for i in 0..m.mind.cards.len() key m.mind.cards[i].name { mix_card(&m.mind.cards[i], i, here && m.library.id == i + 1, blocked) }
+                    for i in 0..m.mind.cards.len() key m.mind.cards[i].name { mix_card(&m.mind.cards[i], here && m.library.artist == m.mind.cards[i].name, blocked) }
                 }
                 if m.mind.running > 0 { text(format("Listening to your music: {} of {}", [int_to_str(m.mind.measured), int_to_str(m.mind.total)]), class = "muted listening") }
             } else {
@@ -718,7 +721,7 @@ fn track_browser(m: &Model, rows: &Vec<Track>) -> Ui<Msg> {
     let collection = !search && !queue;
     let blocked = m.busy || m.editor != "";
     let is_mix = search && m.mind.is_mix || collection && m.library.kind == "mix";
-    let title = if is_mix { if m.library.id > m.mind.cards.len() && !search { str_from("Mixes") } else { mix_title(m) } } else if search { str_from("Search results") } else if queue { str_from("Play queue") } else { collection_title(&m.library) };
+    let title = if is_mix { mix_title(m) } else if search { str_from("Search results") } else if queue { str_from("Play queue") } else { collection_title(&m.library) };
     ui {
         column(class = "browser") {
             row(class = "collection-bar") {

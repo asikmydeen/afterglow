@@ -598,10 +598,17 @@ fn lead_artist(name: str) -> String {
             while lead.ends_with("(") || lead.ends_with("[") || lead.ends_with(",") { lead = str_from(lead.slice(0, lead.len() - 1).trim()); }
             let guest = name.slice(end, name.len());
             // "Little Feat & Friends" is a band.
-            if lead != "" && guest.trim() != "" && !guest.starts_with(" &") && !same_letters(guest, 0, " and ") { return lead; }
+            // "10 Ft. Ganja Plant" is a band too.
+            let mut is_number = true;
+            for k in 0..lead.len() { if !is_digit(lead.byte(k)) { is_number = false; } }
+            if !is_number && lead != "" && guest.trim() != "" && !guest.starts_with(" &") && !same_letters(guest, 0, " and ") { return lead; }
         }
     }
     str_from(name)
+}
+
+fn test_a_number_is_no_lead_artist() {
+    assert(lead_artist("10 Ft. Ganja Plant") == "10 Ft. Ganja Plant" && lead_artist("Drake ft. Rihanna") == "Drake" && lead_artist("50 Cent feat. Eminem") == "50 Cent", "numbers");
 }
 
 fn is_digit(b: u8) -> bool { b >= b'0' && b <= b'9' }

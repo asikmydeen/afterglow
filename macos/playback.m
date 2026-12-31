@@ -417,7 +417,20 @@ void afterglow_decode(const char *path, int64_t ticket, void (*receive)(const ch
         BOOL (^dropped)(void) = ^BOOL{ return atomic_load(&wantedNow) != ticket && atomic_load(&wantedNext) != ticket; };
         NSError *error = nil;
         NSString *scratch = codecScratch();
-        NSString *file = scratch ? decodedFile([NSString stringWithUTF8String:path], scratch, dropped, &error) : nil;
+        NSString *file = scratch ? decodedFile([NSString stringWithUTF8String:path], scratch, 0, dropped, &error) : nil;
+        if (!file) removeCodecScratch(scratch);
+        receive(file.UTF8String ?: "", file ? "" : (error.localizedDescription ?: @"This audio file could not be decoded.").UTF8String);
+    }
+}
+
+static atomic_bool programEnds;
+void afterglow_decode_stop(void) { atomic_store(&programEnds, true); }
+
+void afterglow_decode_start(const char *path, void (*receive)(const char *, const char *)) {
+    @autoreleasepool {
+        NSError *error = nil;
+        NSString *scratch = codecScratch();
+        NSString *file = scratch ? decodedFile([NSString stringWithUTF8String:path], scratch, 150, ^BOOL{ return atomic_load(&programEnds); }, &error) : nil;
         if (!file) removeCodecScratch(scratch);
         receive(file.UTF8String ?: "", file ? "" : (error.localizedDescription ?: @"This audio file could not be decoded.").UTF8String);
     }
