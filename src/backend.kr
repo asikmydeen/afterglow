@@ -47,6 +47,13 @@ fn artists(db: Ptr) -> Result<String, String> {
     Result::Ok(body)
 }
 
+fn details(db: Ptr) -> Result<String, String> {
+    let rows = store::details(db)?;
+    let mut body = str_new();
+    for i in 0..rows.len() { line(&mut body, wire::detail(&rows[i])); }
+    Result::Ok(body)
+}
+
 fn track_reply(result: Result<std::vec::Vec<catalog::Track>, String>) -> Response {
     match result {
         Result::Err(why) => failure(why),
@@ -425,6 +432,27 @@ fn playlist_title(r: &Request) -> Result<String,String> {
     Result::Ok(str_from(title))
 }
 
+const PLAYLIST_LIMIT: i64 = 1000;
+
+fn track_ids(text: str) -> Result<Vec<i64>, String> {
+    let mut ids: Vec<i64> = Vec::new();
+    if text == "" { return Result::Ok(ids); }
+    let parts = text.split(",");
+    if parts.len() > PLAYLIST_LIMIT { return Result::Err(format("A playlist can be saved with at most {} tracks", [int_to_str(PLAYLIST_LIMIT)])); }
+    for part in parts {
+        let id = part.try_to_int().unwrap_or(0);
+        if id <= 0 { return Result::Err(str_from("Provide positive track IDs")); }
+        ids.push(id);
+    }
+    Result::Ok(ids)
+}
+
+fn features_ok(text: str) -> bool {
+    if text.len() > 200 { return false; }
+    for i in 0..text.len() { if text.byte(i) < b' ' || text.byte(i) > b'~' { return false; } }
+    true
+}
+
 fn library(db: Ptr, path: str, r: &Request) -> Response {
     match path {
         "/albums" => {
@@ -448,6 +476,15 @@ fn library(db: Ptr, path: str, r: &Request) -> Response {
             let title = match playlist_title(r) { Result::Ok(t) => t, Result::Err(e) => { return problem(400, e); } };
             done(store::rename_playlist(db, id, title))
         }
+        "/saved-playlist" => {
+            if !r.is_method("POST") { return method("POST"); }
+            let title = match playlist_title(r) { Result::Ok(t) => t, Result::Err(e) => { return problem(400, e); } };
+            let ids = match track_ids(r.form("tracks").unwrap_or(str_new())) { Result::Ok(v) => v, Result::Err(e) => { return problem(400, e); } };
+            match store::save_playlist(db, title, &ids) {
+                Result::Ok(id) => Response::text(int_to_str(id)).with_status(201),
+                Result::Err(e) => failure(e),
+            }
+        }
         "/cover" => cover(db, r),
         "/tracks" => {
             if !r.is_method("GET") { return method("GET"); }
@@ -465,6 +502,26 @@ fn library(db: Ptr, path: str, r: &Request) -> Response {
         "/artists" => {
             if !r.is_method("GET") { return method("GET"); }
             reply(artists(db))
+        }
+        "/details" => {
+            if !r.is_method("GET") { return method("GET"); }
+            reply(details(db))
+        }
+        "/played" => {
+            if !r.is_method("POST") { return method("POST"); }
+            let id = query_id(r, "id");
+            if id <= 0 { return problem(400, "Provide a positive track ID"); }
+            done(store::mark_played(db, id))
+        }
+        "/features" => {
+            if !r.is_method("POST") { return method("POST"); }
+            let id = query_id(r, "id");
+            if id <= 0 { return problem(400, "Provide a positive track ID"); }
+            let path = r.form("path").unwrap_or(str_new());
+            if path == "" || !text_ok(path) { return problem(400, "Provide the path of the track"); }
+            let features = r.form("features").unwrap_or(str_new());
+            if !features_ok(features) { return problem(400, "Features are at most 200 printable ASCII characters"); }
+            done(store::set_features(db, id, path, features))
         }
         "/track" => {
             if !r.is_method("DELETE") { return method("DELETE"); }

@@ -1,4 +1,4 @@
-use catalog::{Album, Artist, Playlist, Track};
+use catalog::{Album, Artist, Detail, Playlist, Track};
 use std::result::Result;
 use std::vec::Vec;
 
@@ -80,6 +80,29 @@ fn rescan(e: &Endpoint) -> Result<Rescan, String> {
         if next <= after { return Result::Err(str_from("Invalid rescan report")); }
         after = next;
     }
+}
+
+/// Genre, year and history of every track, in the order of their IDs.
+fn details(e: &Endpoint) -> Result<Vec<Detail>, String> { wire::details(call(e, "GET", "/details", "")?) }
+
+/// Counts one more time that a track was played, now.
+fn mark_played(e: &Endpoint, id: i64) -> Result<(), String> {
+    call(e, "POST", format("/played?id={}", [int_to_str(id)]), "")?;
+    Result::Ok(())
+}
+
+/// Keeps what was found out about the sound of the file at `path`: at most 200 printable ASCII characters. An error when the track
+/// is gone or has another file. A rescan forgets the text when the file has changed.
+fn set_features(e: &Endpoint, id: i64, path: str, features: str) -> Result<(), String> {
+    let body = format("path={}&features={}", [std::http::encode(path), std::http::encode(features)]);
+    call(e, "POST", format("/features?id={}", [int_to_str(id)]), body)?;
+    Result::Ok(())
+}
+
+/// Makes a playlist of at most 1000 tracks in this order. A repeated track is on it once. Nothing is made when a track is unknown.
+fn save_playlist(e: &Endpoint, title: str, tracks: &Vec<i64>) -> Result<i64, String> {
+    let ids = tracks.map(|id: i64| -> String { int_to_str(id) }).join(",");
+    wire::number(call(e, "POST", "/saved-playlist", format("title={}&tracks={}", [std::http::encode(title), ids]))?)
 }
 
 fn search(e: &Endpoint, query: str) -> Result<Vec<Track>, String> {
@@ -531,5 +554,158 @@ fn test_reimport_prepares_no_cover_for_an_album_that_has_one() {
             assert(remove_file(chosen) && import_track(e, song)? == album && albums(e)?[0].cover == cover, "the embedded cover replaces a chosen one whose file is gone");
             Result::Ok(())
         })
+    });
+}
+
+/// Another recording at a path that the library knows, as a tag editor or a new rip leaves it.
+fn replace_file(path: str, source: str) {
+    sleep_ms(2);
+    assert(file_write(path, file_read(source)), "replace a recording");
+}
+
+fn test_rescan_takes_over_changed_files() {
+    with_private_music("changed", |folder: str| -> Result<(), String> {
+        let song = copy_fixture("tests/formats/numbered/id3.mp3", folder, "song.mp3");
+        let other = copy_fixture("tests/audio/spectrum.wav", folder, "other.wav");
+        with_database(":memory:", |e: &Endpoint| -> Result<(), String> {
+            import_track(e, song)?;
+            import_track(e, other)?;
+            let before = all_tracks(e)?;
+            let id = before[0].id;
+            let mix = save_playlist(e, "Mix", &"1 2".split(" ").map(|s: &String| -> i64 { s.to_int() }))?;
+            set_features(e, id, song, "v1 0.5")?;
+            mark_played(e, id)?;
+            assert(before[0].path == song && rescan(e)?.updated == 0 && details(e)?[0].features == "v1 0.5", "nothing has changed yet");
+
+            replace_file(song, "tests/formats/described/id3.mp3");
+            let report = rescan(e)?;
+            assert(report.updated == 1 && report.unchanged == 0 && report.missing == 0, "only the changed file is read");
+            let t = tracks(e, "playlist", mix)?[0];
+            let d = details(e)?[0];
+            assert(t.id == id && t.title == "Described" && t.artist == "Soloist feat. Guest" && t.number == 0, "the tags follow the file, the ID stays");
+            assert(d.genre == "Jazz" && d.year == 2003 && d.features == "" && d.plays == 1 && d.played > 0, "details follow, features go, history stays");
+            let shelf = albums(e)?;
+            assert(shelf.any(|a: &Album| -> bool { a.title == "Sampler" && a.artist == "Soloist" && a.count == 1 }) && shelf.len() == 2, "the album follows");
+            assert(rescan(e)?.updated == 0, "once");
+
+            sleep_ms(2);
+            file_write(song, "damaged");
+            assert(rescan(e)?.unreadable == 1 && tracks(e, "playlist", mix)?[0].title == "Described", "a damaged file leaves the library as it was");
+            remove_file(song);
+            assert(rescan(e)?.missing == 1 && all_tracks(e)?.len() == 2, "so does a missing one");
+            replace_file(song, "tests/formats/described/id3.mp3");
+            assert(rescan(e)?.missing == 0 && tracks(e, "playlist", mix)?[0].title == "Described", "it can come back");
+            Result::Ok(())
+        })
+    });
+}
+
+fn test_rescan_joins_albums_and_keeps_the_chosen_cover() {
+    with_private_music("join", |folder: str| -> Result<(), String> {
+        let one = copy_fixture("tests/formats/described/id3.mp3", folder, "1.mp3");
+        let two = copy_fixture("tests/formats/described/itunes.m4a", folder, "2.m4a");
+        let art = copy_fixture("tests/audio/oriented.jpg", folder, "cover.jpg");
+        let picture = std::path::join(folder, "chosen.ppm");
+        assert(file_write(picture, "P3\n1 1\n255\n30 140 90\n"), "create a picture");
+        let sidecar = sound::image_cover(art)?;
+        let chosen = sound::image_cover(picture)?;
+        let path = std::path::join(folder, "Library.sqlite3");
+        // An album for each credit, as the release before this one made them.
+        let old = store::earlier_library(path);
+        let guest = store::earlier_track(old, store::earlier_album(old, "Sampler", "Soloist"), "One", "Soloist", one, 300);
+        let mine = store::earlier_track(old, store::earlier_album(old, "sampler", "Someone"), "Two", "Someone", two, 300);
+        store::execute(old, format("INSERT INTO album_covers VALUES(1,'{}'),(2,'{}'); INSERT INTO playlists VALUES(1,'Mix'); INSERT INTO playlist_tracks VALUES(1,1,2),(2,1,1)", [sidecar, chosen.clone()]))?;
+        store::close(old);
+        with_database(path, |e: &Endpoint| -> Result<(), String> {
+            assert(albums(e)?.len() == 2 && details(e)?[1].genre == "", "nothing moves before the rescan");
+            let report = rescan(e)?;
+            assert(report.updated == 2 && report.unreadable == 0, "both files are read");
+            let shelf = albums(e)?;
+            assert(shelf.len() == 1 && shelf[0].id == 1 && shelf[0].count == 2 && shelf[0].artist == "Various Artists", "one compilation");
+            assert(shelf[0].cover == chosen, "the chosen cover wins over the one from the folder");
+            let list = tracks(e, "playlist", 1)?;
+            assert(list[0].id == mine && list[1].id == guest && list[1].title == "One" && details(e)?[1].genre == "Jazz" && details(e)?[1].year == 2003, "the playlist and names stay, details are filled in");
+            remove_album(e, 1)?;
+            assert(rescan(e)?.updated == 0 && albums(e)?.is_empty(), "a removed album does not return");
+            Result::Ok(())
+        })
+    });
+}
+
+fn test_history_features_and_saved_playlists_over_http() {
+    let db = store::open(":memory:").unwrap();
+    let album = store::add_album(db, "A", "A", -1).unwrap();
+    for i in 1..1002 { store::add_track(db, album, int_to_str(i), "A", format("/m/{} é", [int_to_str(i)]), 1).unwrap(); }
+    let result = session(db, |e: &Endpoint| -> Result<(), String> {
+        let started = clock_ms();
+        mark_played(e, 2)?;
+        mark_played(e, 2)?;
+        let all = details(e)?;
+        assert(all.len() == 1001 && all[1].plays == 2 && all[1].played >= started && all[1].played <= clock_ms() && all[0].plays == 0 && all[0].played == 0 && all[0].added > 0, "plays are counted");
+        let text = " ~%&=+\"'<>".repeat(20);
+        set_features(e, 1, "/m/1 é", text)?;
+        assert(details(e)?[0].features == text, "200 printable characters survive");
+        assert(set_features(e, 1, "/m/1 é", "x".repeat(201)).is_err() && set_features(e, 1, "/m/1 é", "é").is_err() && set_features(e, 1, "/m/1 é", "a\nb").is_err() &&
+            set_features(e, 1, "/m/2 é", "x").is_err() && set_features(e, 5000, "/m/1 é", "x").is_err() && details(e)?[0].features == text, "all else is refused");
+        let ids = all.map(|d: &catalog::Detail| -> i64 { d.id });
+        let mut thousand = ids.slice(0, 1000);
+        thousand.reverse();
+        let saved = save_playlist(e, " Late & 100% ", &thousand)?;
+        let songs = tracks(e, "playlist", saved)?;
+        assert(songs.len() == 1000 && songs[0].id == 1000 && songs[999].id == 1 && playlists(e)?[0].title == "Late & 100%", "a thousand tracks in order");
+        thousand[999] = 7777;
+        assert(save_playlist(e, "Too many", &ids).is_err() && save_playlist(e, "Unknown", &thousand).is_err() && save_playlist(e, "  ", &ids.slice(0, 1)).is_err(), "limits");
+        assert(save_playlist(e, "Empty", &Vec::new())? > 0 && playlists(e)?.len() == 2, "refused lists leave nothing");
+        for bad in ["/played", "/played?id=0", "/played?id=x", "/features?id=-1", "/features?id=1"] { assert(request(e, "POST", bad, "")?.status() == 400, bad); }
+        for bad in ["title=a&tracks=1,,2", "title=a&tracks=1,x", "title=a&tracks=-1", "tracks=1", "title=%00&tracks=1"] { assert(request(e, "POST", "/saved-playlist", bad)?.status() == 400, bad); }
+        assert(request(e, "POST", "/played?id=5000", "")?.status() == 404, "an unknown track");
+        for route in ["/played?id=1", "/features?id=1", "/saved-playlist"] { assert(request(e, "GET", route, "")?.status() == 405, route); }
+        assert(request(e, "POST", "/details", "")?.status() == 405, "details are only read");
+        let denied = Endpoint { url: e.url.clone(), token: str_from("wrong token") };
+        assert(details(&denied).is_err() && mark_played(&denied, 1).is_err() && set_features(&denied, 1, "/m/1 é", "x").is_err() && save_playlist(&denied, "a", &ids.slice(0, 1)).is_err(), "every new route needs the token");
+        Result::Ok(())
+    });
+    store::close(db);
+    result.unwrap();
+}
+
+/// Prints what a launch costs with 10,000 files. The times are generous limits for a busy machine.
+fn test_rescan_and_details_of_ten_thousand_tracks() {
+    with_private_music("large", |folder: str| -> Result<(), String> {
+        let db = store::open(":memory:")?;
+        let music = file_read("tests/formats/numbered/id3.mp3");
+        store::begin(db)?;
+        for i in 0..10000 {
+            let path = std::path::join(folder, format("{}.mp3", [int_to_str(i)]));
+            file_write(path, music);
+            let mut tags = sound::no_tags();
+            tags.album = format("Album {}", [int_to_str(i / 12)]);
+            tags.artist = format("Artist {}", [int_to_str(i / 12 % 300)]);
+            tags.genre = str_from("Alternative & Punk");
+            store::add_song(db, path, 300, &tags, &sound::stamp(path))?;
+        }
+        store::commit(db)?;
+        let result = session(db, |e: &Endpoint| -> Result<(), String> {
+            let shared = Endpoint { url: e.url.clone(), token: e.token.clone() };
+            let start = monotonic_ms();
+            let work = async { rescan(&shared) };
+            let mut slowest = 0;
+            let mut answered = 0;
+            while !work.is_done() {
+                let asked = monotonic_ms();
+                playlists(e)?;
+                slowest = max(slowest, monotonic_ms() - asked);
+                answered += 1;
+            }
+            let report = work.await?;
+            let took = monotonic_ms() - start;
+            let asked = monotonic_ms();
+            assert(details(e)?.len() == 10000, "all details");
+            println("10,000 unchanged files: rescan", took, "ms,", answered, "other requests, the slowest", slowest, "ms; details", monotonic_ms() - asked, "ms");
+            assert(report.updated == 0 && report.unchanged == 0 && report.missing == 0 && took < 3000 && slowest < 500, "nothing is read, and others get through");
+            Result::Ok(())
+        });
+        store::close(db);
+        result
     });
 }
