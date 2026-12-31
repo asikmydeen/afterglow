@@ -596,7 +596,9 @@ fn lead_artist(name: str) -> String {
             if !same_letters(name, i, word) || end >= name.len() || (name.byte(end) != b' ' && !word.ends_with(".")) { continue; }
             let mut lead = str_from(name.slice(0, i).trim());
             while lead.ends_with("(") || lead.ends_with("[") || lead.ends_with(",") { lead = str_from(lead.slice(0, lead.len() - 1).trim()); }
-            if lead != "" && name.slice(end, name.len()).trim() != "" { return lead; }
+            let guest = name.slice(end, name.len());
+            // "Little Feat & Friends" is a band.
+            if lead != "" && guest.trim() != "" && !guest.starts_with(" &") && !same_letters(guest, 0, " and ") { return lead; }
         }
     }
     str_from(name)
@@ -750,13 +752,21 @@ fn is_empty(db: Ptr, album: i64) -> Result<bool, String> {
     Result::Ok(!next_row(db, &q)?)
 }
 
-/// Whether all tracks of an album go to this place, besides those that no rescan has read.
+/// Whether all tracks of an album go to this place. One that no rescan has read counts as going there when it is in the same
+/// folder; another keeps the album, as its file can stay away for long.
 fn goes_to(db: Ptr, album: i64, place: str) -> Result<bool, String> {
-    let q = prepare(db, "SELECT 1 FROM tracks WHERE album=? AND place<>? AND tags_read>=? LIMIT 1")?;
+    let q = prepare(db, "SELECT tags_read<?3,path FROM tracks WHERE album=?1 AND place<>?2")?;
     bind_int(db, &q, 1, album)?;
     bind_text(db, &q, 2, place)?;
     bind_int(db, &q, 3, TAGS_VERSION)?;
-    Result::Ok(!next_row(db, &q)?)
+    while next_row(db, &q)? {
+        if sqlite3_column_int64(&q, 0) == 0 { return Result::Ok(false); }
+        let beside = prepare(db, "SELECT 1 FROM tracks WHERE place=? AND folder=? LIMIT 1")?;
+        bind_text(db, &beside, 1, place)?;
+        bind_text(db, &beside, 2, album_folder(column_text(db, &q, 1)?))?;
+        if !next_row(db, &beside)? { return Result::Ok(false); }
+    }
+    Result::Ok(true)
 }
 
 fn identify(db: Ptr, album: i64, place: str) -> Result<(), String> {
@@ -1910,8 +1920,29 @@ fn test_names_for_comparing() {
     assert(name_key(std::http::decode("  Caf%C3%A9%C2%A0 del  MAR ")).unwrap() == name_key("cafe del mar").unwrap(), "case, accents and spaces");
     assert(name_key(std::http::decode("Beyonce%CC%81")).unwrap() == "beyonce" && name_key("´").unwrap() != "" && name_key("").unwrap() == "", "combining accents, and nothing gets lost");
     for with_guest in ["X feat. Y", "X ft Y", "X FT. Y", "X featuring Y", "X (feat. Y)", "X [Ft. Y]", "X, feat Y"] { assert(lead_artist(with_guest) == "X", with_guest); }
-    for alone in ["Little Feat", "Feat. Y", "Daft Punk", "X feat.", "Kraftwerk", "", "é"] { assert(lead_artist(alone) == alone, alone); }
+    for alone in ["Little Feat", "Little Feat & Friends", "Little Feat and Friends", "Feat. Y", "Daft Punk", "X feat.", "Kraftwerk", "", "é"] { assert(lead_artist(alone) == alone, alone); }
     for disc in ["CD1", "cd 2", "Disc 2", "DISK_03", "Disc 1 (Live)", "CD1 - Best"] { assert(is_disc_folder(disc), disc); }
     for folder in ["CDs", "Disco 2000", "Discovery", "CD", "Disc 2000", "2", "cd1x"] { assert(!is_disc_folder(folder), folder); }
     assert(album_folder("/m/a/CD1/x.mp3") == "/m/a" && album_folder("/CD1/x") == "/" && album_folder("/x") == "/" && album_folder("/m/x") == "/m", "folders");
+}
+
+fn test_an_import_before_the_rescan_leaves_the_earlier_album_alone() {
+    let path = migration_test_file();
+    let old = earlier_library(path);
+    let queen = earlier_album(old, "Hits", "Queen");
+    for i in 1..3 { earlier_track(old, queen, int_to_str(i), "Queen", format("/m/q/{}", [int_to_str(i)]), 1000); }
+    execute(old, "INSERT INTO album_covers VALUES(1,'/mine.jpg')").unwrap();
+    close(old);
+    let db = open(path).unwrap();
+    let mut song = Song { path: "", album: "Hits", artist: "Queen", album_artist: "", compilation: false };
+    add_song(db, "/m/new/1", 1000, &song_tags(&song), &a_stamp()).unwrap();
+    song.artist = "Abba";
+    add_song(db, "/m/new/2", 1000, &song_tags(&song), &a_stamp()).unwrap();
+    let expected = "Hits / Queen: q/1 q/2\nHits / Various Artists: new/1 new/2";
+    assert(shelf(db) == expected && albums(db).unwrap()[0].id == queen && albums(db).unwrap()[0].cover == "/mine.jpg", shelf(db));
+    song.artist = "Queen";
+    for id in 1..3 { take_over(db, &one_file(db, id, song.clone(), -1)).unwrap(); }
+    assert(shelf(db) == expected && albums(db).unwrap()[0].id == queen && albums(db).unwrap()[0].cover == "/mine.jpg" && albums(db).unwrap()[1].cover == "", "the rescan agrees");
+    close(db);
+    assert(remove_migration_file(path), "remove fixture");
 }
