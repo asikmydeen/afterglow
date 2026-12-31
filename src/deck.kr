@@ -130,7 +130,8 @@ fn start(m: &mut Model, index: i64, from: i64, inbox: &Inbox<Msg>) {
 }
 
 fn load(m: &mut Model, file: String) {
-    m.deck.now = m.deck.player.open(file);
+    m.deck.now = m.deck.player.open(file); // in place of all others
+    m.deck.next = 0;
     m.deck.aim = -1;
     if m.elapsed > 0 { aim(m); }
     m.deck.player.play();
@@ -171,13 +172,13 @@ fn aim(m: &mut Model) {
     m.deck.player.seek(m.elapsed);
 }
 
-/// audio 0.1.0 can still give the old place for a moment after a seek, while it reads the new one.
+/// audio 0.1.0 gives the new place at once after a seek, and then for a moment the old one again.
 fn place(m: &mut Model) -> i64 {
     let at = m.deck.player.position();
     if m.deck.aim < 0 { return at; }
-    if abs(at - m.deck.aim) > 500 && monotonic_ms() - m.deck.aimed < 500 || at < m.deck.aim && monotonic_ms() - m.deck.aimed < 100 { return m.deck.aim; }
-    m.deck.aim = -1;
-    at
+    let since = monotonic_ms() - m.deck.aimed;
+    if since > 300 { m.deck.aim = -1; return at; }
+    if at < m.deck.aim || at > m.deck.aim + since + 50 { m.deck.aim } else { at }
 }
 
 /// Before a track has started this is where it will.
@@ -252,6 +253,9 @@ fn heard(m: &mut Model, e: Event, inbox: &Inbox<Msg>) {
             if m.deck.next == 0 { go_on(m, inbox); }
         }
         Event::Failed(n, why) => {
+            // Files are read ahead. macOS can call the end of an Opus file an error after a seek; what was read is
+            // still heard, and then the track ends as others do.
+            if n == m.deck.now && m.loaded && m.duration - place(m) < 1500 { return; }
             if n == m.deck.now && m.deck.now > 0 { let at = m.at; failed(m, at, why, inbox); }
             else if n == m.deck.next && m.deck.next > 0 {
                 m.deck.next = 0;
