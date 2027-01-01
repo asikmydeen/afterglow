@@ -10,8 +10,9 @@ fn view(title: str, artist: str, cover: str, art: i64, state: str, playing: bool
     let lyrics = match stage { Stage::Lyrics => true, _ => false };
     let turntable = match stage { Stage::Turntable => true, _ => false };
     let name = match stage { Stage::Spectrum => "Spectrum", Stage::Lyrics => "Lyrics", Stage::Turntable => "Turntable" };
+    // Every scene has the whole stage. What it says of the track lies over it.
     ui {
-        row(label = "Listening stage", class = match art {
+        stack(label = "Listening stage", class = match art {
             1 => "ag-stage ag-soft",
             2 => "ag-stage ag-night",
             3 => "ag-stage ag-orchard",
@@ -19,35 +20,42 @@ fn view(title: str, artist: str, cover: str, art: i64, state: str, playing: bool
             5 => "ag-stage ag-violet",
             _ => "ag-stage ag-neon",
         }) {
-            column(class = if lyrics { "ag-info ag-info-lyrics" } else { "ag-info" }) {
+            stack(class = if spectrum { "ag-canvas ag-canvas-wide" } else { "ag-canvas" }) {
+                if spectrum {
+                    spectrum_scene(playing, bands)
+                } else {
+                    if lyrics { lyrics::scene(words, elapsed, cover, art) } else { turntable_scene(cover, art, playing, bands) }
+                }
+            }
+            // The title lies over the scene, at the left, with a shade behind it.
+            column(class = "ag-info ag-info-over") {
                 row(class = "ag-status-line") {
                     column(class = if playing { "ag-lamp ag-lit" } else { "ag-lamp" }) {}
                     text(state, class = "ag-status")
                 }
                 text(title, class = "ag-title", line_clamp = 2)
                 if artist != "" { text(artist, class = "ag-artist", line_clamp = 1) }
-                row(label = format("Visualizer mode, {} selected", [str_from(name)]), class = "ag-modes") {
-                    button(label = "Turntable", on_click = Msg::StageMode(Stage::Turntable), class = if turntable { "ag-mode ag-selected" } else { "ag-mode" }) {
-                        row(class = "ag-mode-face") { column(class = "ag-disc-icon") { column(class = "ag-disc-hole") {} } text("Turntable") }
-                    }
-                    button(label = "Spectrum", on_click = Msg::StageMode(Stage::Spectrum), class = if spectrum { "ag-mode ag-selected" } else { "ag-mode" }) {
-                        row(class = "ag-mode-face") {
-                            row(class = "ag-meter-icon") { column(class = "ag-tick short-tick") {} column(class = "ag-tick tall-tick") {} column(class = "ag-tick middle-tick") {} }
-                            text("Spectrum")
-                        }
-                    }
-                    button(label = "Lyrics", on_click = Msg::StageMode(Stage::Lyrics), class = if lyrics { "ag-mode ag-selected" } else { "ag-mode" }) {
-                        row(class = "ag-mode-face") { text("Lyrics") }
-                    }
-                }
+                row(label = format("Visualizer mode, {} selected", [str_from(name)]), class = "ag-modes") { modes(spectrum, lyrics, turntable) }
+                if lyrics { lyrics::tools(words) }
             }
-            stack(class = "ag-canvas") {
-                if spectrum {
-                    spectrum_scene(playing, bands)
-                } else {
-                    if lyrics { lyrics::scene(words, elapsed) } else { turntable_scene(cover, art, playing, bands) }
-                }
+        }
+    }
+}
+
+/// The three scenes to choose from.
+fn modes(spectrum: bool, lyrics: bool, turntable: bool) -> Ui<Msg> {
+    ui {
+        button(label = "Turntable", on_click = Msg::StageMode(Stage::Turntable), class = if turntable { "ag-mode ag-selected" } else { "ag-mode" }) {
+            row(class = "ag-mode-face") { column(class = "ag-disc-icon") { column(class = "ag-disc-hole") {} } text("Turntable") }
+        }
+        button(label = "Spectrum", on_click = Msg::StageMode(Stage::Spectrum), class = if spectrum { "ag-mode ag-selected" } else { "ag-mode" }) {
+            row(class = "ag-mode-face") {
+                row(class = "ag-meter-icon") { column(class = "ag-tick short-tick") {} column(class = "ag-tick tall-tick") {} column(class = "ag-tick middle-tick") {} }
+                text("Spectrum")
             }
+        }
+        button(label = "Lyrics", on_click = Msg::StageMode(Stage::Lyrics), class = if lyrics { "ag-mode ag-selected" } else { "ag-mode" }) {
+            row(class = "ag-mode-face") { text("Lyrics") }
         }
     }
 }
@@ -137,7 +145,7 @@ fn turntable_scene(cover: str, art: i64, playing: bool, bands: &[i64; 12]) -> Ui
 // The meter front, right face and top share one local 3D space, so the cap
 // follows the actual top of each frequency band as the PCM levels change.
 fn tower(i: i64, power: i64) -> Ui<Msg> {
-    let height = 7 + power * 119 / 100;
+    let height = 9 + power * 150 / 100;
     ui {
         column(class = "ag-channel") {
             column(class = "ag-tower", height = height) {

@@ -601,9 +601,12 @@ fn features_ok(text: str) -> bool {
     true
 }
 
-/// The words of a track, with where they came from and whether there are none.
+/// The words of a track, with where they came from, whether there are none, how much later they are shown, and whether other
+/// ones may be looked for, which is so while these came from the network.
 fn lyrics_line(found: &store::Lyrics, missing: bool) -> String {
-    format("{}\t{}\t{}\t{}", [std::http::encode(found.synced), std::http::encode(found.plain), found.source.clone(), str_from(if missing { "1" } else { "0" })])
+    let other = if found.source == "lrclib" && !missing { 1 } else { 0 };
+    format("{}\t{}\t{}\t{}\t{}\t{}", [std::http::encode(found.synced), std::http::encode(found.plain), found.source.clone(),
+        str_from(if missing { "1" } else { "0" }), int_to_str(found.shift), int_to_str(other)])
 }
 
 /// The words of a recording: the file beside it, then what is inside it, then LRCLIB when the window allows the network.
@@ -614,7 +617,7 @@ fn words(db: Ptr, id: i64, online: bool) -> Result<String, String> {
     let track = match known { Maybe::Yes(t) => t, Maybe::No => return Result::Err(str_from("Track not found")) };
     let kept = store::lyrics(db, id)?;
     if let Maybe::Yes(found) = &kept { if found.synced != "" || found.plain != "" { return Result::Ok(lyrics_line(&found, false)); } }
-    let mut found = store::Lyrics { synced: str_new(), plain: str_new(), source: str_new(), tried: 0 };
+    let mut found = store::Lyrics { synced: str_new(), plain: str_new(), source: str_new(), tried: 0, shift: 0, skip: 0 };
     // What is inside takes a moment, and so is read apart from the service; the file beside the recording is read here.
     let beside = lyrics::sidecar(track.path);
     let inside = if beside != "" { str_new() } else {
@@ -633,8 +636,9 @@ fn words(db: Ptr, id: i64, online: bool) -> Result<String, String> {
         if !online || clock_ms() - tried < lyrics::WEEK { return Result::Ok(lyrics_line(&found, true)); }
         let title = track.title.clone();
         let artist = track.artist.clone();
+        let album = store::album_title(db, track.album)?;
         let seconds = track.duration;
-        let asked = std::task::on_thread(|| -> Result<Maybe<(String, String)>, String> { lyrics::fetch(title, artist, seconds) }).await;
+        let asked = std::task::on_thread(|| -> Result<Maybe<(String, String)>, String> { lyrics::fetch(title, artist, album, seconds, 0) }).await;
         match asked {
             Result::Ok(Maybe::Yes(answer)) => { found.synced = answer.0; found.plain = answer.1; found.source = str_from("lrclib"); }
             Result::Ok(Maybe::No) => { found.tried = clock_ms(); }
@@ -644,6 +648,42 @@ fn words(db: Ptr, id: i64, online: bool) -> Result<String, String> {
     }
     store::save_lyrics(db, id, &found)?;
     Result::Ok(lyrics_line(&found, found.synced == "" && found.plain == ""))
+}
+
+/// The words are shown this much later than their times say, when the recording is not quite the one they were made for.
+fn moved_words(db: Ptr, id: i64, shift: i64) -> Result<String, String> {
+    let known = store::lyrics(db, id)?;
+    match known {
+        Maybe::Yes(kept) => {
+            let mut found = kept;
+            found.shift = max(-30000, min(shift, 30000));
+            store::save_lyrics(db, id, &found)?;
+            Result::Ok(lyrics_line(&found, false))
+        }
+        Maybe::No => Result::Err(str_from("Track not found")),
+    }
+}
+
+/// The next fit that the network knows, when the words do not fit the recording. What there was stays when nothing comes.
+fn other_words(db: Ptr, id: i64, online: bool) -> Result<String, String> {
+    let known = store::track_with_id(db, id)?;
+    let track = match known { Maybe::Yes(t) => t, Maybe::No => return Result::Err(str_from("Track not found")) };
+    let kept = store::lyrics(db, id)?;
+    let mut found = match kept { Maybe::Yes(f) => f, Maybe::No => return Result::Err(str_from("Track not found")) };
+    if !online || found.source != "lrclib" { return Result::Ok(lyrics_line(&found, false)); }
+    found.skip += 1;
+    found.shift = 0;
+    let title = track.title.clone();
+    let artist = track.artist.clone();
+    let album = store::album_title(db, track.album)?;
+    let seconds = track.duration;
+    let skip = found.skip;
+    match std::task::on_thread(|| -> Result<Maybe<(String, String)>, String> { lyrics::fetch(title, artist, album, seconds, skip) }).await {
+        Result::Ok(Maybe::Yes(answer)) => { found.synced = answer.0; found.plain = answer.1; }
+        _ => { found.skip -= 1; }
+    }
+    store::save_lyrics(db, id, &found)?;
+    Result::Ok(lyrics_line(&found, false))
 }
 
 fn library(db: Ptr, path: str, r: &Request, progress: &std::task::Shared<Progress>) -> Response {
@@ -707,9 +747,15 @@ fn library(db: Ptr, path: str, r: &Request, progress: &std::task::Shared<Progres
             reply(artists(db))
         }
         "/lyrics" => {
-            if !r.is_method("GET") { return method("GET"); }
             let id = query_id(r, "id");
             if id <= 0 { return problem(400, "Provide a positive track ID"); }
+            if r.is_method("POST") {
+                let online = r.query("online").unwrap_or(str_new()) == "1";
+                if r.query("other").unwrap_or(str_new()) == "1" { return reply(other_words(db, id, online)); }
+                let shift = r.query("shift").unwrap_or(str_new()).try_to_int().unwrap_or(0);
+                return reply(moved_words(db, id, shift));
+            }
+            if !r.is_method("GET") { return method("GET, POST"); }
             reply(words(db, id, r.query("online").unwrap_or(str_new()) == "1"))
         }
         "/details" => {

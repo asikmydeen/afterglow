@@ -87,11 +87,24 @@ fn rescan(e: &Endpoint) -> Result<Rescan, String> {
 /// Genre, year and history of every track, in the order of their IDs.
 fn details(e: &Endpoint) -> Result<Vec<Detail>, String> { wire::details(call(e, "GET", "/details", "")?) }
 
+fn lyrics_record(body: str) -> Result<lyrics::Record, String> {
+    let fields = body.split("\t");
+    if fields.len() != 6 { return Result::Err(str_from("Invalid lyrics record")); }
+    Result::Ok(lyrics::Record { synced: std::http::decode(fields[0]), plain: std::http::decode(fields[1]), source: fields[2], missing: fields[3] == "1",
+                                shift: wire::number(fields[4])?, can_other: fields[5] == "1" })
+}
+
 /// The words of a track as the service keeps them: beside its file, inside it, and over the network when `online`.
 fn lyrics(e: &Endpoint, id: i64, online: bool) -> Result<lyrics::Record, String> {
-    let fields = call(e, "GET", format("/lyrics?id={}&online={}", [int_to_str(id), str_from(if online { "1" } else { "0" })]), "")?.split("\t");
-    if fields.len() != 4 { return Result::Err(str_from("Invalid lyrics record")); }
-    Result::Ok(lyrics::Record { synced: std::http::decode(fields[0]), plain: std::http::decode(fields[1]), source: fields[2], missing: fields[3] == "1" })
+    lyrics_record(call(e, "GET", format("/lyrics?id={}&online={}", [int_to_str(id), str_from(if online { "1" } else { "0" })]), "")?)
+}
+
+/// The words of a track are shown this much later than their times say, in milliseconds.
+fn lyrics_shift(e: &Endpoint, id: i64, shift: i64) { call(e, "POST", format("/lyrics?id={}&shift={}", [int_to_str(id), int_to_str(shift)]), ""); }
+
+/// The next fit the network knows for a track, when the words do not fit the recording.
+fn lyrics_other(e: &Endpoint, id: i64, online: bool) -> Result<lyrics::Record, String> {
+    lyrics_record(call(e, "POST", format("/lyrics?id={}&other=1&online={}", [int_to_str(id), str_from(if online { "1" } else { "0" })]), "")?)
 }
 
 /// Counts one more time that a track was played, now.

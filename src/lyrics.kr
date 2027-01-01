@@ -7,19 +7,69 @@ use std::vec::Vec;
 
 /// How long the network is left alone after it had no words for a song.
 const WEEK: i64 = 7 * 86400000;
-/// Lines above and below the one being sung.
-const SHOWN: i64 = 2;
+/// A row of words is this high, as the style says, and the stage this high.
+const ROW: i64 = 50;
+const STAGE: i64 = 260;
+/// Rows made above and below the ones that can be seen, so that there is something to fly in.
+const WINDOW: i64 = 5;
+
+/// What a stretch without words looks like, as other players show it.
+const MUSIC: str = "♪ ♪ ♪";
+/// Signs that stand for music, and marks that often go around them.
+const SIGNS: str = "♪,♫,♬,♩,🎵,🎶,-,*,|,•,·,_,~";
+
+/// Whether a line names a stretch without words: only music signs, or a mark such as `(Instrumental)`, `[Intro]` or `* guitar solo *`.
+fn is_music(words: str) -> bool {
+    let text = words.trim().to_lower();
+    if text == "" { return false; }
+    // Only signs: take each away and see that nothing is left.
+    let mut rest = text.clone();
+    for sign in SIGNS.split(",") { rest = rest.replace(sign, ""); }
+    if rest.trim() == "" { return true; }
+    // A mark in brackets or between stars says it in any of its words, as `* guitar solo *`; a bare line in its first, as `Interlude:`.
+    let marks = rest.trim();
+    let inner = marks.replace("(", " ").replace(")", " ").replace("[", " ").replace("]", " ").replace("{", " ").replace("}", " ").replace(":", " ").replace(".", " ").replace("!", " ");
+    let names = "instrumental,interlude,intro,outro,solo,break".split(",");
+    let mut first = str_new();
+    let mut count = 0;
+    let mut any = false;
+    for part in inner.trim().split(" ") {
+        if part.trim() == "" { continue; }
+        let word = part.trim().to_lower();
+        if names.contains(word.clone()) { any = true; }
+        if first == "" { first = word; }
+        count += 1;
+    }
+    let marked = text.starts_with("(") || text.starts_with("[") || text.starts_with("{") || text.starts_with("*");
+    if marked { any && count <= 4 } else { names.contains(first) && count <= 2 }
+}
 
 /// A line of words in time with the music, and when it is sung, in milliseconds.
 struct Line { at: i64, words: String }
 
 /// What the window shows for the current track. `track` is 0 when none is chosen, and `looking` says that words are being sought.
-struct Words { track: i64, synced: Vec<Line>, plain: String, source: String, looking: bool }
+/// `shift` is how much later the words are shown than their times say, in milliseconds. While the user scrolls through the
+/// words, `frozen` is where the block of lines stood, and `flip` makes a new scroll for when they follow the music again.
+struct Words {
+    track: i64, synced: Vec<Line>, plain: String, source: String, looking: bool,
+    shift: i64, can_other: bool, frozen: i64, flip: bool, token: i64,
+}
 
-/// What the service answers: the words it kept, where they came from, and whether it looked and found none.
-struct Record { synced: String, plain: String, source: String, missing: bool }
+/// What the service answers: the words it kept, where they came from, and whether it looked and found none. `shift` is how much
+/// later the words are shown, and `can_other` says that other words may be looked for.
+struct Record { synced: String, plain: String, source: String, missing: bool, shift: i64, can_other: bool }
 
-fn nothing() -> Words { Words { track: 0, synced: Vec::new(), plain: str_new(), source: str_new(), looking: false } }
+fn nothing() -> Words {
+    Words { track: 0, synced: Vec::new(), plain: str_new(), source: str_new(), looking: false, shift: 0, can_other: false, frozen: -1, flip: false, token: 0 }
+}
+
+/// Words in time with the music, for the window.
+fn timed(synced: Vec<Line>) -> Words {
+    let mut words = nothing();
+    words.track = 1;
+    words.synced = synced;
+    words
+}
 
 /// The time of the text in brackets, when it is `[mm:ss]`, `[mm:ss.xx]` or `[mm:ss.xxx]`, in milliseconds; else -1.
 fn time_in(text: str) -> i64 {
@@ -53,16 +103,25 @@ fn parse_lrc(text: str) -> Vec<Line> {
         let line = raw.trim();
         let mut i = 0;
         let mut times: Vec<i64> = Vec::new();
+        let mut tag = str_new();
         while i < line.len() && line.byte(i) == b'[' {
             let end = line.find("]", i);
             if end < 0 { break; }
-            let at = time_in(line.slice(i + 1, end));
-            if at >= 0 { times.push(at); }
+            let inside = line.slice(i + 1, end);
+            let at = time_in(inside);
+            if at >= 0 { times.push(at); } else { tag = inside.trim().to_lower(); }
             i = end + 1;
         }
+        if times.is_empty() { continue; }
         let words = line.slice(i, line.len()).trim();
-        if words == "" { continue; }
-        for at in times { lines.push(Line { at: at, words: words.clone() }); }
+        // A time with a mark in brackets and no words, as `[00:30.00][Instrumental]`, says that only music plays.
+        if words == "" {
+            if !is_music(tag) { continue; }
+            for at in times { lines.push(Line { at: at, words: str_from(MUSIC) }); }
+            continue;
+        }
+        let shown = if is_music(words) { str_from(MUSIC) } else { words.clone() };
+        for at in times { lines.push(Line { at: at, words: shown.clone() }); }
     }
     // Files are not always in order, and a line with several times comes apart here.
     for i in 1..lines.len() {
@@ -202,28 +261,44 @@ fn json_number(object: str, key: str) -> f64 {
     object.slice(start, i).try_to_float().unwrap_or(-1.0)
 }
 
-/// The best of what LRCLIB answers for a song: the recording nearest in length to `seconds` milliseconds, and one in time
-/// with the music when there is such a one. `Maybe::No` when nothing is near enough to be the same recording.
-fn pick(body: str, seconds: i64) -> Maybe<(String, String)> {
-    let best: Maybe<(String, String)> = Maybe::No;
-    for with_times in [true, false] {
-        let mut nearest = 1_000_000.0;
-        let mut found = best.clone();
-        for object in objects(body) {
-            let length = json_number(&object, "duration");
-            if length < 0.0 { continue; }
-            let away = abs(length - seconds as f64 / 1000.0);
-            // Another cut, a live recording or a remix is not the same words at the same times.
-            if away > 15.0 && away > length / 10.0 { continue; }
-            let synced = json_string(&object, "syncedLyrics").unwrap_or(str_new());
-            let plain = json_string(&object, "plainLyrics").unwrap_or(str_new());
-            if (if with_times { synced == "" } else { plain == "" }) || away >= nearest { continue; }
-            nearest = away;
-            found = Maybe::Yes((synced, plain));
-        }
-        if found.is_yes() { return found; }
+/// One recording that LRCLIB knows for a song.
+struct Found { synced: String, plain: String, timed: bool, away: f64 }
+
+/// What LRCLIB answers for a song, in the order of fit: the recordings in time with the music first, and among them the one
+/// nearest in length to `seconds` milliseconds. What is too different in length is another recording, and left out.
+fn candidates(body: str, seconds: i64) -> Vec<Found> {
+    let mut out: Vec<Found> = Vec::new();
+    for object in objects(body) {
+        let length = json_number(&object, "duration");
+        if length < 0.0 { continue; }
+        let away = abs(length - seconds as f64 / 1000.0);
+        // Another cut, a live recording or a remix is not the same words at the same times.
+        if away > 6.0 && away > length / 20.0 { continue; }
+        let synced = json_string(&object, "syncedLyrics").unwrap_or(str_new());
+        let plain = json_string(&object, "plainLyrics").unwrap_or(str_new());
+        if synced == "" && plain == "" { continue; }
+        let timed = synced != "";
+        out.push(Found { synced: synced, plain: plain, timed: timed, away: away });
     }
-    Maybe::No
+    for i in 1..out.len() {
+        let one = out[i].clone();
+        let mut j = i;
+        while j > 0 {
+            let before = out[j - 1];
+            // One with times comes before one without, and of the same kind the nearer.
+            if (!before.timed && one.timed) || (before.timed == one.timed && before.away > one.away) { out[j] = before; j -= 1; } else { break; }
+        }
+        out[j] = one;
+    }
+    out
+}
+
+/// The `skip`th of what fits, around: the best when `skip` is 0, and the next when the user says the best did not fit.
+fn pick(body: str, seconds: i64, skip: i64) -> Maybe<(String, String)> {
+    let all = candidates(body, seconds);
+    if all.is_empty() { return Maybe::No; }
+    let chosen = all[skip % all.len() as i64].clone();
+    Maybe::Yes((chosen.synced, chosen.plain))
 }
 
 fn earlier(text: str, mark: str, cut: i64) -> i64 {
@@ -238,13 +313,21 @@ fn bare(title: str) -> String { title.slice(0, earlier(title, " [", earlier(titl
 fn first(artist: str) -> String { artist.slice(0, earlier(artist, " feat", earlier(artist, ";", earlier(artist, " & ", earlier(artist, ",", artist.len()))))).trim_end() }
 
 /// Asks LRCLIB for the words of a recording of `seconds` milliseconds: whole names first, then the first artist and the bare
-/// title, then the title alone. `Result::Err` when the service could not be reached at all, `Maybe::No` when it has nothing.
-fn fetch(title: str, artist: str, seconds: i64) -> Result<Maybe<(String, String)>, String> {
-    let mut asks: Vec<String> = Vec::new();
+/// title, then the title alone. When no artist is named, the album stands in for it. The `skip`th fit is taken.
+/// `Result::Err` when the service could not be reached at all, `Maybe::No` when it has nothing.
+fn fetch(title: str, artist: str, album: str, seconds: i64, skip: i64) -> Result<Maybe<(String, String)>, String> {
+    let named = artist != "" && artist != "Various Artists" && artist != "Local files";
+    let collected = album != "" && album != "Local files";
+    let by_album = if collected { format("&album_name={}", [std::http::encode(album.clone())]) } else { str_new() };
+    let whole = format("track_name={}", [std::http::encode(title.clone())]);
     let alone = format("track_name={}", [std::http::encode(bare(title))]);
-    if artist != "" && artist != "Various Artists" && artist != "Local files" {
-        asks.push(format("track_name={}&artist_name={}", [std::http::encode(title.clone()), std::http::encode(artist.clone())]));
+    let mut asks: Vec<String> = Vec::new();
+    if named {
+        asks.push(format("{}&artist_name={}{}", [whole.clone(), std::http::encode(artist.clone()), by_album.clone()]));
         if bare(title) != title || first(artist) != artist { asks.push(format("{}&artist_name={}", [alone.clone(), std::http::encode(first(artist))])); }
+    } else if collected {
+        asks.push(format("{}{}", [whole.clone(), by_album.clone()]));
+        if bare(title) != title { asks.push(format("{}{}", [alone.clone(), by_album.clone()])); }
     }
     asks.push(alone);
     let mut reached = false;
@@ -254,7 +337,7 @@ fn fetch(title: str, artist: str, seconds: i64) -> Result<Maybe<(String, String)
         if let Result::Ok(reply) = call.send() {
             if !reply.is_ok() { continue; }
             reached = true;
-            if let Maybe::Yes(words) = pick(reply.body(), seconds) { return Result::Ok(Maybe::Yes(words)); }
+            if let Maybe::Yes(words) = pick(reply.body(), seconds, skip) { return Result::Ok(Maybe::Yes(words)); }
         }
     }
     if reached { Result::Ok(Maybe::No) } else { Result::Err(str_from("LRCLIB cannot be reached")) }
@@ -265,7 +348,10 @@ fn load(m: &mut Model, inbox: &Inbox<Msg>) {
     if m.at < 0 || m.queue[m.at].id <= 0 { m.lyrics = nothing(); return; }
     let id = m.queue[m.at].id;
     if m.lyrics.track == id { return; }
-    m.lyrics = Words { track: id, synced: Vec::new(), plain: str_new(), source: str_new(), looking: true };
+    let mut fresh = nothing();
+    fresh.track = id;
+    fresh.looking = true;
+    m.lyrics = fresh;
     let endpoint = m.endpoint.clone();
     let online = m.online;
     inbox.send_later(async { Msg::Lyrics(id, client::lyrics(&endpoint, id, online)) });
@@ -279,37 +365,110 @@ fn show(words: &mut Words, id: i64, answer: Result<Record, String>) {
         words.synced = parse_lrc(found.synced);
         words.plain = found.plain;
         words.source = found.source;
+        words.shift = found.shift;
+        words.can_other = found.can_other;
+        words.frozen = -1;
     }
 }
 
-fn scene(words: &Words, elapsed: i64) -> Ui<Msg> {
-    let now = line_at(&words.synced, elapsed);
-    let mut window: Vec<i64> = Vec::new();
-    if !words.synced.is_empty() { for i in now - SHOWN..now + SHOWN + 1 { window.push(i); } }
+/// Where the block of lines stands for line `now` to be in the middle of the stage.
+fn lift_of(now: i64) -> i64 { STAGE / 2 - ROW / 2 - now * ROW }
+
+/// Whether line `i` is whole on the stage with the block standing at `lift`.
+fn in_stage(lift: i64, i: i64) -> bool { lift + i * ROW >= 0 && lift + (i + 1) * ROW <= STAGE }
+
+/// The user scrolls through the words: from then on they stand still, until the user comes back to the top or leaves them alone.
+fn scrolled(m: &mut Model, top: f64, inbox: &Inbox<Msg>) {
+    if m.lyrics.synced.is_empty() { return; }
+    if top == 0.0 { follow(m); return; }
+    if m.lyrics.frozen < 0 { m.lyrics.frozen = lift_of(line_at(&m.lyrics.synced, m.elapsed - m.lyrics.shift)); }
+    m.lyrics.token += 1;
+    let token = m.lyrics.token;
+    inbox.send_later(async { sleep_ms(8000); Msg::LyricsSettle(token) });
+}
+
+/// The words follow the music again, in a scroll that begins at its top.
+fn follow(m: &mut Model) { m.lyrics.frozen = -1; m.lyrics.flip = !m.lyrics.flip; }
+
+fn settle(m: &mut Model, token: i64) { if token == m.lyrics.token && m.lyrics.frozen >= 0 { follow(m); } }
+
+/// The words are shown earlier or later, in steps of half a second. That is kept with the track.
+fn shift(m: &mut Model, by: i64, inbox: &Inbox<Msg>) {
+    m.lyrics.shift = max(-30000, min(m.lyrics.shift + by, 30000));
+    let id = m.lyrics.track;
+    if id <= 0 { return; }
+    let endpoint = m.endpoint.clone();
+    let ms = m.lyrics.shift;
+    inbox.send_later(async { client::lyrics_shift(&endpoint, id, ms); Msg::Nothing });
+}
+
+/// Other words are looked for, past those that did not fit.
+fn other(m: &mut Model, inbox: &Inbox<Msg>) {
+    if m.lyrics.track <= 0 || !m.lyrics.can_other { return; }
+    let id = m.lyrics.track;
+    m.lyrics.looking = true;
+    let endpoint = m.endpoint.clone();
+    let online = m.online;
+    inbox.send_later(async { Msg::Lyrics(id, client::lyrics_other(&endpoint, id, online)) });
+}
+
+/// All the lines, each in a row of its own. The block is moved so that the one being sung is in the middle of the stage.
+fn block(words: &Words, now: i64, lift: i64, first: i64, last: i64) -> Ui<Msg> {
     ui {
-        column(class = "ag-lyrics") {
+        column(class = "ag-lyric-block", top = lift, height = words.synced.len() * ROW + STAGE) {
+            for i in first..last + 1 key i {
+                column(class = "ag-lyric-row", top = i * ROW) {
+                    text(words.synced[i].words, line_clamp = 2,
+                         class = if words.synced[i].words == MUSIC { "ag-lyric ag-lyric-music" } else if i == now { "ag-lyric ag-lyric-now" } else if i == now - 1 || i == now + 1 { "ag-lyric ag-lyric-near" } else { "ag-lyric" })
+                }
+            }
+        }
+    }
+}
+
+fn scene(words: &Words, elapsed: i64, cover: str, art: i64) -> Ui<Msg> {
+    let now = line_at(&words.synced, elapsed - words.shift);
+    let lift = if words.frozen >= 0 { words.frozen } else { lift_of(now) };
+    let first = max(0, now - WINDOW);
+    let last = min(words.synced.len() - 1, now + WINDOW);
+    ui {
+        stack(class = "ag-lyrics") {
+            // The sleeve, large and turning, behind the words.
+            if cover != "" { image(cover, label = "", class = "ag-lyric-art ag-art-turn") }
+            else if art >= 0 { column(class = "ag-lyric-art ag-art-turn ag-thumb") { stage::pattern(art) } }
             if words.track == 0 {
-                text("Play a track to see its words", class = "ag-lyric-note")
+                column(class = "ag-lyric-none") { text("Play a track to see its words", class = "ag-lyric-note") }
             } else if !words.synced.is_empty() {
-                column(class = "ag-lyric-lines") {
-                    for i in window {
-                        if i >= 0 && i < words.synced.len() {
-                            column(class = "ag-lyric-row") {
-                                text(words.synced[i].words, line_clamp = 2,
-                                     class = if i == now { "ag-lyric ag-lyric-now" } else if i == now - 1 || i == now + 1 { "ag-lyric ag-lyric-near" } else { "ag-lyric" })
-                            }
-                        } else { column(class = "ag-lyric-row") { text("", class = "ag-lyric") } }
-                    }
+                // Two scrolls in turns: a new one begins at its top, which is where the words follow the music from.
+                if words.flip {
+                    scroll(label = "Lyrics", class = "ag-lyrics-scroll", on_scroll = |s: std::ui::Scroll| -> Msg { Msg::LyricsScroll(s.top) }) { block(words, now, lift, first, last) }
+                } else {
+                    scroll(label = "Lyrics", class = "ag-lyrics-scroll ag-lyrics-again", on_scroll = |s: std::ui::Scroll| -> Msg { Msg::LyricsScroll(s.top) }) { block(words, now, lift, first, last) }
                 }
             } else if words.plain != "" {
                 scroll(label = "Lyrics", class = "ag-lyrics-plain") { for line in words.plain.lines() { if line.trim() != "" { text(line, class = "ag-lyric-text") } } }
             } else if words.looking {
-                text("Looking for lyrics…", class = "ag-lyric-note")
+                column(class = "ag-lyric-none") { text("Looking for lyrics…", class = "ag-lyric-note") }
             } else {
                 column(class = "ag-lyric-none") {
                     text("No lyrics for this song", class = "ag-lyric-note")
                     text("They are shown from a file with the same name and .lrc beside the recording, or looked up online.", class = "ag-lyric-hint")
                 }
+            }
+            if words.frozen >= 0 { button(label = "Back to the line being sung", class = "ag-lyric-back", on_click = Msg::LyricsBack) { text("Back to now") } }
+        }
+    }
+}
+
+/// Under the title: when the words do not fit the recording, they can be moved, or other ones looked for.
+fn tools(words: &Words) -> Ui<Msg> {
+    ui {
+        row(class = "ag-lyric-tools") {
+            if !words.synced.is_empty() {
+                if words.shift != 0 { text(format("{} s {}", [float_to_str(abs(words.shift) as f64 / 1000.0, 1), str_from(if words.shift > 0 { "later" } else { "earlier" })]), class = "ag-lyric-offset") }
+                button(label = "Show the words half a second earlier", class = "ag-lyric-tool", on_click = Msg::LyricsShift(-500)) { text("Earlier") }
+                button(label = "Show the words half a second later", class = "ag-lyric-tool", on_click = Msg::LyricsShift(500)) { text("Later") }
+                if words.can_other { button(label = "Look for other words that fit better", class = "ag-lyric-tool", on_click = Msg::LyricsOther) { text("Other words") } }
             }
         }
     }
@@ -318,25 +477,32 @@ fn scene(words: &Words, elapsed: i64) -> Ui<Msg> {
 fn test_lrc_times_and_order() {
     assert(time_in("00:18") == 18000 && time_in("01:02.5") == 62500 && time_in("12:34.567") == 754567 && time_in("03:45.12") == 225120, "minutes, seconds and fractions");
     assert(time_in("ar:Artist") == -1 && time_in("00") == -1 && time_in("1:2.3456") == -1 && time_in("") == -1 && time_in("-1:00") == -1, "what is no time");
-    let text = "[ar:Someone]\n[00:20.00]Second\n[00:10]First\n[00:30.5][01:10]Twice\nno time here\n[]\n[00:05.25] Intro\n";
+    let text = "[ar:Someone]\n[00:20.00]Second\n[00:10]First\n[00:30.5][01:10]Twice\nno time here\n[]\n[00:05.25] Lead in\n";
     let lines = parse_lrc(text);
     assert(lines.len() == 5, format("{}", [int_to_str(lines.len())]));
-    assert(lines[0].words == "Intro" && lines[0].at == 5250 && lines[1].words == "First" && lines[2].words == "Second" && lines[3].at == 30500 && lines[4].at == 70000 && lines[4].words == "Twice", "in the order of their times, each time once");
+    assert(lines[0].words == "Lead in" && lines[0].at == 5250 && lines[1].words == "First" && lines[2].words == "Second" && lines[3].at == 30500 && lines[4].at == 70000 && lines[4].words == "Twice", "in the order of their times, each time once");
     assert(line_at(&lines, 0) == -1 && line_at(&lines, 5250) == 0 && line_at(&lines, 20000) == 2 && line_at(&lines, 999999) == 4, "the line sung at a moment");
     assert(parse_lrc("Just words\nwithout times").is_empty() && parse_lrc("").is_empty(), "no times, no lines");
+    // A stretch without words is shown as music signs, from whatever says so.
+    let played = parse_lrc("[00:01.00]♪ ♪ ♪\n[00:02.00](Instrumental Break)\n[00:03.00][Intro]\n[00:04.00]* guitar solo *\n[00:05.00]Interlude:\n[00:06.00]Singing solo tonight\n[00:07.00]Introverted");
+    for i in 0..5 { assert(played[i].words == MUSIC, format("line {}", [int_to_str(i)])); }
+    assert(played[5].words == "Singing solo tonight" && played[6].words == "Introverted", "words stay words");
 }
 
 fn test_lrclib_answer_is_read_and_the_nearest_recording_chosen() {
     let body = "[{\"id\":1,\"trackName\":\"Song\",\"artistName\":\"A, B\",\"duration\":200.4,\"syncedLyrics\":\"[00:01.00]H\\u00e9llo \\\"you\\\"\\n[00:02.00]Second\",\"plainLyrics\":null,\"instrumental\":false},
 { \"id\":2, \"trackName\": \"Song (Remix)\", \"duration\": 260.9, \"syncedLyrics\": null, \"plainLyrics\": \"Other words\" },
 {\"id\":3,\"duration\":203.0,\"syncedLyrics\":\"[00:01.00]A { brace } inside\",\"plainLyrics\":\"x\"}]";
-    let chosen = pick(body, 203500).unwrap();
+    let chosen = pick(body, 203500, 0).unwrap();
     assert(chosen.0 == "[00:01.00]A { brace } inside" && chosen.1 == "x", "the recording nearest in length, over one with the same name but another cut");
+    // The next fit is the other one with times, and around again.
+    assert(pick(body, 203500, 1).unwrap().0.contains("Héllo") && pick(body, 203500, 2).unwrap().0.contains("A { brace }"), "the next fit, and around");
     assert(json_string(objects(body)[0], "syncedLyrics").unwrap() == "[00:01.00]Héllo \"you\"\n[00:02.00]Second", "escapes, a code point and a quote");
     assert(json_string(objects(body)[0], "plainLyrics").is_no() && json_string(objects(body)[1], "syncedLyrics").is_no() && json_string(objects(body)[1], "nothing").is_no(), "null and missing keys");
     assert(json_number(objects(body)[1], "duration") == 260.9 && json_number(objects(body)[1], "id") == 2.0 && json_number(objects(body)[1], "trackName") == -1.0, "numbers");
-    assert(pick("[{\"duration\":100,\"plainLyrics\":\"Only plain\"}]", 102000).unwrap().1 == "Only plain", "words without times when there are no others");
-    assert(pick("[{\"duration\":100,\"syncedLyrics\":\"Another song\"}]", 130000).is_no() && pick("[]", 1000).is_no(), "a recording too different in length is not this one");
+    assert(pick("[{\"duration\":100,\"plainLyrics\":\"Only plain\"}]", 102000, 0).unwrap().1 == "Only plain", "words without times when there are no others");
+    assert(pick("[{\"duration\":100,\"syncedLyrics\":\"Another song\"}]", 130000, 0).is_no() && pick("[]", 1000, 0).is_no(), "a recording too different in length is not this one");
+    assert(pick("[{\"duration\":100,\"plainLyrics\":\"Plain\"},{\"duration\":101,\"syncedLyrics\":\"Timed\"}]", 100500, 0).unwrap().0 == "Timed", "words with times over ones nearer without");
     assert(letter(0xE9) == "é" && letter(0x0BB5) == "வ" && letter(0x1F3B5) == "🎵", "code points as text");
     // Letters of two, three and four bytes come as they are, not cut at a byte.
     assert(json_string("{\"a\":\"வணக்கம் é 🎵\"}", "a").unwrap() == "வணக்கம் é 🎵", "letters of several bytes");
@@ -384,7 +550,14 @@ fn test_words_of_files_beside_and_inside_them() {
         let none = client::lyrics(e, bare, false)?;
         assert(none.missing && none.source == "" && none.synced == "" && none.plain == "", "nothing to be had, and the network not asked");
         assert(client::lyrics(e, 999999, false).is_err(), "a track that is gone");
-        assert(client::call(e, "POST", "/lyrics?id=1", "").is_err(), "words are only read");
+        assert(client::call(e, "DELETE", "/lyrics?id=1", "").is_err(), "words are read, moved or replaced, in no other way");
+        // The words can be shown later than their times say, and that is kept.
+        client::lyrics_shift(e, timed, 1500);
+        let moved = client::lyrics(e, timed, false)?;
+        assert(moved.shift == 1500 && !moved.can_other && moved.synced == from_tags.synced, "a shift is kept, and words from a file have no others");
+        let replaced = client::lyrics_other(e, timed, false)?;
+        assert(replaced.shift == 1500 && replaced.synced == from_tags.synced, "without the network, other words are the same words");
+        assert(client::lyrics_other(e, 999999, false).is_err(), "a track that is gone");
         // What was found once is kept: the file beside the recording can go.
         remove_file(side.clone());
         let kept = client::lyrics(e, near, false)?;
@@ -400,32 +573,72 @@ fn test_lyrics_scene_follows_the_playhead() {
     let lines = parse_lrc("[00:10.00]Ten\n[00:20.00]Twenty\n[00:30.00]Thirty\n[00:40.00]Forty");
     let mut m = player::fixture(1);
     m.stage = player::Stage::Lyrics;
-    m.lyrics = Words { track: 1, synced: lines, plain: str_new(), source: str_new(), looking: false };
+    m.lyrics = timed(lines);
     let mut w = player::window(m);
-    assert(w.has_text("Ten") && w.has_text("Twenty") && !w.has_text("Thirty") && !w.has_text("Forty"), "before the first line, the first ones are in sight");
-    w.model.elapsed = 25000;
-    w.refresh();
-    assert(w.has_text("Ten") && w.has_text("Twenty") && w.has_text("Thirty") && w.has_text("Forty"), "the lines around the one being sung");
-    w.model.elapsed = 60000;
-    w.refresh();
-    assert(!w.has_text("Ten") && w.has_text("Twenty") && w.has_text("Forty"), "after the last line, the last ones stay");
+    // Before the first line the block stands low, and the first two lines are on the stage.
+    assert(in_stage(lift_of(-1), 0) && in_stage(lift_of(-1), 1) && !in_stage(lift_of(-1), 2), "before the first line, the first ones are in sight");
+    assert(w.has_text("Ten") && w.has_text("Twenty"), "the rows are made");
+    // The third line being sung, all four are on the stage, with it in the middle.
+    assert(in_stage(lift_of(2), 0) && in_stage(lift_of(2), 3), "the lines around the one being sung");
+    // After the last line the block stands high, and the last ones stay.
+    assert(!in_stage(lift_of(3), 0) && in_stage(lift_of(3), 1) && in_stage(lift_of(3), 3), "after the last line, the last ones stay");
     // A text without times is shown whole, to read at one's own pace.
-    w.model.lyrics = Words { track: 1, synced: Vec::new(), plain: str_from("First stanza\n\nSecond stanza"), source: str_from("tags"), looking: false };
+    w.model.lyrics = timed(Vec::new());
+    w.model.lyrics.plain = str_from("First stanza\n\nSecond stanza");
+    w.model.lyrics.source = str_from("tags");
     w.refresh();
     assert(w.has_text("First stanza") && w.has_text("Second stanza"), "words without times");
-    w.model.lyrics = Words { track: 1, synced: Vec::new(), plain: str_new(), source: str_new(), looking: true };
+    w.model.lyrics = timed(Vec::new());
+    w.model.lyrics.looking = true;
     w.refresh();
     assert(w.has_text("Looking for lyrics…"), "while they are sought");
-    w.model.lyrics = Words { track: 1, synced: Vec::new(), plain: str_new(), source: str_new(), looking: false };
+    w.model.lyrics = timed(Vec::new());
     w.refresh();
     assert(w.has_text("No lyrics for this song"), "when there are none");
     w.model.lyrics = nothing();
     w.refresh();
     assert(w.has_text("Play a track to see its words"), "with no track");
     // An answer about a track that is no longer current changes nothing.
-    show(&mut w.model.lyrics, 7, Result::Ok(Record { synced: str_from("[00:01.00]Late"), plain: str_new(), source: str_new(), missing: false }));
+    show(&mut w.model.lyrics, 7, Result::Ok(Record { synced: str_from("[00:01.00]Late"), plain: str_new(), source: str_new(), missing: false, shift: 0, can_other: false }));
     assert(w.model.lyrics.synced.is_empty(), "a late answer is left");
 }
+
+fn test_lyrics_scroll_and_offset() {
+    let lines = parse_lrc("[00:10.00]Ten\n[00:20.00]Twenty\n[00:30.00]Thirty\n[00:40.00]Forty\n[00:50.00]Fifty");
+    let mut m = player::fixture(1);
+    m.stage = player::Stage::Lyrics;
+    m.lyrics = timed(lines);
+    let mut w = player::window(m);
+    // The line being sung is in the middle of the stage, and the ones before it higher.
+    w.model.elapsed = 30000;
+    w.refresh();
+    assert(w.has_text("Ten") && w.has_text("Fifty") && w.has_text("Back to now") == false, "five rows around the one being sung, following the music");
+    assert(lift_of(2) == STAGE / 2 - ROW / 2 - 2 * ROW, "the block is lifted so that the third line is in the middle");
+    // The words come half a second late for this recording: the shift moves them.
+    let inbox = w.inbox.clone();
+    player::update(&mut w.model, Msg::LyricsShift(500), &inbox);
+    assert(w.model.lyrics.shift == 500 && line_at(&w.model.lyrics.synced, 30000 - 500) == 1, "shown later: at 30 s the words are still at the second line");
+    w.refresh();
+    assert(w.has_text("0.5 s later") && w.has_text("Earlier") && w.has_text("Later") && !w.has_text("Other words"), "the tools are there, and other words only when the network may know more");
+    w.model.lyrics.can_other = true;
+    w.refresh();
+    assert(w.has_text("Other words"), "other words can be looked for");
+    // Scrolling holds the words where they stand, until the user comes back or leaves them alone.
+    w.model.elapsed = 25000;
+    let held = lift_of(line_at(&w.model.lyrics.synced, 25000 - 500));
+    player::update(&mut w.model, Msg::LyricsScroll(120.0), &inbox);
+    assert(w.model.lyrics.frozen == held, "the block stands where it was");
+    w.model.elapsed = 45000;
+    w.refresh();
+    assert(w.has_text("Back to now") && in_stage(held, 2) && !in_stage(held, 4), "the music goes on, and the words stay where they were");
+    let token = w.model.lyrics.token;
+    player::update(&mut w.model, Msg::LyricsSettle(token), &inbox);
+    assert(w.model.lyrics.frozen == -1, "left alone, they follow again");
+    player::update(&mut w.model, Msg::LyricsScroll(80.0), &inbox);
+    player::update(&mut w.model, Msg::LyricsScroll(0.0), &inbox);
+    assert(w.model.lyrics.frozen == -1, "back at the top, at once");
+}
+
 
 
 
