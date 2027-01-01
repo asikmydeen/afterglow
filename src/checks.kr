@@ -61,6 +61,16 @@ fn exercise_window(e: &Endpoint) -> Result<(), String> {
     w.click("Play");
     while w.model.pending { w.wait(); }
     assert(w.model.playing, "a track imported from disk plays");
+    // The title of the stage leads to the album of the track being played.
+    let played_album = w.model.queue[w.model.at].album;
+    w.click("Open the album audio");
+    while w.model.busy { w.wait(); }
+    assert(w.model.library.kind == "album" && w.model.library.id == played_album && w.has_text("transport"), "the title opens the album of the playing track");
+    w.click("Pause transport");
+    assert(!w.model.playing, "playback goes on from the album the title led to");
+    w.click("Play transport");
+    while w.model.pending { w.wait(); }
+    assert(w.model.playing, "playback resumes from the album list");
     w.click("Forward 10 seconds");
     w.click("Pause");
     assert(!w.model.playing && w.model.elapsed >= 9900, "native transport pauses at the new position");

@@ -286,7 +286,7 @@ fn sample(lines: str) -> std::ui::test::Window<Model, Msg> {
         let f = line.split("|");
         let id = tracks.len() + 1;
         let s = tunemind::sound::Sound { loudness: f[4].to_float(), brightness: 1000.0, beat: 0.5, tempo: f[5].to_float(), bass: 0.1 };
-        tracks.push(Track { id: id, album: 7, number: 0, disc: 0, title: f[0].clone(), artist: f[1].clone(), path: str_from("/nowhere.wav"), duration: 60000, art: 0, cover: str_new() });
+        tracks.push(Track { id: id, album: 7, number: 0, disc: 0, title: f[0].clone(), artist: f[1].clone(), path: str_from("/nowhere.wav"), duration: 60000, art: 0, cover: str_new(), people: Vec::new() });
         songs.push(Song { id: id, title: f[0].clone(), artist: f[1].clone(), album: str_from("Album"), genre: f[2].clone(), year: f[3].to_int(), added: id, plays: 0, played: 0, sound: tunemind::sound::encode(&s) });
     }
     m.library.tracks = queue::copy(&tracks);

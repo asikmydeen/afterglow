@@ -525,7 +525,6 @@ fn test_words_of_files_beside_and_inside_them() {
 fn test_lyrics_scene_follows_the_playhead() {
     let lines = parse_lrc("[00:10.00]Ten\n[00:20.00]Twenty\n[00:30.00]Thirty\n[00:40.00]Forty");
     let mut m = player::fixture(1);
-    m.stage = player::Stage::Lyrics;
     m.lyrics = timed(lines);
     let mut w = player::window(m);
     // Before the first line the list stands at its top, and every line of the song is in it.
@@ -562,7 +561,6 @@ fn test_lyrics_scene_follows_the_playhead() {
 fn test_lyrics_list_scrolls_and_follows() {
     let lines = parse_lrc("[00:10.00]Ten\n[00:20.00]Twenty\n[00:30.00]Thirty\n[00:40.00]Forty\n[00:50.00]Fifty\n[01:00.00]Sixty");
     let mut m = player::fixture(1);
-    m.stage = player::Stage::Lyrics;
     m.lyrics = timed(lines);
     let mut w = player::window(m);
     w.model.elapsed = 30000;

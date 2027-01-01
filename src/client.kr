@@ -475,7 +475,7 @@ fn test_import_reads_numbers_and_removal_leaves_files_alone() {
                 assert(songs.len() == a.count && songs[0].artist == a.name, "each artist has the counted tracks");
                 credited += a.count;
             }
-            assert(credited == 3, "every track has an artist");
+            assert(credited == 2, "both named recordings are one artist's, and the one without an artist is nobody's");
             let mix = create_playlist(e, "Mix")?;
             for t in &everything { add_to_playlist(e, mix, t.id)?; }
 

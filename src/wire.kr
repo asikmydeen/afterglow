@@ -24,10 +24,17 @@ fn playlist(p: &Playlist) -> String {
 }
 
 // The cover is always there, also when empty, so that the numbers behind it have a fixed column.
+/// A track, with the people of its credit in an eleventh field. Each name is percent-encoded, and
+/// a unit separator stands between them: it is in none, and it does not end the line of the record.
+const BETWEEN: str = "%1F";
+
 fn track(t: &Track) -> String {
-    format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", [int_to_str(t.id), int_to_str(t.album), std::http::encode(t.title),
+    let mut encoded: Vec<String> = Vec::new();
+    for person in &t.people { encoded.push(std::http::encode(person)); }
+    let joined = encoded.join(BETWEEN);
+    format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", [int_to_str(t.id), int_to_str(t.album), std::http::encode(t.title),
         std::http::encode(t.artist), std::http::encode(t.path), int_to_str(t.duration), int_to_str(t.art), std::http::encode(t.cover),
-        int_to_str(t.number), int_to_str(t.disc)])
+        int_to_str(t.number), int_to_str(t.disc), joined])
 }
 
 fn artist(a: &Artist) -> String { format("{}\t{}", [std::http::encode(a.name), int_to_str(a.count)]) }
@@ -67,11 +74,18 @@ fn tracks(body: str) -> Result<Vec<Track>, String> {
     let mut out: Vec<Track> = Vec::new();
     for line in body.lines() {
         let f = line.split("\t");
-        let is_numbered = f.len() == 10;
+        let is_numbered = f.len() == 10 || f.len() == 11;
         if !is_numbered && f.len() != 7 && f.len() != 8 { return Result::Err(str_from("Invalid track record.")); }
+        let mut people: Vec<String> = Vec::new();
+        // Only a record of this version says who is in the credit.
+        if f.len() == 11 && f[10] != "" {
+            for person in f[10].split(BETWEEN) { if person != "" { people.push(std::http::decode(person)); } }
+        }
+        if people.len() < 2 { people = Vec::new(); }
         out.push(Track { id: number(f[0])?, album: number(f[1])?,
             number: if is_numbered { number(f[8])? } else { 0 }, disc: if is_numbered { number(f[9])? } else { 0 },
-            title: std::http::decode(f[2]), artist: std::http::decode(f[3]), path: std::http::decode(f[4]), duration: number(f[5])?, art: number(f[6])?, cover: optional_cover(&f, 7) });
+            title: std::http::decode(f[2]), artist: std::http::decode(f[3]), path: std::http::decode(f[4]), duration: number(f[5])?, art: number(f[6])?, cover: optional_cover(&f, 7),
+            people: people });
     }
     Result::Ok(out)
 }
@@ -109,8 +123,18 @@ fn test_detail_wire_roundtrip() {
     assert(details("").unwrap().is_empty() && details("1\tx").is_err() && details("1\tx\ty\t0\t0\t0\t").is_err(), "malformed records are refused");
 }
 
+fn test_people_of_a_credit_survive_the_wire() {
+    let mut t = Track { id: 2, album: 4, number: 0, disc: 0, title: str_from("Duet"), artist: str_from("Émile feat. Zoë"), path: str_from("/c"), duration: 9, art: -1, cover: str_new(), people: Vec::new() };
+    t.people.push(str_from("Émile"));
+    t.people.push(str_from("Zoë + 100%"));
+    let decoded = tracks(track(&t)).unwrap();
+    assert(decoded.len() == 1 && decoded[0].people.len() == 2 && decoded[0].people[0] == "Émile" && decoded[0].people[1] == "Zoë + 100%", "one record keeps the people of a credit, with accents and special signs");
+    let one = tracks(track(&Track { id: 2, album: 4, number: 1, disc: 0, title: str_from("A"), artist: str_from("B"), path: str_from("/c"), duration: 9, art: -1, cover: str_new(), people: Vec::new() })).unwrap();
+    assert(one[0].people.is_empty() && one[0].number == 1, "a track of one artist has no people, and keeps its number");
+}
+
 fn test_track_numbers_and_artists_wire_roundtrip() {
-    let mut t = Track { id: 2, album: 4, number: 11, disc: 3, title: str_from("A"), artist: str_from("B"), path: str_from("/c"), duration: 9, art: -1, cover: str_new() };
+    let mut t = Track { id: 2, album: 4, number: 11, disc: 3, title: str_from("A"), artist: str_from("B"), path: str_from("/c"), duration: 9, art: -1, cover: str_new(), people: Vec::new() };
     let bare = tracks(track(&t)).unwrap();
     assert(bare[0].number == 11 && bare[0].disc == 3 && bare[0].cover == "", "numbers without a cover");
     t.cover = str_from("/d.jpg");
@@ -123,7 +147,7 @@ fn test_track_numbers_and_artists_wire_roundtrip() {
 
 fn test_track_wire_roundtrip() {
     let t = Track { id: 2, album: 4, number: 0, disc: 0, title: str_from("Hôtel\t\n100% +"), artist: str_from("楽団"),
-        path: str_from("/Mix & Match/My song.m4a"), duration: 1200, art: 5, cover: str_from("/covers/楽団 + 100%.jpg") };
+        path: str_from("/Mix & Match/My song.m4a"), duration: 1200, art: 5, cover: str_from("/covers/楽団 + 100%.jpg"), people: Vec::new() };
     let decoded = tracks(track(&t)).unwrap();
     assert(decoded.len() == 1 && decoded[0].title == t.title && decoded[0].artist == t.artist && decoded[0].path == t.path && decoded[0].cover == t.cover, "metadata survives transport");
     assert(tracks("").unwrap().len() == 0 && tracks("broken").is_err(), "empty or malformed responses");

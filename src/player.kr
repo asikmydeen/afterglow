@@ -17,7 +17,7 @@ struct Model {
     choose_import: fn() -> Result<Vec<String>, String>, choosing: bool,
     queue: Vec<Track>, at: i64, elapsed: i64, scrub: i64, duration: i64, volume: i64, previous_volume: i64, loaded: bool, playing: bool, pending: bool, generation: i64, deck: deck::Deck,
     busy: bool, error: String, notice: String, editor: String, name: String, add_track: i64, destination: i64,
-    stage: Stage, bands: [i64; 12], repeat: Repeat,
+    bands: [i64; 12], repeat: Repeat,
     lyrics: lyrics::Words, online: bool, // the words of the current track, and whether the network may be asked for them
     outputs: Vec<audio::Output>, output: String, // the devices that sound can come out of, and the one chosen, or "" for the one of the system
     query: String, search_id: i64, searching: bool, results: Vec<Track>, search_error: String, show_queue: bool,
@@ -28,15 +28,12 @@ struct Model {
 
 enum Repeat { Off, All, One }
 
-/// What the stage shows: the record, the frequency levels, or the words of the song.
-enum Stage { Turntable, Spectrum, Lyrics }
-
 enum Msg {
     Browse(String, i64), Ready(Result<Library, String>), Import, PickedImport(Result<Vec<String>, String>),
     Choose(i64), Toggle, Skip(i64), Seek(i64), SeekTo(i64), Scrub(i64), Volume(i64), SetVolume(i64), Mute, Tick(i64),
     Sound(audio::Event), Decoded(i64, Result<String, String>), Pressed(media::Command),
     NewPlaylist, AddTo(i64), Name(String), Destination(i64), Commit, Dismiss, Remove(i64), ConfirmRemove(i64), Nothing,
-    StageMode(Stage), CycleRepeat, ShowQueue, Shuffle, Query(String), Indexed(Result<smart::Snapshot, String>), MakeMix, AskModel(i64), Thought(String), AnotherMix, SaveMix, OpenMix(String), Measured(i64, String, String),
+    CycleRepeat, ShowQueue, Shuffle, Query(String), Indexed(Result<smart::Snapshot, String>), MakeMix, AskModel(i64), Thought(String), AnotherMix, SaveMix, OpenMix(String), Measured(i64, String, String),
     Lyrics(i64, Result<lyrics::Record, String>), LyricsScroll(std::ui::Scroll), LyricsBack, LyricsOther,
     OnlineLyrics, Output(String), Outputs, SoundSettings,
     ChooseCover, PickedCover(i64, Maybe<String>), RenamePlaylist, DeletePlaylist, ConfirmDelete(i64),
@@ -55,7 +52,7 @@ fn start(endpoint: &Endpoint, albums: Vec<Album>, playlists: Vec<Playlist>) -> M
         queue: Vec::new(), at: -1, elapsed: 0, scrub: -1, duration: 0,
         volume: 65, previous_volume: 65, loaded: false, playing: false, pending: false, generation: 0, deck: deck::open(), busy: false, error: str_from(""), notice: str_from(""),
         editor: str_from(""), name: str_from(""), add_track: 0, destination: 0,
-        stage: Stage::Turntable, bands: [0; 12], repeat: Repeat::Off, lyrics: lyrics::nothing(), online: true, outputs: Vec::new(), output: str_new(),
+        bands: [0; 12], repeat: Repeat::Off, lyrics: lyrics::nothing(), online: true, outputs: Vec::new(), output: str_new(),
         query: str_new(), search_id: 0, searching: false, results: Vec::new(), search_error: str_new(), show_queue: false,
         settings: Maybe::No, unsaved: false, saving: false, mind: smart::open(), import_id: 0, listening: str_new(),
     }
@@ -175,15 +172,6 @@ fn reset_browse(m: &mut Model) {
 
 fn repeat_label(mode: &Repeat) -> str {
     match mode { Repeat::Off => "Repeat off", Repeat::All => "Repeat all", Repeat::One => "Repeat one" }
-}
-
-/// Whether the stage shows this scene, for the marks in the View menu.
-fn shown(m: &Model, stage: Stage) -> bool {
-    match m.stage {
-        Stage::Turntable => match stage { Stage::Turntable => true, _ => false },
-        Stage::Spectrum => match stage { Stage::Spectrum => true, _ => false },
-        Stage::Lyrics => match stage { Stage::Lyrics => true, _ => false },
-    }
 }
 
 fn shuffle_from(m: &mut Model, first: i64) {
@@ -356,7 +344,6 @@ fn handle(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
             if m.busy || m.editor != "" { inbox.send_later(async { sleep_ms(250); Msg::Opened(paths) }); }
             else { import(m, paths, true, inbox); }
         }
-        Msg::StageMode(stage) => { m.stage = stage; m.unsaved = true; }
         Msg::OnlineLyrics => {
             m.online = !m.online;
             m.unsaved = true;
@@ -626,6 +613,11 @@ fn track_count(n: i64) -> String {
     format("{} {}", [int_to_str(n), str_from(if n == 1 { "track" } else { "tracks" })])
 }
 
+fn album_title(m: &Model, id: i64) -> String {
+    for a in m.library.albums { if a.id == id { return a.title.clone(); } }
+    str_new()
+}
+
 fn palette(art: i64, album: i64) -> i64 {
     if art >= 0 { art % 6 } else { album % 6 }
 }
@@ -634,7 +626,7 @@ fn view(m: &Model) -> Ui<Msg> {
     let blocked = m.busy || m.editor != "";
     let rows = tracks_in_view(m);
     let active = m.at >= 0 && m.at < m.queue.len();
-    let mut featured = Track { id: 0, album: 0, number: 0, disc: 0, title: str_from(if m.library.albums.is_empty() { "Your music library" } else { "Choose a track" }), artist: str_new(), path: str_new(), duration: 0, art: -1, cover: str_new() };
+    let mut featured = Track { id: 0, album: 0, number: 0, disc: 0, title: str_from(if m.library.albums.is_empty() { "Your music library" } else { "Choose a track" }), artist: str_new(), path: str_new(), duration: 0, art: -1, cover: str_new(), people: Vec::new() };
     if active { featured = m.queue[m.at]; } else if !rows.is_empty() { featured = rows[0]; }
     // A queue can outlive a cover edit, so resolve its album against the current catalog.
     if active {
@@ -665,11 +657,6 @@ fn view(m: &Model) -> Ui<Msg> {
             item("Look for Other Lyrics", disabled = !m.lyrics.can_other || m.lyrics.looking, on_click = Msg::LyricsOther)
             separator()
             item("AirPlay or Another Output…", on_click = Msg::SoundSettings)
-        }
-        menu("View") {
-            item("Turntable", shortcut = "cmd+1", checked = shown(m, Stage::Turntable), on_click = Msg::StageMode(Stage::Turntable))
-            item("Spectrum", shortcut = "cmd+2", checked = shown(m, Stage::Spectrum), on_click = Msg::StageMode(Stage::Spectrum))
-            item("Lyrics", shortcut = "cmd+3", checked = shown(m, Stage::Lyrics), on_click = Msg::StageMode(Stage::Lyrics))
         }
         menu("Library") {
             item("Change Album Artwork", disabled = blocked || m.library.kind != "album" || m.library.id == 0 || m.show_queue || m.query != "", on_click = Msg::ChooseCover)
@@ -706,7 +693,8 @@ fn view(m: &Model) -> Ui<Msg> {
             if !m.busy && m.notice == "" && m.editor == "" && m.listening != "" { text(m.listening, class = "status") }
             if m.error != "" && m.editor == "" { row(class = "failure") { text(m.error, class = "error-copy")
                 button(on_click = back(m), disabled = blocked, class = "quiet-button") { text("Reload library") } } }
-            stage::view(featured.title, featured.artist, featured.cover, if featured.id == 0 { -1 } else { palette(featured.art, featured.album) }, state, m.playing, &m.stage, &m.bands, &m.lyrics, m.elapsed)
+            stage::view(featured.title, &stage::Now { album: if featured.id == 0 { 0 } else { featured.album }, album_title: album_title(m, featured.album), artist: featured.artist.clone(), people: featured.people }, featured.cover,
+                        if featured.id == 0 { -1 } else { palette(featured.art, featured.album) }, state, m.playing, &m.bands, &m.lyrics, m.elapsed)
             row(class = "library-body") {
                 shelf(m, blocked)
                 track_browser(m, &rows)
@@ -1044,7 +1032,7 @@ fn fixture(count: i64) -> Model {
     let mut m = start(&endpoint, albums, playlists);
     for i in 0..count {
         m.library.tracks.push(Track { id: i + 1, album: 7, number: i + 1, disc: 0, title: format("Cut {}", [int_to_str(i + 1)]), artist: str_from("Test artist"),
-                                      path: str_from("/afterglow-missing-test-song.wav"), duration: 92000, art: 0, cover: str_new() });
+                                      path: str_from("/afterglow-missing-test-song.wav"), duration: 92000, art: 0, cover: str_new(), people: Vec::new() });
     }
     m
 }
@@ -1129,14 +1117,8 @@ fn test_queue_order_and_modes() {
     let second = m.queue[1].id;
     let playing = m.queue[2].id;
     let mut w = window(m);
-    w.click("Spectrum");
-    assert(shown(&w.model, Stage::Spectrum) && w.has_text("Treble"), "spectrum selector changes the native scene");
-    w.choose_menu("View/Turntable");
-    assert(shown(&w.model, Stage::Turntable), "keyboard menu switches back to the turntable");
-    w.choose_menu("View/Lyrics");
-    assert(shown(&w.model, Stage::Lyrics) && w.has_text("Play a track to see its words"), "the words of the song have a scene of their own");
-    w.click("Turntable");
-    assert(shown(&w.model, Stage::Turntable), "and the turntable is one click away");
+    // The record of a track without artwork is a drawn sleeve, with no label of its own: the title stands for it.
+    assert(w.has_text("Treble") && w.has_text("Play a track to see its words") && w.has_text("Cut 3"), "one stage shows the levels, the words and the record together");
     w.click("Show queue");
     w.click("Shuffle");
     let mut ids: Vec<i64> = Vec::new();
@@ -1409,7 +1391,6 @@ fn test_space_and_session() {
     w.press("", std::ui::key(KeyCode::Text(str_from(" "))));
     w.slide("Volume", 40);
     w.click("Cycle repeat");
-    w.click("Spectrum");
     w.model.output = str_from("AirPods of the user");
     let mut s = std::settings::Settings { app: str_from("Afterglow test"), names: Vec::new(), values: Vec::new(), problem: str_new(), is_broken: false };
     session::write(&mut s, &w.model);
@@ -1417,27 +1398,21 @@ fn test_space_and_session() {
 
     let mut later = fixture(0);
     session::restore(&mut later, &s, &tracks);
-    assert(queue_ids(&later) == "1,2,3" && later.at == 0 && abs(later.elapsed - 12000) < 300 && later.volume == 40 && shown(&later, Stage::Spectrum) && !later.playing &&
+    assert(queue_ids(&later) == "1,2,3" && later.at == 0 && abs(later.elapsed - 12000) < 300 && later.volume == 40 && !later.playing &&
         later.output == "AirPods of the user", "all is back, and quiet");
-    // The scene is remembered by name, and the first release kept it as a yes or no.
+    // Whether the network may be asked for words is remembered on its own.
     let mut words = s.clone();
-    words.set("stage", "lyrics");
     words.set_bool("lyrics_online", false);
     let mut sung = fixture(0);
     session::restore(&mut sung, &words, &tracks);
-    assert(shown(&sung, Stage::Lyrics) && !sung.online, "the scene and the network choice are remembered");
-    // A setting that names the scene wins over the old one, which only said whether it was the spectrum.
-    let mut named = s.clone();
-    named.set("stage", "turntable");
-    named.set_bool("spectrum", true);
-    let mut earlier = fixture(0);
-    session::restore(&mut earlier, &named, &tracks);
-    assert(shown(&earlier, Stage::Turntable), "the named scene");
+    assert(!sung.online, "the network choice is remembered");
+    // A setting left by an earlier version, of a scene chosen, is simply ignored.
     let mut legacy = std::settings::Settings { app: str_from("Afterglow test"), names: Vec::new(), values: Vec::new(), problem: str_new(), is_broken: false };
+    legacy.set("stage", "lyrics");
     legacy.set_bool("spectrum", true);
     let mut first = fixture(0);
     session::restore(&mut first, &legacy, &tracks);
-    assert(shown(&first, Stage::Spectrum) && first.online, "a library of the first release still opens on the spectrum");
+    assert(first.online, "a library of an earlier version still opens");
     let mut second = window(later);
     assert(second.has_text("Repeat all") && second.has_text("Paused"), "the window shows it");
     second.click("Play");

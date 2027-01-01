@@ -2,7 +2,7 @@
 //! and queue edits only ever change what comes next, and tracks still follow without a gap.
 use audio::Event;
 use catalog::Track;
-use player::{Model, Msg, Repeat, Stage};
+use player::{Model, Msg, Repeat};
 use std::result::{Maybe, Result};
 use std::task::on_thread;
 use std::ui::Inbox;
@@ -352,8 +352,7 @@ fn playing(m: &mut Model, inbox: &Inbox<Msg>) {
 /// The spectrum moves with the sound, and nothing runs while it is quiet.
 fn later(m: &Model, inbox: &Inbox<Msg>) {
     let generation = m.generation;
-    let wait = if let Stage::Spectrum = m.stage { 33 } else { 80 };
-    inbox.send_later(async { sleep_ms(wait); Msg::Tick(generation) });
+    inbox.send_later(async { sleep_ms(33); Msg::Tick(generation) });
 }
 
 /// A track was played once half of it, or half a minute, was heard.

@@ -1,5 +1,6 @@
 //! Local music library. Prepared statements release their SQLite handle when their Krait scope ends.
 use catalog::{Album, Artist, Detail, Playlist, Track};
+use std::map::Map;
 use std::result::{Maybe, Result};
 use std::vec::Vec;
 
@@ -360,25 +361,89 @@ fn all_tracks(db: Ptr) -> Result<Vec<Track>, String> {
     track_rows(db, &q)
 }
 
-/// The tracks credited to exactly this artist, in the order of `all_tracks`.
+/// The people in one credit, in the order written. A comma separates them, and so does "feat.",
+/// "ft." or "featuring" before a guest. "A, B, C" is three and "A feat. B" is two.
+/// "A & B" and "A and B" stay one name, for a band is written that way: Simon & Garfunkel.
+/// "Local files" and "Various Artists" say that nobody is named, so they name no one.
+fn people(name: str) -> Result<Vec<String>, String> {
+    let mut names: Vec<String> = Vec::new();
+    for part in name.split(",") {
+        // Where each person of this part begins: at its start, and after each mark that stands
+        // as a word of its own. A mark follows a space or an opening bracket, so that byte is the
+        // start of a letter, and every cut is between letters.
+        let mut starts: Vec<i64> = Vec::new();
+        for i in 1..part.len() {
+            let before = part.byte(i - 1);
+            if before != b' ' && before != b'(' && before != b'[' { continue; }
+            for word in ["featuring", "feat.", "feat", "ft.", "ft"] {
+                let end = i + word.len();
+                if !same_letters(part, i, word) || end >= part.len() || part.byte(end) != b' ' { continue; }
+                starts.push(i);
+                break;
+            }
+        }
+        let mut from = 0;
+        for at in starts {
+            names.push(str_from(part.slice(from, at).trim()));
+            from = at;
+        }
+        names.push(str_from(part.slice(from, part.len()).trim()));
+    }
+    // An opening bracket before a guest belongs to neither: "A (feat. B)" is A and B.
+    let mut cleaned: Vec<String> = Vec::new();
+    for person in names {
+        let mut one = person;
+        while one.ends_with("(") || one.ends_with("[") { one = str_from(one.slice(0, one.len() - 1).trim()); }
+        one = str_from(one.trim());
+        for word in ["featuring ", "feat. ", "feat ", "ft. ", "ft "] {
+            if same_letters(one, 0, word) { one = str_from(one.slice(word.len(), one.len()).trim()); }
+        }
+        if one == NO_ARTIST || one == MANY_ARTISTS { one = str_new(); }
+        if one != "" && !cleaned.contains(&one) { cleaned.push(one); }
+    }
+    Result::Ok(cleaned)
+}
+
+/// The people of a credit when there are several, for links to each of them. Empty otherwise.
+fn named_people(credit: str) -> Result<Vec<String>, String> {
+    let names = people(credit)?;
+    Result::Ok(if names.len() > 1 { names } else { Vec::new() })
+}
+
+/// The tracks of one person: every track where they are credited, alone or with others,
+/// in the order of `all_tracks`. A name without case or accents still finds them.
 fn artist_tracks(db: Ptr, name: str) -> Result<Vec<Track>, String> {
-    let q = prepare(db, track_query("tracks t", format("WHERE t.artist=? ORDER BY t.album, {}", [str_from(ALBUM_ORDER)])))?;
-    bind_text(db, &q, 1, name)?;
-    let items = track_rows(db, &q)?;
+    let wanted = name_key(name)?;
+    let q = prepare(db, track_query("tracks t", format("WHERE t.artist<>'' ORDER BY t.album, {}", [str_from(ALBUM_ORDER)])))?;
+    let all = track_rows(db, &q)?;
+    let mut items: Vec<Track> = Vec::new();
+    for t in all {
+        for person in people(t.artist.clone())? {
+            if name_key(person)? == wanted { items.push(t.clone()); break; }
+        }
+    }
     if items.is_empty() { return Result::Err(str_from("Artist not found")); }
     Result::Ok(items)
 }
 
 struct Named { key: String, artist: Artist }
 
-/// Track artists by name without regard to case or accents. Different spellings stay different artists.
+/// The people of the library, each with the tracks they are on, alone or with others.
+/// Sorted by name without regard to case or accents. Different spellings stay different artists.
 fn artists(db: Ptr) -> Result<Vec<Artist>, String> {
-    let q = prepare(db, "SELECT artist,count(*) FROM tracks GROUP BY artist")?;
+    let q = prepare(db, "SELECT artist FROM tracks WHERE artist<>''")?;
     let mut found: Vec<Named> = Vec::new();
+    let mut counts: Map<String, i64> = Map::new();
+    // The first spelling seen stands for all that fold to the same name.
+    let mut names: Map<String, String> = Map::new();
     while next_row(db, &q)? {
-        let name = column_text(db, &q, 0)?;
-        found.push(Named { key: folded(name)?, artist: Artist { name: name, count: sqlite3_column_int64(&q, 1) } });
+        for person in people(column_text(db, &q, 0)?)? {
+            let key = name_key(&person)?;
+            if !counts.contains(&key) { names.insert(&key, person); }
+            counts.insert(&key, counts.get_or(&key, 0) + 1);
+        }
     }
+    for key in counts.keys() { found.push(Named { key: key.clone(), artist: Artist { name: names.get(&key), count: counts.get(&key) } }); }
     found.sort_by(|a: &Named, b: &Named| -> bool { a.key < b.key || a.key == b.key && a.artist.name < b.artist.name });
     let mut items: Vec<Artist> = Vec::new();
     for entry in found { items.push(entry.artist); }
@@ -388,7 +453,7 @@ fn artists(db: Ptr) -> Result<Vec<Artist>, String> {
 fn track_row(db: Ptr, q: &Statement) -> Result<Track, String> {
     Result::Ok(Track { id: sqlite3_column_int64(q, 0), album: sqlite3_column_int64(q, 1), number: sqlite3_column_int64(q, 8), disc: sqlite3_column_int64(q, 9),
         title: column_text(db, q, 2)?, artist: column_text(db, q, 3)?, path: column_text(db, q, 4)?, duration: sqlite3_column_int64(q, 5),
-        art: sqlite3_column_int64(q, 6), cover: column_text(db, q, 7)? })
+        art: sqlite3_column_int64(q, 6), cover: column_text(db, q, 7)?, people: named_people(column_text(db, q, 3)?)? })
 }
 
 fn search_text(data: Ptr, size: i64) -> Result<SearchText, String> {
@@ -1648,6 +1713,23 @@ fn titles(rows: Vec<Track>) -> String {
     out.join(" ")
 }
 
+fn test_artists_are_people() {
+    let db = open(":memory:").unwrap();
+    let album = add_album(db, "Nenjukkule", "A.R. Rahman", -1).unwrap();
+    let together = numbered(db, album, "Nenjukkule", "A.R. Rahman, Shakthisree Gopalan, Vairamuthu", 0, 1);
+    let alone = numbered(db, album, "Solo", "A.R. Rahman", 0, 2);
+    let guest = numbered(db, album, "Duet", "Shakthisree Gopalan feat. A.R. Rahman", 0, 3);
+    numbered(db, album, "Band", "Simon & Garfunkel", 0, 4);
+    let names = artists(db).unwrap();
+    let mut joined: Vec<String> = Vec::new();
+    for a in names { joined.push(format("{}:{}", [a.name.clone(), int_to_str(a.count)])); }
+    assert(joined.join(" ") == "A.R. Rahman:3 Shakthisree Gopalan:2 Simon & Garfunkel:1 Vairamuthu:1", "each person counts every track they are on, and a band with an ampersand is one");
+    assert(titles(artist_tracks(db, "A.R. Rahman").unwrap()) == "Nenjukkule Solo Duet", "one person has the tracks they share with others");
+    assert(artist_tracks(db, "a.r. rahman").unwrap().len() == 3 && artist_tracks(db, "Nobody").is_err(), "a name matches without case, and an unknown one is not found");
+    let _ = (together, alone, guest);
+    close(db);
+}
+
 fn test_album_order_and_browsing() {
     let db = open(":memory:").unwrap();
     let album = add_album(db, "Double", "Various", -1).unwrap();
@@ -1668,8 +1750,9 @@ fn test_album_order_and_browsing() {
     let names = artists(db).unwrap();
     let mut joined: Vec<String> = Vec::new();
     for a in names { joined.push(format("{}:{}", [a.name.clone(), int_to_str(a.count)])); }
-    assert(joined.join(" ") == "ABBA:1 abba:1 émile:1 Émilie:2 Zed:2", "artists sort without regard to case and count their tracks");
-    assert(titles(artist_tracks(db, "Émilie").unwrap()) == "1-2 1-10" && titles(artist_tracks(db, "ABBA").unwrap()) == "single", "an artist has the tracks with this exact credit");
+    // "émile" and "Émilie" are different names, and stay two people; "ABBA" and "abba" are one.
+    assert(joined.join(" ") == "ABBA:2 émile:1 Émilie:2 Zed:2", "artists sort and count without regard to case or accents");
+    assert(titles(artist_tracks(db, "Émilie").unwrap()) == "1-2 1-10" && titles(artist_tracks(db, "abba").unwrap()) == "0-3 single", "an artist has the tracks under either spelling of their name");
     assert(artist_tracks(db, "' OR 1=1 --").is_err() && search(db, "various").unwrap().len() == 7, "names are bound, and search still matches album credits");
     close(db);
 }

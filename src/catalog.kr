@@ -1,6 +1,9 @@
+use std::vec::Vec;
+
 struct Album { id: i64, title: String, artist: String, art: i64, count: i64, cover: String }
 /// `number` and `disc` are 0 when the recording does not say them.
-struct Track { id: i64, album: i64, number: i64, disc: i64, title: String, artist: String, path: String, duration: i64, art: i64, cover: String }
+/// `people` names each person of a credit with several, and is empty for one artist or none known.
+struct Track { id: i64, album: i64, number: i64, disc: i64, title: String, artist: String, path: String, duration: i64, art: i64, cover: String, people: Vec<String> }
 struct Playlist { id: i64, title: String, count: i64, art: i64, cover: String }
 /// What smart views need of a track. `year` is 0 when unknown. `added` and `played` are in ms since 1970; `played` is 0 for never.
 /// `features` is a short text of the module that examines the sound, or empty.
