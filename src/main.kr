@@ -18,6 +18,7 @@ mod desktop;
 mod player;
 mod lyrics;
 mod stage;
+mod ribbon;
 mod checks;
 mod formats_test;
 

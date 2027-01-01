@@ -1,39 +1,60 @@
-/* One stage. The frequency levels fill it, and two things lie over them: the title at the left and
-   the words at the right, each in a room of its own width, so a title never runs under the words. */
-.ag-stage { position: relative; width: 100%; height: 260px; flex-shrink: 0; overflow: hidden; color: #fff7f3; border-bottom: 1px solid #a887a322; font-family: Inter, system-ui }
+/* One stage, like light through tinted glass. The canvas draws the ink, the pools of light and the ribbon across the
+   whole of it, behind everything. Two rooms stand over it: what the track is at the left, and the words at the right. */
+.ag-stage { position: relative; width: 100%; height: 260px; flex-shrink: 0; overflow: hidden; color: #fff7f3; border-bottom: 1px solid #ffffff1a; font-family: Inter, system-ui }
 .ag-room { position: absolute; top: 0; height: 100%; min-width: 0; overflow: hidden }
-.ag-neon { background: radial-gradient(ellipse at 78% 40%,#ffae754d 0%,#a74e7d2d 36%,transparent 69%), linear-gradient(117deg,#221921 4%,#3a263b 54%,#503447 88%,#362640) }
-.ag-soft { background: radial-gradient(ellipse at 80% 33%,#ffc9ad66,transparent 63%), linear-gradient(115deg,#27202a 0%,#4a3040 60%,#6d4954) }
-.ag-night { background: radial-gradient(ellipse at 76% 35%,#55c5e152,transparent 62%), linear-gradient(120deg,#101d30,#1b3449 65%,#253450) }
-.ag-orchard { background: radial-gradient(ellipse at 77% 30%,#d9ea9557,transparent 62%), linear-gradient(120deg,#15272d,#244640 70%,#4e6051) }
-.ag-solar { background: radial-gradient(ellipse at 77% 32%,#ffc57870,transparent 63%), linear-gradient(120deg,#291e2c,#59333b 65%,#70543b) }
-.ag-violet { background: radial-gradient(ellipse at 78% 34%,#b39df36b,transparent 63%), linear-gradient(120deg,#1f1b33,#382b4e 65%,#4b426b) }
-/* The room of the title, at the left. A shade lies behind the words and fades out to the right,
-   so they read over the levels while the levels stay in view. */
-.ag-info { left: 0; width: 40%; padding: 21px 12px 21px 34px; justify-content: center; background: linear-gradient(to right,#0d0a14b8 0%,#0d0a1480 55%,transparent 100%) }
-/* The levels, across the whole stage, behind everything. */
-.ag-canvas { position: absolute; inset: 0; perspective: 1500px; perspective-origin: 50% 42% }
-/* The room of the words, at the right: a panel that lets the levels show through, with a soft edge. */
-.ag-words { right: 16px; top: 12px; height: 236px; width: 40%; border-radius: 16px; border: 1px solid #ffffff2e; background: #14101fd9; box-shadow: 0 10px 30px #07050f66 }
-.ag-lyrics { position: absolute; inset: 0; overflow: hidden }
-.ag-lyric-art { position: absolute; right: -150px; top: -120px; width: 440px; height: 440px; border-radius: 50%; opacity: 0.3; object-fit: cover; overflow: hidden }
-.ag-art-turn { animation: ag-record-turn 36s linear infinite; transform-origin: 50% 50% }
-.ag-lyrics-scroll { position: absolute; left: 0; right: 0; top: 0; bottom: 0 }
-/* Padding lets the first and the last line come to the middle of the stage, where the one being sung stands. */
-.ag-lyric-list { padding: 105px 26px }
+/* The drawing fills the stage, and is drawn again when the stage changes size. */
+.ag-glass { position: absolute; left: 0; top: 0; width: 100%; height: 100% }
+
+/* What the track is. It starts 32 in and ends at 44% of the width, with the group in the middle of the stage. */
+.ag-info { left: 0; width: 44%; padding: 20px 8px 20px 32px; justify-content: center }
 .ag-status-line { gap: 8px; align-items: center; margin-bottom: 8px }
 .ag-lamp { height: 7px; width: 7px; border-radius: 4px; background: #c2aea9 }
-.ag-lit { background: #a5f0d6; box-shadow: 0 0 7px #96e8bd99 }
-.ag-status { color: #efd7dc; font-family: 'IBM Plex Mono', monospace; font-size: 11px; font-weight: 650; letter-spacing: 0.65px }
-/* The title and the artist are links to their lists: they look like plain words, and say so when pointed at. */
+.ag-lit { background: #87ebd7; box-shadow: 0 0 7px #87ebd799 }
+.ag-status { color: #d9cfd8; font-family: 'IBM Plex Mono', monospace; font-size: 11px; font-weight: 650; letter-spacing: 0.65px }
+/* The title and each artist are links to their lists: they look like plain words, and say so when pointed at. */
 .ag-link { align-items: flex-start; align-self: flex-start; max-width: 100%; min-width: 0; border-radius: 6px; transition: opacity 140ms }
 .ag-link:hover { opacity: 0.82; text-decoration: underline }
 .ag-link:active { opacity: 0.6 }
-.ag-title { font-family: 'Bricolage Grotesque', system-ui; font-size: 32px; font-weight: 730; line-height: 1.08; letter-spacing: -1.2px }
+.ag-title { font-family: 'Bricolage Grotesque', system-ui; font-size: 34px; font-weight: 730; line-height: 1.05; letter-spacing: -1.1px }
 .ag-title-link { margin-left: -8px; padding-left: 8px }
-.ag-artist { margin-top: 6px; font-size: 17px; color: #e8d9dd }
-.ag-artist-row { flex-wrap: wrap; align-items: center }
-.ag-artist-link { margin-top: -3px; margin-left: -3px; padding: 3px 3px }
+.ag-artist { font-size: 17px; color: #e8d9dd }
+.ag-artist-row { flex-wrap: wrap; align-items: center; margin-top: 4px }
+/* A name and its comma are one piece, so the comma stands close to the name before it, and a line that
+   wraps begins with a name. The next name follows with a normal space. */
+.ag-credit { align-items: center }
+.ag-comma { margin-right: 5px }
+.ag-artist-link { margin: -3px -5px -3px -3px; padding: 3px 5px 3px 3px }
+
+/* The words. The viewport is the top 216 of the stage, so the line being sung can stand in the middle at 108,
+   and the last 44 are left to the ribbon. It begins at 49% of the width and ends 32 from the right edge. */
+.ag-words { left: 49%; right: 32px; height: 216px }
+/* The words stand straight on the glass, with nothing behind them: no wash, no panel and no edge. They are kept readable
+   by their own strength, and by the light of the stage, which the canvas pools behind where they are. */
+.ag-lyrics { position: absolute; inset: 0; overflow: hidden }
+/* The indicator of the scroll is at the right, so the words stop short of it. */
+.ag-lyrics-scroll { position: absolute; left: 0; right: 0; top: 0; bottom: 0; justify-content: flex-start }
+/* A line is 42 from the middle of one to the middle of the next, and has room for two rows of letters, so a long
+   one is whole. The padding lets the first and the last line come to the middle, where the one being sung stands. */
+.ag-lyric-list { padding: 87px 14px 87px 0; justify-content: flex-start }
+.ag-lyric-row { position: relative; min-height: 42px; justify-content: center }
+/* As tall as the viewport, from a half of it above the top of its row. The scroll's `show` moves the least that brings
+   the mark into the viewport, and a mark as tall as the viewport has only one place: its top at the viewport's top,
+   which puts the row at 87, the middle. Taller than that, the least would be the other end, and the row too high. */
+.ag-lyric-mark { position: absolute; left: 0; right: 0; top: -87px; height: 216px }
+.ag-lyric { font-size: 19px; line-height: 26px; font-weight: 500; color: #f2e9ec; opacity: 0.34; transition: opacity 260ms }
+.ag-lyric-near { opacity: 0.66; color: #fff7f3 }
+.ag-lyric-now { font-size: 24px; line-height: 30px; font-weight: 740; color: #fffaf2; opacity: 1 }
+.ag-lyric-music { opacity: 0.5; letter-spacing: 4px }
+.ag-lyric-note { color: #f6e9ec; font-size: 17px; text-align: left }
+.ag-lyric-hint { margin-top: 7px; color: #cfc3cc; font-size: 13px; text-align: left; opacity: 0.8 }
+.ag-lyric-none { position: absolute; left: 0; right: 0; top: 0; bottom: 0; justify-content: center; padding: 0 8px 28px 0 }
+.ag-lyrics-plain { position: absolute; left: 0; right: 0; top: 0; bottom: 0; padding: 20px 8px 12px 0 }
+.ag-lyric-text { color: #fff7f3; font-size: 19px; line-height: 1.6; margin-bottom: 12px; opacity: 0.92 }
+/* Only while the reader is away from the line being sung: a small frosted button, in the corner away from the words. */
+.ag-lyric-back { position: absolute; right: 6px; bottom: 8px; padding: 5px 10px; border-radius: 999px; border: 1px solid #ffffff2e; background: #1b1a2ab0; color: #f0e6ea; font-size: 12px; font-weight: 600 }
+.ag-lyric-back:hover { background: #262438d0 }
+
+/* The sleeves of the library, which have no artwork of their own. */
 .ag-thumb { overflow: hidden }
 .ag-pattern { height: 100%; width: 100% }
 .ag-pattern-coral { background: repeating-radial-gradient(ellipse at 18% 112%,transparent 0% 9%,#ffcca05e 10% 12%,transparent 13% 18%),linear-gradient(142deg,#d78383,#873f68 53%,#493157) }
@@ -42,59 +63,14 @@
 .ag-pattern-green { background: repeating-radial-gradient(ellipse at 112% 102%,transparent 0% 9%,#def1b76b 10% 12%,transparent 13% 18%),linear-gradient(150deg,#a0b994,#518a79 52%,#324c51) }
 .ag-pattern-amber { background: repeating-radial-gradient(ellipse at 18% 112%,transparent 0% 9%,#ffdda06b 10% 12%,transparent 13% 18%),linear-gradient(142deg,#eba769,#b76a60 52%,#663c53) }
 .ag-pattern-violet { background: repeating-radial-gradient(ellipse at 112% 102%,transparent 0% 9%,#ebe2ff6b 10% 12%,transparent 13% 18%),linear-gradient(150deg,#b59bca,#8262a5 52%,#4a3c6d) }
-/* A line has room for two rows of letters, so a long one is whole and not cut. */
-.ag-lyric-row { position: relative; height: 50px; justify-content: center; animation: ag-rise 460ms ease-out }
-/* As tall as the stage, from a middle's length above its line: the scroll's `show` then brings the line to the middle. */
-.ag-lyric-mark { position: absolute; left: 0; right: 0; top: -105px; height: 310px }
-.ag-lyric { font-size: 20px; line-height: 25px; font-weight: 600; color: #fff7f3; opacity: 0.3; transition: opacity 300ms, transform 300ms }
-.ag-lyric-near { opacity: 0.58 }
-.ag-lyric-now { opacity: 1; font-weight: 750; transform: translateX(6px) }
-.ag-lyric-music { opacity: 0.6; letter-spacing: 4px }
-.ag-lyric-note { color: #f6e9ec; font-size: 17px; text-align: center }
-.ag-lyric-none { position: absolute; left: 0; right: 0; top: 0; bottom: 0; align-items: center; justify-content: center; padding: 0 22px }
-.ag-lyric-hint { margin-top: 7px; color: #e8d9dd; font-size: 13px; text-align: center; opacity: 0.8 }
-.ag-lyrics-plain { position: absolute; left: 0; right: 0; top: 0; bottom: 0; padding: 22px 22px }
-.ag-lyric-text { color: #fff7f3; font-size: 19px; line-height: 1.6; margin-bottom: 14px; opacity: 0.9 }
-.ag-lyric-back { position: absolute; right: 18px; top: 12px; padding: 5px 10px; border-radius: 7px; border: 1px solid #ffffff35; background: #100e1b99; color: #e6d5df; font-size: 12px }
-@keyframes ag-rise { from { transform: translateY(44px) } to { transform: translateY(0) } }
-.ag-calm { display: none }
-.ag-spectrum-world { position: absolute; left: 0; top: 0; width: 100%; height: 100%; transform-style: preserve-3d }
-/* The towers stand in the band between the title and the panel, where nothing lies over them. */
-.ag-plot-shadow { position: absolute; left: 34%; right: 43%; top: 186px; height: 60px; border-radius: 50%; background: radial-gradient(ellipse,#0c091c99,transparent 72%) }
-.ag-plot { position: absolute; left: 34%; right: 43%; top: 22px; height: 190px; transform-style: preserve-3d; transform: rotateY(-9deg) rotateX(-6deg) rotateZ(-1deg) }
-.ag-plot-grid { position: absolute; inset: 0; border-radius: 3px; transform: translateZ(-22px); background: repeating-linear-gradient(to top,#fff3e72e 0px 1px,transparent 1px 26px), repeating-linear-gradient(to right,#fff3ed13 0px 1px,transparent 1px 32px); border: 1px solid #fff1f020 }
-.ag-plot-floor { position: absolute; left: 0; top: 100%; width: 100%; height: 48px; transform-origin: top; transform: translateZ(-22px) rotateX(90deg); background: repeating-linear-gradient(to right,#ebc6da3b 0px 1px,transparent 1px 32px),linear-gradient(to bottom,#463448,#987e89); border: 1px solid #e3c4c17a }
-.ag-plot-rail { position: absolute; left: 0; right: 0; top: 100%; height: 6px; transform: translateZ(24px); background: linear-gradient(to bottom,#beaaa9,#463442); border-radius: 1px }
-.ag-frequency-row { position: absolute; inset: 0; align-items: flex-end; justify-content: space-between; gap: 1.2%; padding: 0 1.5%; transform-style: preserve-3d }
-.ag-channel { width: 100%; flex: 1; height: 100%; flex-shrink: 1; justify-content: flex-end; transform-style: preserve-3d }
-.ag-tower { position: relative; width: 100%; flex-shrink: 0; transform-style: preserve-3d }
-.ag-band-face { position: absolute; inset: 0; border: 1px solid #fff3e169 }
-.ag-low { background: repeating-linear-gradient(to top,#4d112233 0px 1px,transparent 1px 8px),linear-gradient(to top,#d76580,#ffa08f 70%,#ffb0a1) }
-.ag-mid { background: repeating-linear-gradient(to top,#592f2033 0px 1px,transparent 1px 8px),linear-gradient(to top,#d68e78,#f7c2a0 64%,#ffdfad) }
-.ag-high { background: repeating-linear-gradient(to top,#123e4233 0px 1px,transparent 1px 8px),linear-gradient(to top,#66bbac,#98e6d1 64%,#c2f3da) }
-.ag-band-side { position: absolute; left: 100%; top: 0; bottom: 0; width: 12px; transform-origin: left; transform: rotateY(90deg) }
-.ag-side-low { background: linear-gradient(to top,#713646,#b16b71) }
-.ag-side-mid { background: linear-gradient(to top,#916452,#c99980) }
-.ag-side-high { background: linear-gradient(to top,#397369,#77ac98) }
-.ag-band-cap { position: absolute; top: 0; left: 0; width: 100%; height: 12px; transform-origin: top; transform: rotateX(-90deg); border: 1px solid #fff4df88 }
-.ag-cap-low { background: #ffd2bd }
-.ag-cap-mid { background: #fff1c8 }
-.ag-cap-high { background: #d8ffe7 }
-.ag-scale { position: absolute; left: 35%; right: 44%; top: 228px; justify-content: space-between; font-family: 'IBM Plex Mono',monospace; font-size: 11px; color: #f4e1e7 }
-.ag-hint-row { position: absolute; left: 34%; right: 43%; top: 96px; justify-content: center }
-.ag-plot-hint { padding: 4px 10px; border-radius: 4px; background: #251c2bbd; color: #f2e4e8; font-size: 13px }
-.ag-motion { display: flex }
-@keyframes ag-record-turn { from { transform: rotate(0deg) } to { transform: rotate(360deg) } }
+
 @media (width < 900px) {
-    .ag-info { width: 40%; padding-left: 24px }
-    .ag-words { width: 42%; right: 10px }
-    .ag-title { font-size: 26px }
-    .ag-lyric { font-size: 18px; line-height: 25px }
-    .ag-lyric-list { padding: 105px 18px }
+    .ag-info { width: 42%; padding-left: 20px }
+    .ag-words { left: 47%; right: 20px }
+    .ag-title { font-size: 27px }
+    .ag-lyric { font-size: 17px; line-height: 24px }
+    .ag-lyric-now { font-size: 21px; line-height: 27px }
 }
 @media (prefers-reduced-motion: reduce) {
-    .ag-motion { display: none }
-    .ag-calm { display: flex }
-    .ag-art-turn, .ag-lyric-row { animation: none }
-    .ag-lyric { transition: none }
+    .ag-lyric, .ag-link { transition: none }
 }

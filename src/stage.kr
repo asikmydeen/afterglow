@@ -1,31 +1,21 @@
 use player::Msg;
-use std::ui::Ui;
+use std::ui::{Canvas, Ui};
 use std::vec::Vec;
+use ribbon;
 
 /// Where the title of the stage leads: the album it is on, and who made it.
 /// `album` is 0 when the track is not in the library, and `artist` empty when unknown.
 /// `people` is empty for one artist, and each person of a shared credit otherwise.
 struct Now { album: i64, album_title: String, artist: String, people: Vec<String> }
 
-fn level(bands: &[i64; 12], i: i64) -> i64 {
-    min(100, max(0, bands[i]))
-}
-
-/// One stage. The frequency levels run across the whole of it, behind everything. What the track is
-/// stands at the left, and the words lie over the levels at the right, on a panel that lets them
-/// show through. Each has a width of its own, so a title never runs under the words.
-fn view(title: str, now: &Now, cover: str, art: i64, state: str, playing: bool, bands: &[i64; 12], words: &lyrics::Words, elapsed: i64) -> Ui<Msg> {
+/// One stage, like light through tinted glass. The ink and the pools of light fill it, the ribbon runs along its
+/// bottom, and two things stand over them: what the track is at the left, and the words at the right. Each has
+/// a width of its own, with a gutter between, so a title never runs under the words.
+fn view(title: str, now: &Now, cover: str, art: i64, state: str, playing: bool, bands: &[i64; 12], heights: &Vec<f64>, words: &lyrics::Words, elapsed: i64) -> Ui<Msg> {
     let artist = now.artist.clone();
     ui {
-        stack(label = "Listening stage", class = match art {
-            1 => "ag-stage ag-soft",
-            2 => "ag-stage ag-night",
-            3 => "ag-stage ag-orchard",
-            4 => "ag-stage ag-solar",
-            5 => "ag-stage ag-violet",
-            _ => "ag-stage ag-neon",
-        }) {
-            stack(class = "ag-canvas") { spectrum_scene(playing, bands) }
+        stack(label = "Listening stage", class = "ag-stage") {
+            spectrum_scene(playing, bands, heights, art)
             column(class = "ag-room ag-info") {
                 row(class = "ag-status-line") {
                     column(class = if playing { "ag-lamp ag-lit" } else { "ag-lamp" }) {}
@@ -38,15 +28,22 @@ fn view(title: str, now: &Now, cover: str, art: i64, state: str, playing: bool, 
                     button(label = format("All tracks by {}", [artist.clone()]), on_click = Msg::BrowseArtist(artist.clone()), class = "ag-link ag-artist-link") { text(artist, class = "ag-artist", line_clamp = 1) }
                 }
                 if !now.people.is_empty() {
+                    // Each name is its own link. The comma that separates two belongs to the one before it,
+                    // so it stands close to that name, and a line that wraps begins with a name.
                     row(label = artist, class = "ag-artist-row") {
                         for person in &now.people {
-                            button(label = format("All tracks by {}", [person.clone()]), on_click = Msg::BrowseArtist(person.clone()), class = "ag-link ag-artist-link") { text(person, class = "ag-artist", line_clamp = 1) }
-                            if person != now.people.last() { text(",", class = "ag-artist") }
+                            let last = person == now.people.last();
+                            button(label = format("All tracks by {}", [person.clone()]), on_click = Msg::BrowseArtist(person.clone()), class = "ag-link ag-artist-link") {
+                                row(class = "ag-credit") {
+                                    text(person, class = "ag-artist", line_clamp = 1)
+                                    if !last { text(",", class = "ag-artist ag-comma") }
+                                }
+                            }
                         }
                     }
                 }
             }
-            stack(class = "ag-room ag-words") { lyrics::scene(words, elapsed, cover, art) }
+            stack(class = "ag-room ag-words") { lyrics::scene(words, elapsed) }
         }
     }
 }
@@ -69,41 +66,16 @@ fn thumbnail(cover: str, art: i64) -> Ui<Msg> {
     }
 }
 
-// The meter front, right face and top share one local 3D space, so the cap
-// follows the actual top of each frequency band as the PCM levels change.
-fn tower(i: i64, power: i64) -> Ui<Msg> {
-    let height = 9 + power * 150 / 100;
+fn spectrum_scene(playing: bool, bands: &[i64; 12], heights: &Vec<f64>, art: i64) -> Ui<Msg> {
+    // While it plays the light follows how loud the music is; at rest it is still.
+    let loud = if playing { ribbon::loudness(&ribbon::Levels { bands: bands }) } else { 0.0 };
+    let heights = heights.clone();
     ui {
-        column(class = "ag-channel") {
-            column(class = "ag-tower", height = height) {
-                column(class = if i < 4 { "ag-band-face ag-low" } else if i < 8 { "ag-band-face ag-mid" } else { "ag-band-face ag-high" }) {}
-                column(class = if i < 4 { "ag-band-side ag-side-low" } else if i < 8 { "ag-band-side ag-side-mid" } else { "ag-band-side ag-side-high" }) {}
-                column(class = if i < 4 { "ag-band-cap ag-cap-low" } else if i < 8 { "ag-band-cap ag-cap-mid" } else { "ag-band-cap ag-cap-high" }) {}
-            }
-        }
-    }
-}
-
-fn spectrum_scene(playing: bool, bands: &[i64; 12]) -> Ui<Msg> {
-    ui {
-        stack(class = "ag-spectrum-world") {
-            column(class = "ag-plot-shadow") {}
-            stack(class = "ag-plot") {
-                column(class = "ag-plot-grid") {}
-                column(class = "ag-plot-floor") {}
-                column(class = "ag-plot-rail") {}
-                row(class = "ag-frequency-row ag-motion") {
-                    for i in 0..12 { tower(i, if playing { level(bands, i) } else { 0 }) }
-                }
-                row(class = "ag-frequency-row ag-calm") {
-                    for i in 0..12 { tower(i, 0) }
-                }
-            }
-            row(class = "ag-scale") { text("Bass") text("Mid") text("Treble") }
-            if !playing {
-                row(class = "ag-hint-row ag-motion") { text("Play to see the frequency levels", class = "ag-plot-hint") }
-            }
-            row(class = "ag-hint-row ag-calm") { text("Motion reduced", class = "ag-plot-hint") }
-        }
+        canvas(label = if playing { "Frequency ribbon" } else { "Frequency ribbon, at rest" }, class = "ag-glass", width = 1090, height = 260,
+               draw = |c: &mut Canvas| {
+                   let wide = c.width();
+                   let high = c.height();
+                   ribbon::draw(c, wide, high, &heights, art, loud, !playing);
+               })
     }
 }

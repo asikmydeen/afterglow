@@ -7,11 +7,11 @@ use std::vec::Vec;
 
 /// How long the network is left alone after it had no words for a song.
 const WEEK: i64 = 7 * 86400000;
-/// A row of words is this high, as the style says, and the stage this high. The line being sung stands this far down the list,
-/// in the middle.
-const ROW: i64 = 50;
-const STAGE: i64 = 260;
-const MIDDLE: i64 = (STAGE - ROW) / 2;
+/// A row of words is this high, as the style says, whether its words take one line or two. The viewport is this high, and
+/// the line being sung stands in the middle of it.
+const ROW: i64 = 42;
+const VIEW: i64 = 216;
+const MIDDLE: i64 = (VIEW - ROW) / 2;
 
 /// What a stretch without words looks like, as other players show it.
 const MUSIC: str = "♪ ♪ ♪";
@@ -369,12 +369,15 @@ fn show(words: &mut Words, id: i64, answer: Result<Record, String>) {
     }
 }
 
-/// The user scrolls the list. It follows the music again as soon as the line being sung is back in sight, and stands where
-/// they left it while they read elsewhere.
+/// The list has been scrolled, by the reader or by the music. It stands where it is while the line being sung is out of
+/// sight, and follows the music again as soon as that line is back in view. The scroll says how far the viewport is down
+/// the content, so the line's place in the viewport is its place in the content less that; a row of slack spares the
+/// moment between the list moving and the report of it arriving.
 fn scrolled(m: &mut Model, s: std::ui::Scroll) {
     if m.lyrics.synced.is_empty() { return; }
-    let middle = MIDDLE + max(line_at(&m.lyrics.synced, m.elapsed), 0) * ROW + ROW / 2;
-    m.lyrics.frozen = s.top > middle as f64 || s.top + s.height < middle as f64;
+    let in_content = MIDDLE + max(line_at(&m.lyrics.synced, m.elapsed), 0) * ROW + ROW / 2;
+    let in_view = in_content as f64 - s.top;
+    m.lyrics.frozen = in_view < -ROW as f64 || in_view > s.height + ROW as f64;
 }
 
 /// The list follows the music again.
@@ -390,21 +393,20 @@ fn other(m: &mut Model, inbox: &Inbox<Msg>) {
     inbox.send_later(async { Msg::Lyrics(id, client::lyrics_other(&endpoint, id, online)) });
 }
 
-/// Every line of the song, one under another. The line being sung carries a mark as tall as the stage, from a stage's half
-/// above it, so that the `show` of the scroll brings that line to the middle, and not merely into sight.
-fn scene(words: &Words, elapsed: i64, cover: str, art: i64) -> Ui<Msg> {
+/// Every line of the song, one under another, each on the same left edge. The line being sung carries a mark as tall as the
+/// viewport, from half of it above, so that the `show` of the scroll brings that line to the middle, and not merely into sight.
+fn scene(words: &Words, elapsed: i64) -> Ui<Msg> {
     let now = line_at(&words.synced, elapsed);
-    let shown = if words.frozen || now < 0 { str_new() } else { format("line {}", [int_to_str(now)]) };
+    // Before the first line the list stands at its top, where the first line is in the middle; a seek back there asks for it.
+    let shown = if words.frozen { str_new() } else if now < 0 { str_from("start") } else { format("line {}", [int_to_str(now)]) };
     ui {
         stack(class = "ag-lyrics") {
-            // The sleeve, large and turning, behind the words.
-            if cover != "" { image(cover, label = "", class = "ag-lyric-art ag-art-turn") }
-            else if art >= 0 { column(class = "ag-lyric-art ag-art-turn ag-thumb") { stage::pattern(art) } }
             if words.track == 0 {
                 column(class = "ag-lyric-none") { text("Play a track to see its words", class = "ag-lyric-note") }
             } else if !words.synced.is_empty() {
                 scroll(label = "Lyric lines", class = "ag-lyrics-scroll", show = shown, on_scroll = |s: std::ui::Scroll| -> Msg { Msg::LyricsScroll(s) }) {
                     column(class = "ag-lyric-list") {
+                        column(label = "start", class = "ag-lyric-mark") {}
                         for i in 0..words.synced.len() key i {
                             column(class = "ag-lyric-row") {
                                 text(words.synced[i].words, line_clamp = 2,
@@ -529,14 +531,25 @@ fn test_lyrics_scene_follows_the_playhead() {
     let mut w = player::window(m);
     // Before the first line the list stands at its top, and every line of the song is in it.
     assert(w.has_text("Ten") && w.has_text("Forty"), "every line is in the list");
-    // The third line being sung stands in the middle of the stage.
+    // The third line being sung stands in the middle of the viewport, measured where its letters are laid out.
     w.model.elapsed = 30000;
     w.refresh();
-    assert(w.place("line 2").y == w.place("Lyric lines").y, "the line being sung is in the middle");
-    // After the last line the list stands at its end, and the last line is in the middle.
+    w.refresh();
+    let sung = w.place("Thirty");
+    assert(sung.y + sung.height / 2.0 - w.place("Lyric lines").y == VIEW as f64 / 2.0, "the line being sung is in the middle");
+    // After the last line the list stands at its end, and the last line is in the middle: four lines and their padding
+    // are long enough for it to come there.
     w.model.elapsed = 45000;
     w.refresh();
-    assert(w.place("line 3").y == w.place("Lyric lines").y, "after the last line, the last one is in the middle");
+    w.refresh();
+    let last = w.place("Forty");
+    assert(last.y + last.height / 2.0 - w.place("Lyric lines").y == VIEW as f64 / 2.0, "after the last line, the last one is in the middle");
+    // Before the first line the list stands at its top, and the first line is in the middle.
+    w.model.elapsed = 0;
+    w.refresh();
+    w.refresh();
+    let first = w.place("Ten");
+    assert(first.y + first.height / 2.0 - w.place("Lyric lines").y == VIEW as f64 / 2.0, "before the first line, the first one is in the middle");
     // A text without times is shown whole, to read at one's own pace.
     w.model.lyrics = timed(Vec::new());
     w.model.lyrics.plain = str_from("First stanza\n\nSecond stanza");
@@ -559,29 +572,46 @@ fn test_lyrics_scene_follows_the_playhead() {
 }
 
 fn test_lyrics_list_scrolls_and_follows() {
-    let lines = parse_lrc("[00:10.00]Ten\n[00:20.00]Twenty\n[00:30.00]Thirty\n[00:40.00]Forty\n[00:50.00]Fifty\n[01:00.00]Sixty");
+    // Twelve lines, so that the reader can leave the line being sung well behind.
+    let lines = parse_lrc("[00:10.00]Ten\n[00:20.00]Twenty\n[00:30.00]Thirty\n[00:40.00]Forty\n[00:50.00]Fifty\n[01:00.00]Sixty\n[01:10.00]Seventy\n[01:20.00]Eighty\n[01:30.00]Ninety\n[01:40.00]Hundred\n[01:50.00]Eleventh\n[02:00.00]Twelfth");
     let mut m = player::fixture(1);
     m.lyrics = timed(lines);
     let mut w = player::window(m);
     w.model.elapsed = 30000;
     w.refresh();
     assert(w.has_text("Sixty") && !w.has_text("Back to now") && !w.has_text("Earlier") && !w.has_text("Later"), "the whole song is one list, without tools");
+    // A `show` is followed on the next pass of the window, as in a real one a frame later.
+    w.refresh();
+    // The middle of the line being sung is in the middle of the viewport, and a row is 42 high.
+    let sung = w.place("Thirty");
+    let view = w.place("Lyric lines");
+    assert(sung.y + sung.height / 2.0 - view.y == VIEW as f64 / 2.0, format("the line being sung is in the middle of the viewport: {}", [std::ui::test::short(sung.y + sung.height / 2.0 - view.y)]));
+    assert(w.place("Sixty").y - w.place("Ten").y == 5.0 * ROW as f64, "five rows of 42 between the first line and the sixth");
     // The user reads on: the list stands where they left it while the music goes on, and a way back is offered.
-    w.scroll("Lyric lines", 250);
+    w.scroll("Lyric lines", 300);
     assert(w.model.lyrics.frozen && w.has_text("Back to now"), "away from the line being sung");
     w.model.elapsed = 45000;
     w.refresh();
-    assert(w.place("line 3").y == w.place("Lyric lines").y - 100 && w.has_text("Back to now"), "the music goes on, and the list stays where it was");
-    // Scrolled back to the line being sung, the list follows again.
+    w.refresh();
+    // The list was left 240 up its content, and has not moved although the music has gone on to the fourth line: that
+    // line stands at the top of the viewport, the third above it, and a way back is offered.
+    assert(w.place("Thirty").y < w.place("Lyric lines").y - ROW as f64 && w.has_text("Back to now"), "the music goes on, and the list stays where it was, away from the line being sung");
+    // Scrolled back until the line being sung is in view, the list follows again, and the line is in the middle.
     w.scroll("Lyric lines", 150);
-    assert(!w.model.lyrics.frozen && w.place("line 3").y == w.place("Lyric lines").y && !w.has_text("Back to now"), "back at the line being sung, it is in the middle again");
-    // So it does by the button.
-    w.scroll("Lyric lines", 0);
-    assert(w.model.lyrics.frozen, "away above the line being sung");
+    w.refresh();
+    w.refresh();
+    let back = w.place("Forty");
+    assert(!w.model.lyrics.frozen && back.y + back.height / 2.0 - w.place("Lyric lines").y == VIEW as f64 / 2.0, "back at the line being sung, it is in the middle again");
+    // So it does by the button, from further on in the song, where the line being sung is well behind.
+    w.scroll("Lyric lines", 400);
+    w.refresh();
+    assert(w.model.lyrics.frozen && w.has_text("Back to now"), "away below the line being sung");
     let inbox = w.inbox.clone();
     player::update(&mut w.model, Msg::LyricsBack, &inbox);
     w.refresh();
-    assert(!w.model.lyrics.frozen && w.place("line 3").y == w.place("Lyric lines").y, "the button brings the list back");
+    w.refresh();
+    let home = w.place("Forty");
+    assert(!w.model.lyrics.frozen && home.y + home.height / 2.0 - w.place("Lyric lines").y == VIEW as f64 / 2.0, "the button brings the list back");
     // Other words are looked for from the menu, when the network may know more.
     w.model.lyrics.can_other = true;
     w.refresh();

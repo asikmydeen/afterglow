@@ -3,6 +3,7 @@
 use audio::Event;
 use catalog::Track;
 use player::{Model, Msg, Repeat};
+use ribbon;
 use std::result::{Maybe, Result};
 use std::task::on_thread;
 use std::ui::Inbox;
@@ -121,7 +122,7 @@ fn start(m: &mut Model, index: i64, from: i64, inbox: &Inbox<Msg>) {
     m.loaded = false;
     m.playing = false;
     m.pending = true;
-    m.bands = [0; 12];
+    quiet(m);
     m.deck.wanted = true;
     m.deck.ended = false;
     m.deck.now = 0;
@@ -154,7 +155,7 @@ fn pause(m: &mut Model) {
     m.pending = false;
     m.playing = false;
     m.generation += 1;
-    m.bands = [0; 12];
+    quiet(m);
     m.deck.system.paused(seconds(m.elapsed));
     m.unsaved = true;
 }
@@ -175,12 +176,21 @@ fn resume(m: &mut Model, inbox: &Inbox<Msg>) {
     arm(m, inbox);
 }
 
-fn toggle(m: &mut Model, inbox: &Inbox<Msg>) { if m.playing || m.pending { pause(m); } else { resume(m, inbox); } }
+fn toggle(m: &mut Model, inbox: &Inbox<Msg>) { if m.playing || m.pending { pause(m); let_down(m, inbox); } else { resume(m, inbox); } }
+
+/// After a pause nothing measures the sound, so the ribbon is let down by a clock of its own.
+fn let_down(m: &mut Model, inbox: &Inbox<Msg>) {
+    let generation = m.generation;
+    inbox.send_later(async { sleep_ms(33); Msg::Settle(generation) });
+}
 
 /// Before a track has started this is where it will.
 fn seek(m: &mut Model, ms: i64) {
     if m.at < 0 { return; }
     m.elapsed = max(0, min(ms, m.duration));
+    quiet(m);
+    // The reader asked to be elsewhere in the song, so the words go with them, to the line there.
+    m.lyrics.frozen = false;
     if m.deck.now > 0 && !m.deck.ended { m.deck.player.seek(m.elapsed); }
     if m.playing { m.deck.system.playing(seconds(m.elapsed), 1.0); } else { m.deck.system.paused(seconds(m.elapsed)); }
 }
@@ -308,7 +318,7 @@ fn go_on(m: &mut Model, inbox: &Inbox<Msg>) {
     m.playing = false;
     m.pending = false;
     m.generation += 1;
-    m.bands = [0; 12];
+    quiet(m);
     m.elapsed = if was_loaded { m.duration } else { 0 };
     m.deck.system.paused(seconds(m.elapsed));
 }
@@ -373,7 +383,23 @@ fn tick(m: &mut Model, generation: i64, inbox: &Inbox<Msg>) {
     if !m.deck.ended { m.elapsed = m.deck.player.position(); }
     count(m, inbox);
     m.bands = analyzed(&m.deck.analyzer, &m.deck.player);
+    // The ribbon follows the bands: rising quickly, and falling slowly.
+    ribbon::ease(&mut m.ribbon, &ribbon::Levels { bands: m.bands });
     later(m, inbox);
+}
+
+/// Nothing measures the sound while it is paused, so the ribbon is let down to its rest, a step at a time,
+/// until it is there. A newer generation, from playing again or another track, ends this.
+fn settle(m: &mut Model, generation: i64, inbox: &Inbox<Msg>) {
+    if m.playing || m.pending || generation != m.generation { return; }
+    ribbon::settle(&mut m.ribbon);
+    if m.ribbon[0] > ribbon::REST + 0.25 || m.ribbon[ribbon::STROKES / 2] > ribbon::REST + 0.25 { inbox.send_later(async { sleep_ms(33); Msg::Settle(generation) }); }
+}
+
+/// The ribbon stands at its rest, as after a seek or a change of track: no stale peak is shown.
+fn quiet(m: &mut Model) {
+    m.bands = [0; 12];
+    m.ribbon = ribbon::resting();
 }
 
 /// Each ear apart: sounds that are opposite in both would be silence in their sum.
@@ -436,7 +462,7 @@ fn announce(m: &mut Model) {
 fn command(m: &mut Model, c: media::Command, inbox: &Inbox<Msg>) {
     match c {
         media::Command::Play => { resume(m, inbox); }
-        media::Command::Pause => { if m.playing || m.pending { pause(m); } }
+        media::Command::Pause => { if m.playing || m.pending { pause(m); let_down(m, inbox); } }
         media::Command::Toggle => { toggle(m, inbox); }
         media::Command::Stop => { if m.playing || m.pending { pause(m); } seek(m, 0); }
         media::Command::Next => { let next = adjacent(m, 1); play(m, next, inbox); }

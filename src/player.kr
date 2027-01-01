@@ -1,5 +1,6 @@
 use catalog::{Album, Artist, Playlist, Track};
 use client::Endpoint;
+use ribbon;
 use std::result::{Maybe, Result};
 use std::ui::{Inbox, Key, KeyCode, Ui};
 use std::vec::Vec;
@@ -17,7 +18,7 @@ struct Model {
     choose_import: fn() -> Result<Vec<String>, String>, choosing: bool,
     queue: Vec<Track>, at: i64, elapsed: i64, scrub: i64, duration: i64, volume: i64, previous_volume: i64, loaded: bool, playing: bool, pending: bool, generation: i64, deck: deck::Deck,
     busy: bool, error: String, notice: String, editor: String, name: String, add_track: i64, destination: i64,
-    bands: [i64; 12], repeat: Repeat,
+    bands: [i64; 12], ribbon: Vec<f64>, repeat: Repeat,
     lyrics: lyrics::Words, online: bool, // the words of the current track, and whether the network may be asked for them
     outputs: Vec<audio::Output>, output: String, // the devices that sound can come out of, and the one chosen, or "" for the one of the system
     query: String, search_id: i64, searching: bool, results: Vec<Track>, search_error: String, show_queue: bool,
@@ -35,7 +36,7 @@ enum Msg {
     NewPlaylist, AddTo(i64), Name(String), Destination(i64), Commit, Dismiss, Remove(i64), ConfirmRemove(i64), Nothing,
     CycleRepeat, ShowQueue, Shuffle, Query(String), Indexed(Result<smart::Snapshot, String>), MakeMix, AskModel(i64), Thought(String), AnotherMix, SaveMix, OpenMix(String), Measured(i64, String, String),
     Lyrics(i64, Result<lyrics::Record, String>), LyricsScroll(std::ui::Scroll), LyricsBack, LyricsOther,
-    OnlineLyrics, Output(String), Outputs, SoundSettings,
+    Settle(i64), OnlineLyrics, Output(String), Outputs, SoundSettings,
     ChooseCover, PickedCover(i64, Maybe<String>), RenamePlaylist, DeletePlaylist, ConfirmDelete(i64),
     ImportReady(Result<ImportPage, String>), ClearNotice, BrowseArtist(String), Refresh, Rescanned(Result<client::Rescan, String>),
     PlayNext(Track), Enqueue(Track), Dequeue(i64), MoveInQueue(i64, i64), ClearQueue,
@@ -52,7 +53,7 @@ fn start(endpoint: &Endpoint, albums: Vec<Album>, playlists: Vec<Playlist>) -> M
         queue: Vec::new(), at: -1, elapsed: 0, scrub: -1, duration: 0,
         volume: 65, previous_volume: 65, loaded: false, playing: false, pending: false, generation: 0, deck: deck::open(), busy: false, error: str_from(""), notice: str_from(""),
         editor: str_from(""), name: str_from(""), add_track: 0, destination: 0,
-        bands: [0; 12], repeat: Repeat::Off, lyrics: lyrics::nothing(), online: true, outputs: Vec::new(), output: str_new(),
+        bands: [0; 12], ribbon: ribbon::resting(), repeat: Repeat::Off, lyrics: lyrics::nothing(), online: true, outputs: Vec::new(), output: str_new(),
         query: str_new(), search_id: 0, searching: false, results: Vec::new(), search_error: str_new(), show_queue: false,
         settings: Maybe::No, unsaved: false, saving: false, mind: smart::open(), import_id: 0, listening: str_new(),
     }
@@ -538,6 +539,7 @@ fn handle(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
         Msg::Decoded(ticket, result) => { deck::decoded(m, ticket, result, inbox); }
         Msg::Pressed(command) => { deck::command(m, command, inbox); }
         Msg::Tick(generation) => { deck::tick(m, generation, inbox); }
+        Msg::Settle(generation) => { deck::settle(m, generation, inbox); }
         Msg::NewPlaylist => {
             if m.busy || m.editor != "" { return; }
             m.editor = str_from("new"); m.name = str_from(""); m.add_track = 0; m.destination = 0; m.error = str_from("");
@@ -694,7 +696,7 @@ fn view(m: &Model) -> Ui<Msg> {
             if m.error != "" && m.editor == "" { row(class = "failure") { text(m.error, class = "error-copy")
                 button(on_click = back(m), disabled = blocked, class = "quiet-button") { text("Reload library") } } }
             stage::view(featured.title, &stage::Now { album: if featured.id == 0 { 0 } else { featured.album }, album_title: album_title(m, featured.album), artist: featured.artist.clone(), people: featured.people }, featured.cover,
-                        if featured.id == 0 { -1 } else { palette(featured.art, featured.album) }, state, m.playing, &m.bands, &m.lyrics, m.elapsed)
+                        if featured.id == 0 { -1 } else { palette(featured.art, featured.album) }, state, m.playing, &m.bands, &m.ribbon, &m.lyrics, m.elapsed)
             row(class = "library-body") {
                 shelf(m, blocked)
                 track_browser(m, &rows)
@@ -1117,8 +1119,22 @@ fn test_queue_order_and_modes() {
     let second = m.queue[1].id;
     let playing = m.queue[2].id;
     let mut w = window(m);
-    // The record of a track without artwork is a drawn sleeve, with no label of its own: the title stands for it.
-    assert(w.has_text("Treble") && w.has_text("Play a track to see its words") && w.has_text("Cut 3"), "one stage shows the levels, the words and the record together");
+    // One stage shows the ribbon, the words and the title together. The ribbon is a drawing: a stroke for each of its places,
+    // and at rest each stands 2 above the baseline at 248, the first and the last clear and the middle strong.
+    let shown = w.show();
+    assert(shown.contains("Frequency ribbon, at rest") && w.has_text("Play a track to see its words") && w.has_text("Cut 3"), "one stage shows the ribbon, the words and the title together");
+    // One stroke for each of its places, and at rest each stands 2 above the baseline at 248.
+    let drawn = shown.lines().filter(|l: &String| -> bool { l.contains("line ") }).len();
+    assert(drawn == ribbon::STROKES, format("{} strokes at rest", [int_to_str(drawn)]));
+    assert(shown.contains("line 1.75 248 1.75 246"), "a stroke at rest stands 2 above the baseline, which is at 248");
+    // The colour of a stroke is written as eight signs of hex, the last two its strength: 00 is clear. The first and the
+    // last are, so the ends melt into the glass.
+    let clear = shown.lines().filter(|l: &String| -> bool { l.contains("line ") && l.ends_with("00") }).len();
+    assert(clear == 2, format("{} strokes are clear", [int_to_str(clear)]));
+    // Under the strokes the glow is two whole shapes that follow their tops, broad and faint and then narrow and strong,
+    // so that the strokes read as one ribbon with no gap in it.
+    let glows = shown.lines().filter(|l: &String| -> bool { l.trim() == "fill" || l.trim().starts_with("fill ") }).len();
+    assert(glows == 2, format("{} shapes of glow under the ribbon", [int_to_str(glows)]));
     w.click("Show queue");
     w.click("Shuffle");
     let mut ids: Vec<i64> = Vec::new();

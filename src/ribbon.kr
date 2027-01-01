@@ -1,0 +1,274 @@
+//! The ribbon: one flowing contour of light along the bottom of the stage, drawn from the twelve measured bands.
+//! The levels are sampled, never invented: for each stroke the two bands around it are mixed with a smooth curve.
+use std::ui::{rgba, Canvas, Color};
+use std::vec::Vec;
+
+/// How many strokes there are at the reference width, and how wide one is.
+const STROKES: i64 = 120;
+const WIDTH: f64 = 3.5;
+/// Where the strokes stand, how tall one is at rest, and at the loudest.
+const BASE: f64 = 248.0;
+const REST: f64 = 2.0;
+const TOP: f64 = 66.0;
+/// The first and the last of the width fade out over this part of it.
+const FADE: f64 = 0.045;
+
+/// The light of a palette: peach, lavender and mint, as the three that the contour runs through.
+struct Lights { peach: Color, lavender: Color, mint: Color }
+/// The ink that a palette starts from, at the top and at the bottom of the stage.
+struct Ink { top: Color, bottom: Color }
+/// What one of the six palettes adds to the stage: its ink, and the three lights.
+struct Glass { ink: Ink, lights: Lights }
+
+fn glass(art: i64) -> Glass {
+    let inks = [
+        Ink { top: rgba(0x101321ff), bottom: rgba(0x192436ff) },
+        Ink { top: rgba(0x1d1520ff), bottom: rgba(0x2e2033ff) },
+        Ink { top: rgba(0x101321ff), bottom: rgba(0x192436ff) },
+        Ink { top: rgba(0x131e20ff), bottom: rgba(0x1d302cff) },
+        Ink { top: rgba(0x1c141cff), bottom: rgba(0x2f2028ff) },
+        Ink { top: rgba(0x151224ff), bottom: rgba(0x241f3aff) },
+    ];
+    let lights = [
+        Lights { peach: rgba(0xffc7adff), lavender: rgba(0xf0b3c4ff), mint: rgba(0xa5f0d6ff) },
+        Lights { peach: rgba(0xffb397ff), lavender: rgba(0xb3a1ffff), mint: rgba(0x87ebd7ff) },
+        Lights { peach: rgba(0xffb397ff), lavender: rgba(0xb3a1ffff), mint: rgba(0x87ebd7ff) },
+        Lights { peach: rgba(0xffcf9aff), lavender: rgba(0xbde8a6ff), mint: rgba(0x9fe3c0ff) },
+        Lights { peach: rgba(0xffc48fff), lavender: rgba(0xffd6a0ff), mint: rgba(0xf4a98cff) },
+        Lights { peach: rgba(0xf6b8dcff), lavender: rgba(0xb3a1ffff), mint: rgba(0x9fd8ffff) },
+    ];
+    let at = if art >= 0 && art < 6 { art } else { 0 };
+    Glass { ink: inks[at], lights: lights[at] }
+}
+
+/// The twelve levels, each from 0 to 100, as the bands measure them.
+struct Levels { bands: [i64; 12] }
+
+/// The heights of the ribbon at rest: every stroke at its lowest, a faint line along the baseline.
+fn resting() -> Vec<f64> {
+    let mut heights: Vec<f64> = Vec::new();
+    for _ in 0..STROKES { heights.push(REST); }
+    heights
+}
+
+/// How loud the music is on the whole, from 0 to 1: the mean of the bands, so that the light behind follows the music.
+fn loudness(levels: &Levels) -> f64 {
+    let mut sum = 0.0;
+    for i in 0..12 { sum += clamp(levels.bands[i]); }
+    sum / 12.0
+}
+
+/// Moves every stroke toward the level of its place in one step of the clock. Rising is quick and falling slow.
+fn ease(heights: &mut Vec<f64>, levels: &Levels) {
+    let count = heights.len();
+    for j in 0..count {
+        let at = 11.0 * j as f64 / (count - 1) as f64;
+        let wanted = height(sample(levels, at));
+        let now = heights[j];
+        heights[j] = now + (wanted - now) * step(wanted > now);
+    }
+}
+
+/// Lets the ribbon settle toward its rest, for a pause: the same slow fall, and no rising.
+fn settle(heights: &mut Vec<f64>) {
+    for j in 0..heights.len() { heights[j] = heights[j] + (REST - heights[j]) * step(false); }
+}
+
+/// The level at `at` from 0 to 11, between the two bands around it on a smooth curve. Outside them it is the nearest.
+fn sample(levels: &Levels, at: f64) -> f64 {
+    if at <= 0.0 { return clamp(levels.bands[0]); }
+    if at >= 11.0 { return clamp(levels.bands[11]); }
+    let low = floor(at) as i64;
+    let high = min(low + 1, 11);
+    // Cosine between the two: level, then rising, then level again, so the contour has no corners.
+    let t = at - low as f64;
+    let smooth = (1.0 - cos(PI * t)) / 2.0;
+    mix(clamp(levels.bands[low]), clamp(levels.bands[high]), smooth)
+}
+
+fn clamp(level: i64) -> f64 { min(max(level as f64, 0.0), 100.0) / 100.0 }
+
+fn mix(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+
+const PI: f64 = 3.141592653589793;
+
+/// How far the shown height goes toward a new level in one step of the clock. It rises quickly and falls slowly,
+/// and each is the step that has nine tenths of the way behind it in that time.
+fn step(rising: bool) -> f64 {
+    // The clock ticks every 33 ms. Rising takes 66 ms to nine tenths, and falling 231.
+    let time = if rising { 66.0 } else { 231.0 };
+    1.0 - pow(0.1, 33.0 / time)
+}
+
+
+/// The height of one stroke above the baseline, from its rest of 2 up to 66.
+fn height(level: f64) -> f64 { REST + clamp01(level) * (TOP - REST) }
+
+fn clamp01(x: f64) -> f64 { min(max(x, 0.0), 1.0) }
+
+/// The colour of the stroke at this part of the width, from 0 to 1. Peach runs into lavender, and that into mint.
+/// The first and the last of the width fade out.
+fn tint(lights: &Lights, at: f64) -> Color {
+    let (r, g, b) = if at < 0.5 {
+        let t = (1.0 - cos(PI * at / 0.5)) / 2.0;
+        blend(parts(lights.peach), parts(lights.lavender), t)
+    } else {
+        let t = (1.0 - cos(PI * (at - 0.5) / 0.5)) / 2.0;
+        blend(parts(lights.lavender), parts(lights.mint), t)
+    };
+    let edge = if at < FADE { at / FADE } else if at > 1.0 - FADE { (1.0 - at) / FADE } else { 1.0 };
+    // The edge fades on a curve, so it melts into the stage and does not end in a line.
+    let alpha = 0xff * (edge * edge * (3.0 - 2.0 * edge)) * 0.78;
+    rgba(((r as i64) * 65536 + (g as i64) * 256 + (b as i64)) * 256 + (alpha as i64))
+}
+
+fn parts(c: Color) -> (f64, f64, f64) { (((c.number / 256 / 65536) % 256) as f64, ((c.number / 256 / 256) % 256) as f64, ((c.number / 256) % 256) as f64) }
+fn blend(a: (f64, f64, f64), b: (f64, f64, f64), t: f64) -> (f64, f64, f64) { (mix(a.0, b.0, t), mix(a.1, b.1, t), mix(a.2, b.2, t)) }
+
+/// The ink of the stage, and the pools of light behind everything. They are broad and faint, strongest where the two
+/// columns meet near the bottom, and the corners above stay dark.
+fn wash(c: &mut Canvas, wide: f64, high: f64, art: i64, loud: f64) {
+    let glass = glass(art);
+    let ink = c.linear(0.0, 0.0, wide * 0.25, high, &glass.ink.top, &glass.ink.bottom);
+    c.rect(0.0, 0.0, wide, high, &ink);
+    // Three pools. The lower middle is the strongest, and the two above it are fainter and wider.
+    pool(c, wide * 0.46, high * 1.02, wide * 0.36, &glass.lights.lavender, 0.13 + loud * 0.08);
+    pool(c, wide * 0.16, high * 0.86, wide * 0.30, &glass.lights.peach, 0.07 + loud * 0.05);
+    pool(c, wide * 0.84, high * 0.80, wide * 0.28, &glass.lights.mint, 0.06 + loud * 0.05);
+}
+
+/// One feathered pool: a colour at the middle that fades to nothing at its edge.
+fn pool(c: &mut Canvas, x: f64, y: f64, radius: f64, light: &Color, alpha: f64) {
+    let (r, g, b) = parts(light);
+    let clear = rgba(((r as i64) * 65536 + (g as i64) * 256 + (b as i64)) * 256);
+    let strong = rgba(((r as i64) * 65536 + (g as i64) * 256 + (b as i64)) * 256 + ((alpha * 255.0) as i64));
+    let glow = c.radial(x, y, radius, &strong, &clear);
+    // It is not a circle on the stage but a wide oval, so it is drawn flat and stretched.
+    c.save();
+    c.translate(x, y);
+    c.scale(1.0, 0.55);
+    c.translate(-x, -y);
+    c.circle(x, y, radius, &glow);
+    c.restore();
+}
+
+/// The glow under the strokes, so that they read as one ribbon from a distance: a single closed shape that follows the
+/// tops of the strokes across the width and comes back along a line below the baseline, with no gap in it. One broad
+/// and faint, and one narrower and stronger, both in the colour of their place.
+fn under(c: &mut Canvas, wide: f64, heights: &Vec<f64>, art: i64) {
+    let glass = glass(art);
+    let count = heights.len();
+    if count < 2 { return; }
+    let span = wide - WIDTH;
+    // Broad and faint: the spread of the light.
+    let x0 = WIDTH / 2.0;
+    let x1 = x0 + span;
+    let spread = c.linear(x0, 0.0, x1, 0.0, &faint(&tint(&glass.lights, 0.0), 0.0), &faint(&tint(&glass.lights, 0.05), 0.55));
+    c.stop(&spread, 0.5, &faint(&tint(&glass.lights, 0.5), 0.55));
+    c.stop(&spread, 0.95, &faint(&tint(&glass.lights, 0.95), 0.55));
+    c.stop(&spread, 1.0, &faint(&tint(&glass.lights, 1.0), 0.0));
+    c.move_to(x0, BASE + 14.0);
+    c.curve_to(wide * 0.33, BASE + 14.0, wide * 0.66, BASE + 14.0, x1, BASE + 14.0);
+    let mut j = count - 1;
+    while j >= 0 {
+        let at = j as f64 / (count - 1) as f64;
+        c.line_to(x0 + span * at, BASE - heights[j] * 0.6 + 4.0);
+        j -= 1;
+    }
+    c.close();
+    c.fill(&spread);
+    // Narrower and stronger, right under the strokes: this is what closes the gaps between them.
+    let core = c.linear(x0, 0.0, x1, 0.0, &faint(&tint(&glass.lights, 0.0), 0.0), &faint(&tint(&glass.lights, 0.05), 0.9));
+    c.stop(&core, 0.5, &faint(&tint(&glass.lights, 0.5), 0.9));
+    c.stop(&core, 0.95, &faint(&tint(&glass.lights, 0.95), 0.9));
+    c.stop(&core, 1.0, &faint(&tint(&glass.lights, 1.0), 0.0));
+    c.move_to(x0, BASE + 3.5);
+    c.curve_to(wide * 0.33, BASE + 3.5, wide * 0.66, BASE + 3.5, x1, BASE + 3.5);
+    let mut k = count - 1;
+    while k >= 0 {
+        let at = k as f64 / (count - 1) as f64;
+        c.line_to(x0 + span * at, BASE - heights[k] * 0.5);
+        k -= 1;
+    }
+    c.close();
+    c.fill(&core);
+}
+
+/// The contour of the ribbon: each stroke from the baseline up to its height, round at the tip, in the colour of its place.
+fn contour(c: &mut Canvas, wide: f64, heights: &Vec<f64>, art: i64, _one: &Color, alpha: f64) {
+    let glass = glass(art);
+    c.round_ends(true);
+    let count = heights.len();
+    if count == 0 { return; }
+    let span = wide - WIDTH;
+    for j in 0..count {
+        let at = j as f64 / (count - 1) as f64;
+        let x = WIDTH / 2.0 + span * at;
+        let color = tint(&glass.lights, at);
+        let h = heights[j];
+        if alpha >= 1.0 {
+            c.line(x, BASE, x, BASE - h, WIDTH, &color);
+        } else {
+            c.line(x, BASE, x, BASE - h, WIDTH, &faint(&color, alpha));
+        }
+    }
+}
+
+/// The same colour with this part of its strength.
+fn faint(color: &Color, part: f64) -> Color {
+    let a = (color.number % 256) as f64 * part;
+    rgba(((color.number / 256) * 256) + (a as i64))
+}
+
+/// The ribbon of one moment, drawn whole.
+fn draw(c: &mut Canvas, wide: f64, high: f64, heights: &Vec<f64>, art: i64, loud: f64, resting: bool) {
+    wash(c, wide, high, art, if resting { 0.0 } else { loud });
+    under(c, wide, heights, art);
+    let glass = glass(art);
+    contour(c, wide, heights, art, &glass.lights.mint, 1.0);
+}
+
+fn levels(values: [i64; 12]) -> Levels { Levels { bands: values } }
+
+fn test_ribbon_samples_the_bands_on_a_curve() {
+    let one = levels([0, 0, 0, 0, 0, 100, 0, 0, 0, 0, 0, 0]);
+    assert(sample(&one, 5.0) == 1.0, "a band is at its own level");
+    assert(sample(&one, 0.0) == 0.0 && sample(&one, 11.0) == 0.0, "beyond the ends is the nearest band");
+    assert(sample(&one, 4.5) > 0.49 && sample(&one, 4.5) < 0.51, "halfway between two bands is half of them");
+    assert(sample(&one, 4.25) < 0.2 && sample(&one, 5.75) < 0.2, "the curve is level beside a band, and steep between");
+    assert(sample(&levels([400, -20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), 0.0) == 1.0, "what is beyond 0 and 100 is held there");
+    // The bass is at the left and the treble at the right: stroke 0 is band 0, and the last is band 11.
+    let ends = levels([100, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100]);
+    assert(sample(&ends, 0.0) == 1.0 && sample(&ends, 5.5) < 0.01 && sample(&ends, 11.0) == 1.0, "the order of the bands is kept along the width");
+}
+
+fn test_ribbon_rises_quickly_and_falls_slowly() {
+    let up = step(true);
+    let down = step(false);
+    assert(up > down, "rising is the quicker");
+    let mut high = 0.0;
+    for _ in 0..2 { high = high + (1.0 - high) * up; }
+    assert(high > 0.88, "two ticks of the clock, 66 ms, rise to nine tenths");
+    let mut low = 1.0;
+    for _ in 0..7 { low = low + (0.0 - low) * down; }
+    assert(low < 0.12, "seven ticks, 231 ms, fall to a tenth");
+    assert(height(0.0) == REST && height(1.0) == TOP, "the rest and the top");
+    // A step of easing goes toward a new level, and a pause settles toward the rest.
+    let mut heights = resting();
+    ease(&mut heights, &levels([100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100]));
+    assert(heights[60] > REST + 10.0, "loud bands raise the ribbon");
+    for _ in 0..30 { settle(&mut heights); }
+    assert(heights[60] < REST + 0.5, "and a pause lets it settle");
+}
+
+fn test_ribbon_fades_at_the_ends_from_peach_to_mint() {
+    let l = glass(2).lights;
+    assert(tint(&l, 0.0).number % 256 == 0, "the first stroke is clear");
+    assert(tint(&l, 0.5).number % 256 > 180, "the middle is strong");
+    assert(tint(&l, 0.02).number % 256 > 0 && tint(&l, 0.02).number % 256 < (tint(&l, 0.5).number % 256) / 2, "just in from the end is partly there");
+    let peach = parts(tint(&l, 0.05));
+    let mint = parts(tint(&l, 0.95));
+    assert(peach.0 > peach.2 && peach.0 > peach.1, "the left is peach: red over green and blue");
+    assert(mint.1 > mint.0 && mint.1 > mint.2, "the right is mint: green over red and blue");
+    assert(loudness(&levels([50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50])) == 0.5 && loudness(&levels([0; 12])) == 0.0, "how loud on the whole");
+}
