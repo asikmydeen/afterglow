@@ -8,12 +8,13 @@
 .ag-info { width: 36%; min-width: 0; padding: 21px 0 21px 34px; justify-content: center }
 /* Over a scene, which has the whole stage: a shade keeps the title readable. */
 .ag-info-over { position: absolute; left: 0; top: 0; height: 100%; width: 44%; padding: 21px 0 21px 34px; background: linear-gradient(to right,#0d0a14a8 0%,#0d0a1470 52%,transparent 100%) }
-/* The words, over the stage to the right of the title. The sleeve turns behind them, and every line flies into its place. */
+/* The words, over the stage to the right of the title: one list of every line, the sleeve turning behind it. */
 .ag-lyrics { position: absolute; inset: 0; overflow: hidden }
 .ag-lyric-art { position: absolute; right: -150px; top: -120px; width: 440px; height: 440px; border-radius: 50%; opacity: 0.3; object-fit: cover; overflow: hidden }
 .ag-art-turn { animation: ag-record-turn 36s linear infinite; transform-origin: 50% 50% }
-.ag-lyrics-scroll, .ag-lyrics-again { position: absolute; left: 36%; right: 0; top: 0; bottom: 0 }
-.ag-lyric-block { position: absolute; left: 0; right: 0; transition: top 420ms ease-out }
+.ag-lyrics-scroll { position: absolute; left: 36%; right: 0; top: 0; bottom: 0 }
+/* Padding lets the first and the last line come to the middle of the stage, where the one being sung stands. */
+.ag-lyric-list { padding: 105px 36px }
 .ag-status-line { gap: 8px; align-items: center; margin-bottom: 8px }
 .ag-lamp { height: 7px; width: 7px; border-radius: 4px; background: #c2aea9 }
 .ag-lit { background: #a5f0d6; box-shadow: 0 0 7px #96e8bd99 }
@@ -37,7 +38,9 @@
 .ag-canvas { position: absolute; inset: 0; perspective: 810px; perspective-origin: 50% 47% }
 .ag-canvas-wide { perspective: 1500px; perspective-origin: 50% 42% }
 /* A line has room for two rows of letters, so a long one is whole and not cut. */
-.ag-lyric-row { position: absolute; left: 36px; right: 36px; height: 50px; justify-content: center; animation: ag-rise 460ms ease-out }
+.ag-lyric-row { position: relative; height: 50px; justify-content: center; animation: ag-rise 460ms ease-out }
+/* As tall as the stage, from a middle's length above its line: the scroll's `show` then brings the line to the middle. */
+.ag-lyric-mark { position: absolute; left: 0; right: 0; top: -105px; height: 310px }
 .ag-lyric { font-size: 24px; line-height: 25px; font-weight: 600; color: #fff7f3; opacity: 0.3; transition: opacity 300ms, transform 300ms }
 .ag-lyric-near { opacity: 0.58 }
 .ag-lyric-now { opacity: 1; font-weight: 750; transform: translateX(6px) }
@@ -47,9 +50,6 @@
 .ag-lyric-hint { margin-top: 7px; color: #e8d9dd; font-size: 13px; text-align: center; opacity: 0.8 }
 .ag-lyrics-plain { position: absolute; left: 36%; right: 0; top: 0; bottom: 0; padding: 22px 40px }
 .ag-lyric-text { color: #fff7f3; font-size: 19px; line-height: 1.6; margin-bottom: 14px; opacity: 0.9 }
-.ag-lyric-tools { margin-top: 10px; gap: 6px; align-items: center }
-.ag-lyric-tool { padding: 5px 10px; border-radius: 7px; border: 1px solid #ffffff35; background: #100e1b99; color: #e6d5df; font-size: 12px }
-.ag-lyric-offset { font-size: 12px; color: #f4e4e8; opacity: 0.8 }
 .ag-lyric-back { position: absolute; right: 18px; top: 12px; padding: 5px 10px; border-radius: 7px; border: 1px solid #ffffff35; background: #100e1b99; color: #e6d5df; font-size: 12px }
 @keyframes ag-rise { from { transform: translateY(44px) } to { transform: translateY(0) } }
 /* To the right of the title, and as large as the stage allows. */
@@ -147,5 +147,5 @@
     .ag-motion { display: none }
     .ag-calm { display: flex }
     .ag-jacket-live, .ag-record-live, .ag-art-turn, .ag-lyric-row { animation: none }
-    .ag-mode, .ag-arm, .ag-lyric-block, .ag-lyric { transition: none }
+    .ag-mode, .ag-arm, .ag-lyric { transition: none }
 }

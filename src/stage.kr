@@ -36,7 +36,6 @@ fn view(title: str, artist: str, cover: str, art: i64, state: str, playing: bool
                 text(title, class = "ag-title", line_clamp = 2)
                 if artist != "" { text(artist, class = "ag-artist", line_clamp = 1) }
                 row(label = format("Visualizer mode, {} selected", [str_from(name)]), class = "ag-modes") { modes(spectrum, lyrics, turntable) }
-                if lyrics { lyrics::tools(words) }
             }
         }
     }

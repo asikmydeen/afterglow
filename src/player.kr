@@ -37,7 +37,7 @@ enum Msg {
     Sound(audio::Event), Decoded(i64, Result<String, String>), Pressed(media::Command),
     NewPlaylist, AddTo(i64), Name(String), Destination(i64), Commit, Dismiss, Remove(i64), ConfirmRemove(i64), Nothing,
     StageMode(Stage), CycleRepeat, ShowQueue, Shuffle, Query(String), Indexed(Result<smart::Snapshot, String>), MakeMix, AskModel(i64), Thought(String), AnotherMix, SaveMix, OpenMix(String), Measured(i64, String, String),
-    Lyrics(i64, Result<lyrics::Record, String>), LyricsScroll(f64), LyricsSettle(i64), LyricsBack, LyricsShift(i64), LyricsOther,
+    Lyrics(i64, Result<lyrics::Record, String>), LyricsScroll(std::ui::Scroll), LyricsBack, LyricsOther,
     OnlineLyrics, Output(String), Outputs, SoundSettings,
     ChooseCover, PickedCover(i64, Maybe<String>), RenamePlaylist, DeletePlaylist, ConfirmDelete(i64),
     ImportReady(Result<ImportPage, String>), ClearNotice, BrowseArtist(String), Refresh, Rescanned(Result<client::Rescan, String>),
@@ -364,10 +364,8 @@ fn handle(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
             if m.online { m.lyrics = lyrics::nothing(); lyrics::load(m, inbox); }
         }
         Msg::Lyrics(id, answer) => { if m.at >= 0 && m.queue[m.at].id == id { lyrics::show(&mut m.lyrics, id, answer); } }
-        Msg::LyricsScroll(top) => { lyrics::scrolled(m, top, inbox); }
-        Msg::LyricsSettle(token) => { lyrics::settle(m, token); }
+        Msg::LyricsScroll(s) => { lyrics::scrolled(m, s); }
         Msg::LyricsBack => { lyrics::follow(m); }
-        Msg::LyricsShift(by) => { lyrics::shift(m, by, inbox); }
         Msg::LyricsOther => { lyrics::other(m, inbox); }
         Msg::Output(id) => {
             match m.deck.player.set_output(id.clone()) {
@@ -664,6 +662,7 @@ fn view(m: &Model) -> Ui<Msg> {
             item(if m.volume == 0 { "Unmute" } else { "Mute" }, shortcut = "cmd+shift+m", on_click = Msg::Mute)
             separator()
             item("Look Up Lyrics Online", checked = m.online, on_click = Msg::OnlineLyrics)
+            item("Look for Other Lyrics", disabled = !m.lyrics.can_other || m.lyrics.looking, on_click = Msg::LyricsOther)
             separator()
             item("AirPlay or Another Output…", on_click = Msg::SoundSettings)
         }
