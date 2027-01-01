@@ -382,10 +382,16 @@ fn tick(m: &mut Model, generation: i64, inbox: &Inbox<Msg>) {
     if !m.playing || generation != m.generation { return; }
     if !m.deck.ended { m.elapsed = m.deck.player.position(); }
     count(m, inbox);
-    m.bands = analyzed(&m.deck.analyzer, &m.deck.player);
-    // The ribbon follows the bands: rising quickly, and falling slowly.
-    ribbon::ease(&mut m.ribbon, &ribbon::Levels { bands: m.bands });
+    let heard = analyzed(&m.deck.analyzer, &m.deck.player);
+    follow(m, heard);
     later(m, inbox);
+}
+
+/// The ribbon follows the bands that were measured: rising quickly, and falling slowly. The bands are copied into the
+/// model first, for a struct takes what it is given and the model keeps its own.
+fn follow(m: &mut Model, bands: [i64; 12]) {
+    m.bands = bands;
+    ribbon::ease(&mut m.ribbon, &ribbon::Levels { bands: bands });
 }
 
 /// Nothing measures the sound while it is paused, so the ribbon is let down to its rest, a step at a time,

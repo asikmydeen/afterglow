@@ -1171,6 +1171,98 @@ fn recordings(names: &Vec<String>) -> Model {
     m
 }
 
+/// Whether the ribbon stands at its rest, every stroke of it.
+fn rests(heights: &Vec<f64>) -> bool {
+    for h in heights { if h != ribbon::REST { return false; } }
+    heights.len() == ribbon::STROKES
+}
+
+/// The stage in each state of play, at the sizes it has to hold at, and with less motion wanted. The ribbon is read from
+/// what the canvas drew, as the window shows it.
+fn test_ribbon_and_words_follow_play_pause_seek_and_size() {
+    let mut w = window(recordings(&"tests/audio/transport.wav|tests/audio/spectrum.wav|tests/formats/native/05.flac".split("|")));
+    w.start_clock();
+    // At rest every stroke stands at its rest, and the canvas says so in its name.
+    let tallest = |shown: str| -> f64 {
+        let mut high = 0.0;
+        for line in shown.lines() {
+            if !line.contains("line ") { continue; }
+            let f = line.trim().split(" ");
+            // `line x0 y0 x1 y1 width color`: the stroke stands from the baseline up to y1.
+            let bottom = f[2].to_float();
+            let top = f[4].to_float();
+            if bottom - top > high { high = bottom - top; }
+        }
+        high
+    };
+    assert(w.show().contains("Frequency ribbon, at rest") && tallest(w.show()) == ribbon::REST, "at rest, before anything plays");
+    w.click("Play Cut 2");
+    while w.model.pending { w.wait(); }
+    assert(w.model.playing && w.show().contains("Frequency ribbon") && !w.show().contains("at rest"), "playing: the ribbon is live");
+    // The sound is muted in a test run, so the levels are given to the ribbon as the tick gives them, measured from a
+    // player that really renders: the same `analyzed` the deck calls, on a recording of 550 Hz, muted at its output.
+    let source = audio::Player::to_memory(48000).unwrap();
+    source.set_volume(0.0);
+    source.open("tests/formats/native/05.flac");
+    source.play();
+    source.render(9600);
+    let heard = deck::analyzed(&dsp::Spectrum::new(2048), &source);
+    assert(heard[5] > 50, "the recording is loud in one band, as the deck would measure it");
+    let generation = w.model.generation;
+    deck::follow(&mut w.model, heard);
+    deck::follow(&mut w.model, heard);
+    // Two ticks go nine tenths of the way from the rest toward the height of that level.
+    let target = ribbon::height(ribbon::sample(&ribbon::Levels { bands: heard }, 5.0));
+    assert(abs(w.model.ribbon[ribbon::STROKES * 5 / 11] - (ribbon::REST + (target - ribbon::REST) * 0.9)) < 1.0, "two ticks of that band raise its strokes nine tenths of the way");
+    assert(w.model.ribbon[ribbon::STROKES - 1] == ribbon::REST, "and the treble, which is quiet, stays at its rest");
+    w.refresh();
+    assert(tallest(w.show()) > ribbon::REST + 40.0, "the canvas draws the raised strokes");
+    let live = w.model.ribbon.clone();
+    // A pause lets it settle: nothing measures the sound, and the strokes sink by their own clock until they rest.
+    w.choose_menu("Playback/Pause");
+    assert(!w.model.playing, "paused");
+    w.advance(33);
+    let after_one = w.model.ribbon.clone();
+    let sunk = after_one[ribbon::STROKES / 2] < live[ribbon::STROKES / 2] || live[ribbon::STROKES / 2] == ribbon::REST;
+    assert(sunk, "a step after the pause, the ribbon is lower");
+    w.advance(1500);
+    assert(w.show().contains("Frequency ribbon, at rest") && tallest(w.show()) == ribbon::REST, "and in time it rests");
+    // A seek while it plays stands the ribbon at its rest, so no stale peak is shown, and brings the words back to the music.
+    w.choose_menu("Playback/Play");
+    while w.model.pending { w.wait(); }
+    w.advance(400);
+    w.model.lyrics.frozen = true;
+    update(&mut w.model, Msg::SeekTo(30000), &w.inbox);
+    assert(rests(&w.model.ribbon) && !w.model.lyrics.frozen, "a seek rests the ribbon and returns the words to the music");
+    // Another track starts the same way.
+    w.click("Play Cut 3");
+    while w.model.pending { w.wait(); }
+    assert(rests(&w.model.ribbon), "a new track rests the ribbon");
+    deck::close(&mut w.model);
+    // The stage keeps its height and its rooms at the size of the app, at the narrowest, and wide: the title ends before
+    // the words begin, the words end inside the stage, and the canvas is as wide as the stage, so the ribbon runs across it.
+    for size in [[1100, 822], [760, 620], [1500, 900]] {
+        w.resize(size[0], size[1]);
+        let stage = w.place("Listening stage");
+        let canvas = w.place("Frequency ribbon, at rest");
+        assert(stage.height == 260.0, format("the stage is 260 high at {}", [int_to_str(size[0])]));
+        assert(abs(canvas.width - stage.width) < 1.0, format("the canvas is as wide as the stage at {}: {} and {}", [int_to_str(size[0]), std::ui::test::short(canvas.width), std::ui::test::short(stage.width)]));
+        // The title of the stage is the link to its album, which is named for the album.
+        let title = w.place("Open the album UI test album");
+        let words = w.place("No lyrics for this song");
+        // The link reaches 8 left of its text, for its padding, so its text starts at the inset of the room.
+        assert(title.x + 8.0 >= 18.0 && title.x + title.width <= words.x, format("the title ends before the words begin at {}: {} and {}", [int_to_str(size[0]), std::ui::test::short(title.x + title.width), std::ui::test::short(words.x)]));
+        assert(words.x + words.width <= stage.x + stage.width - 18.0, format("the words end inside the stage at {}", [int_to_str(size[0])]));
+        // The ribbon is drawn to the width the canvas has, and no further.
+        let widest = w.show().lines().filter(|l: &String| -> bool { l.contains("line ") }).len();
+        assert(widest == ribbon::STROKES, "as many strokes as places, at every width");
+    }
+    // With less motion wanted, the ribbon still shows the sound, and nothing of it moves for decoration.
+    w.resize(1100, 822);
+    w.set_system(true, true);
+    assert(w.show().contains("Frequency ribbon, at rest"), "with less motion, the ribbon rests as before");
+}
+
 fn test_pause_while_starting_keeps_the_place() {
     let mut w = window(recordings(&"tests/audio/transport.wav|tests/audio/spectrum.wav".split("|")));
     w.click("Play Cut 1");

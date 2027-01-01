@@ -16,7 +16,8 @@
 .ag-link:hover { opacity: 0.82; text-decoration: underline }
 .ag-link:active { opacity: 0.6 }
 .ag-title { font-family: 'Bricolage Grotesque', system-ui; font-size: 34px; font-weight: 730; line-height: 1.05; letter-spacing: -1.1px }
-.ag-title-link { margin-left: -8px; padding-left: 8px }
+/* The title is as wide as its room, no wider, so a long one wraps at the room's edge and never runs under the words. */
+.ag-title-link { align-self: stretch; width: 100%; margin-left: -8px; padding-left: 8px }
 .ag-artist { font-size: 17px; color: #e8d9dd }
 .ag-artist-row { flex-wrap: wrap; align-items: center; margin-top: 4px }
 /* A name and its comma are one piece, so the comma stands close to the name before it, and a line that

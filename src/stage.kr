@@ -71,7 +71,7 @@ fn spectrum_scene(playing: bool, bands: &[i64; 12], heights: &Vec<f64>, art: i64
     let loud = if playing { ribbon::loudness(&ribbon::Levels { bands: bands }) } else { 0.0 };
     let heights = heights.clone();
     ui {
-        canvas(label = if playing { "Frequency ribbon" } else { "Frequency ribbon, at rest" }, class = "ag-glass", width = 1090, height = 260,
+        canvas(label = if playing { "Frequency ribbon" } else { "Frequency ribbon, at rest" }, class = "ag-glass",
                draw = |c: &mut Canvas| {
                    let wide = c.width();
                    let high = c.height();
