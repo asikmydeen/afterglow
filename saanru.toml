@@ -21,8 +21,8 @@ minimum = "14.0"
 libs = ["sqlite3"]
 
 [link.macos]
-frameworks = ["AVFoundation", "AudioToolbox", "Foundation", "ImageIO", "CoreGraphics", "Security"]
-sources = ["macos/playback.m", "macos/secrets.m"]
+frameworks = ["AVFoundation", "AudioToolbox", "Foundation", "ImageIO", "CoreGraphics"]
+sources = ["macos/playback.m"]
 
 [ui]
 styles = ["src/app.css", "src/stage.css"]

@@ -1,26 +1,9 @@
-// A model of a service, asked what the model of this Mac is asked: what a request for music comes to. The key of the
-// service is kept by the system. The request, the names of the library and the words of a few songs go to the service.
+// A model already set up on this Mac, asked what the model of this Mac is asked: what a request for music comes to.
+// The provider and its key are the ones its own tool set up, read from that tool's config when it is asked. The request,
+// the names of the library and the words of a few songs go to the provider.
 use std::result::{Maybe, Result};
 use std::vec::Vec;
 use tunemind::Index;
-
-/// The services that can be asked, by the name the one who listens chooses.
-struct Provider { name: String, url: String, header: String }
-
-fn provider(name: str) -> Maybe<Provider> {
-    if name == "anthropic" {
-        return Maybe::Yes(Provider { name: str_from(name), url: str_from("https://api.anthropic.com/v1/messages"), header: str_from("x-api-key") });
-    }
-    if name == "openai" {
-        return Maybe::Yes(Provider { name: str_from(name), url: str_from("https://api.openai.com/v1/chat/completions"), header: str_from("Authorization") });
-    }
-    Maybe::No
-}
-
-/// The model of each service that is asked unless the one who listens names another.
-fn model(name: String) -> String {
-    if name == "anthropic" { str_from("claude-haiku-4-5") } else { str_from("gpt-4o-mini") }
-}
 
 /// The first string in the reply that is itself the object that was asked for, whatever the service put around it.
 fn content(reply: String) -> String {
@@ -76,32 +59,27 @@ fn prompt(request: String, kinds: &Vec<String>, songs: &Vec<Candidate>) -> Strin
     text
 }
 
-/// The body of the question for each service. Both take the same words; only the shape around them differs.
-fn body(p: &Provider, named: String, text: String) -> String {
+/// The body of the question. Every provider set up on this Mac speaks the OpenAI chat API at its own address.
+fn body(named: String, text: String) -> String {
     let said = std::json::quote(text);
-    let which = if named == "" { model(p.name.clone()) } else { named };
-    if p.name == "anthropic" {
-        return f"{{\"model\":\"{which}\",\"max_tokens\":400,\"messages\":[{{\"role\":\"user\",\"content\":{said}}}]}}";
-    }
-    f"{{\"model\":\"{which}\",\"response_format\":{{\"type\":\"json_object\"}},\"messages\":[{{\"role\":\"user\",\"content\":{said}}}]}}"
+    f"{{\"model\":\"{named}\",\"response_format\":{{\"type\":\"json_object\"}},\"messages\":[{{\"role\":\"user\",\"content\":{said}}}]}}"
 }
 
-/// Asks the service. One line comes back in the shape the model of this Mac gives: the title, energy, tempo, tone and
-/// genres with tabs between, then the numbers of the songs chosen; or "error" and why.
-fn ask(p: &Provider, key: String, named: String, text: String) -> String {
-    let secret = if p.name == "openai" { f"Bearer {key}" } else { key };
-    let call = std::http::request("POST", p.url.clone())
+/// Asks the provider at `base` with `key`, using the model `named`. One line comes back in the shape the model of this
+/// Mac gives: the title, energy, tempo, tone and genres with tabs between, then the numbers of the songs chosen; or
+/// "error" and why.
+fn ask(base: String, key: String, named: String, text: String) -> String {
+    let call = std::http::request("POST", f"{base}/chat/completions")
         .with_header("Content-Type", "application/json")
-        .with_header("anthropic-version", "2023-06-01")
-        .with_header(p.header.clone(), secret)
-        .with_body(body(p, named, text)).timeout(45000).max_body(2_000_000);
+        .with_header("Authorization", f"Bearer {key}")
+        .with_body(body(named, text)).timeout(45000).max_body(2_000_000);
     let reply = match call.send() {
         Result::Err(why) => return f"error\t{why}",
         Result::Ok(r) => r,
     };
-    if !reply.is_ok() { return f"error\tThe service answered {reply.status()}"; }
+    if !reply.is_ok() { return f"error\tThe provider answered {reply.status()}"; }
     let answer = content(reply.body());
-    if answer == "" { return str_from("error\tThe service said nothing that could be read"); }
+    if answer == "" { return str_from("error\tThe provider said nothing that could be read"); }
     // The answer is a flat object, said as the model of this Mac would say it.
     let object = std::json::parse_strict(answer);
     if let Result::Err(why) = object { return f"error\t{why}"; }
@@ -137,31 +115,27 @@ fn chosen(line: String, most: i64) -> Vec<i64> {
     out
 }
 
-/// The model's words are found in the reply, whatever the service put around them, and the answer is said as the model
+/// The model's words are found in the reply, whatever the provider put around them, and the answer is said as the model
 /// of this Mac says it.
 fn test_the_answer_is_found_in_the_reply_and_said_alike() {
-    // The envelopes are made as the services make them, by quoting the model's words.
-    let rain = std::json::quote(str_from("{\"title\":\"Rainy nights\",\"energy\":\"low\",\"tempo\":\"low\",\"tone\":\"low\",\"genres\":\"Ambient|Trip Hop\",\"songs\":\"2|1\"}"));
-    let gym = std::json::quote(str_from("{\"title\":\"Gym\",\"energy\":\"high\",\"tempo\":\"high\",\"tone\":\"any\",\"genres\":\"Rock\",\"songs\":\"\"}"));
-    let anthropic = f"{{\"id\":\"msg_1\",\"content\":[{{\"type\":\"text\",\"text\":{rain}}}]}}";
-    let openai = f"{{\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":{gym}}}}}]}}";
-    for reply in [str_from(anthropic), str_from(openai)] {
-        let answer = content(reply);
-        let o = std::json::parse_strict(answer).unwrap();
-        assert(o.contains("title") && o.contains("songs"), "the object the model wrote is found inside the envelope");
-    }
+    // The envelope is made as the OpenAI chat API makes it, by quoting the model's words.
+    let gym = std::json::quote(str_from("{\"title\":\"Gym\",\"energy\":\"high\",\"tempo\":\"high\",\"tone\":\"any\",\"genres\":\"Rock\",\"songs\":\"3|1\"}"));
+    let chat = f"{{\"id\":\"x\",\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":{gym}}}}}]}}";
+    let answer = content(str_from(chat));
+    let o = std::json::parse_strict(answer).unwrap();
+    assert(o.contains("title") && o.contains("songs"), "the object the model wrote is found inside the envelope");
     assert(content(str_from("{\"ok\":true}")) == "", "nothing that is the object, so nothing");
-    let picked = chosen(str_from("2|1|x|99|1"), 8);
-    assert(picked.len() == 2 && picked[0] == 2 && picked[1] == 1 && chosen(str_new(), 8).is_empty(), "only numbers of candidates, once each, in order");
+    let picked = chosen(str_from("3|1|x|99|1"), 8);
+    assert(picked.len() == 2 && picked[0] == 3 && picked[1] == 1 && chosen(str_new(), 8).is_empty(), "only numbers of candidates, once each, in order");
     // The question carries the words, quoted, so that quotes and newlines in a line of a song cannot break it.
     let kinds: Vec<String> = Vec::new();
     let mut songs: Vec<Candidate> = Vec::new();
     songs.push(Candidate { id: 4, title: str_from("Takedown"), artist: str_from("Huntrix"), line: str_from("girls to the \"world\"") });
-    let p = provider("anthropic").unwrap();
     let text = prompt(str_from("songs about \"strength\""), &kinds, &songs);
-    let sent = body(&p, str_new(), text.clone());
+    let sent = body(str_from("qwen-35b"), text.clone());
+    assert(sent.contains("\"model\":\"qwen-35b\""), "the model chosen is the one asked");
     assert(sent.contains("Takedown by Huntrix") && sent.contains("\\\"strength\\\"") && sent.contains("girls to the \\\"world\\\""), "quoted, and with the candidate in it");
-    // The words come back whole from the body, quotes and all, so the service reads what was written.
-    let (back, _) = std::json::read_string(sent, sent.find("\"content\":", 0) + 10);
-    assert(back == text, "the words round-trip through the quoting");
+    // The words are in the body as JSON quotes them, so the provider reads what was written, quotes and all.
+    let quoted = std::json::quote(text.clone());
+    assert(sent.contains(quoted), "the words are in the body as JSON quotes them");
 }

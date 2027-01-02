@@ -137,7 +137,15 @@ fn find(m: &mut Model, inbox: &Inbox<Msg>) {
         if line != "" { m.lines.insert(id, line); }
     }
     m.mind.plan = tunemind::request::understand(m.query, &m.mind.index);
-    if m.results.is_empty() && (!m.mind.plan.is_empty() || m.query.trim().contains(" ")) { make(m, 600, inbox); }
+    // What was typed is a request, and not the name of a song, when the rules heard a mood, a kind, an era or an artist in
+    // it, and no song is named with most of its words. So "calm music to fall asleep" is a mix, and "christmas song"
+    // is the songs so named. With nothing heard and nothing found, a sentence is still tried as a request.
+    let words = tunemind::text::words(tunemind::text::fold(m.query.clone()));
+    // A year is in the name of no song, so an era is a request whatever else the words match.
+    let era = m.mind.plan.from > 0 || m.mind.plan.to > 0;
+    let strong = !words.is_empty() && m.mind.index.best_named(&words) * 2 >= words.len();
+    let a_request = !m.mind.plan.is_empty() && (!strong || era);
+    if (m.results.is_empty() && (a_request || m.query.trim().contains(" ")) || a_request) { make(m, 600, inbox); }
 }
 
 /// Whether what was typed can also be meant as a request.
@@ -186,21 +194,38 @@ fn thought(m: &mut Model, line: str) {
 }
 
 /// Whether a service can be asked: one is chosen, it has a key, and the network is allowed.
-fn can_ask_service(m: &Model) -> bool { m.ai_service != "" && m.ai_has_key && m.online }
+/// Whether a provider can be asked: one is chosen, and the network is allowed. Whether its key can be had is known
+/// only when it is asked for, as it is read from its config then.
+fn can_ask_service(m: &Model) -> bool { m.ai_id != "" && m.online }
 
-/// Asks the service what the request comes to, with the songs that sing what was asked for. The key is read from the
-/// Keychain here, and given to the call and to nothing else.
+/// The chosen provider among those read when the settings opened. Only a lookup, so the view may call it.
+fn shown_source(m: &Model) -> Maybe<models_config::Source> {
+    for s in m.ai_choices.clone() { if s.tool == m.ai_tool && s.id == m.ai_id { return Maybe::Yes(s); } }
+    Maybe::No
+}
+
+/// The provider chosen in the settings, as its tool set it up, or none when the config no longer has it.
+fn chosen_source(m: &Model) -> Maybe<models_config::Source> {
+    for s in models_config::sources() { if s.tool == m.ai_tool && s.id == m.ai_id { return Maybe::Yes(s); } }
+    Maybe::No
+}
+
+/// Asks the provider what the request comes to, with the songs that sing what was asked for. Its key is read from its
+/// own tool's config here, by that tool's rule, and given to the call and to nothing else.
 fn ask_service(m: &mut Model, id: i64, inbox: &Inbox<Msg>) {
     if id != m.search_id || !m.mind.is_asking { return; }
-    let p = match ai_provider::provider(m.ai_service) { Maybe::Yes(p) => p, Maybe::No => { m.mind.is_asking = false; return; } };
-    // No key, or one the Keychain will not give: the answer of this Mac stands, and nothing is asked.
-    let key = match secrets::get(secrets::SERVICE) { Result::Ok(Maybe::Yes(k)) => k, _ => { m.ai_has_key = false; m.mind.is_asking = false; return; } };
+    let source = match chosen_source(m) { Maybe::Yes(s) => s, Maybe::No => { m.mind.is_asking = false; return; } };
+    // No key, or one that cannot be read: the answer of this Mac stands, and nothing is asked.
+    let key = match models_config::resolve(source.key.clone()) { Result::Ok(k) => k, Result::Err(_) => str_new() };
+    if key == "" { m.mind.is_asking = false; return; }
     let songs = ai_provider::candidates(&m.mind.index, m.query.clone());
     let text = ai_provider::prompt(m.query.clone(), &m.mind.index.kinds, &songs);
-    let named = m.ai_model.clone();
-    // The numbers the service chooses are of these songs, and these alone, so they are kept with the ticket.
+    let named = if m.ai_model != "" { m.ai_model.clone() } else if source.models.is_empty() { str_new() } else { source.models[0].clone() };
+    if named == "" { m.mind.is_asking = false; return; }
+    let base = source.base.clone();
+    // The numbers the provider chooses are of these songs, and these alone, so they are kept with the ticket.
     m.mind.offered = songs.map(|c: &ai_provider::Candidate| -> i64 { c.id });
-    let task = on_thread(|| -> String { ai_provider::ask(&p, key, named, text) });
+    let task = on_thread(|| -> String { ai_provider::ask(base, key, named, text) });
     inbox.send_later(async { Msg::AiSaid(id, task.await) });
 }
 
@@ -460,9 +485,10 @@ fn test_search_and_mixes_in_the_window() {
 fn test_a_line_that_is_sung_is_found() {
     let library = f"{LIBRARY}\nTakedown|Huntrix|Pop|2025|-6|120|Takedown, takedown\\nHuntrix girls to the world\\nDown, down, down";
     let mut w = sample(library);
-    // In the name of no song.
+    // The phrase is in the name of no song. Songs with one of its words in a name are also found, but the one that
+    // sings the whole line is first.
     w.type_into("Search library", "girls to the world");
-    assert(w.model.results.len() == 1 && w.model.results[0].title == "Takedown", "found in the words");
+    assert(!w.model.results.is_empty() && w.model.results[0].title == "Takedown", "the song that sings the line is first, before names with one word");
     assert(w.has_text("Lyrics: Huntrix girls to the world"), "and the line is shown");
     // The name still comes first.
     w.type_into("Search library", "takedown");
