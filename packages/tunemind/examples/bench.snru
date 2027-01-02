@@ -24,7 +24,7 @@ fn main() {
         let mut songs: Vec<Song> = Vec::new();
         for i in 0..n {
             let s = tunemind::sound::Sound { loudness: -5.0 - (i * 13 % 300) as f64 / 10.0, brightness: (500 + i * 37 % 4000) as f64, beat: (i * 17 % 100) as f64 / 100.0, tempo: (60 + i * 29 % 120) as f64, bass: 0.1 };
-            songs.push(Song { id: i + 1, title: f"{word(&words, i, 3)} {word(&words, i, 11)} {i}", artist: f"The {word(&words, i, 5)} {i / 40}", album: f"{word(&words, i, 2)} Sessions {i / 12}", genre: genres[i / 40 % 10].clone(), year: 1960 + i / 12 % 65, added: i, plays: i % 9, played: 0, sound: tunemind::sound::encode(&s) });
+            songs.push(Song { id: i + 1, title: f"{word(&words, i, 3)} {word(&words, i, 11)} {i}", artist: f"The {word(&words, i, 5)} {i / 40}", album: f"{word(&words, i, 2)} Sessions {i / 12}", genre: genres[i / 40 % 10].clone(), year: 1960 + i / 12 % 65, added: i, plays: i % 9, played: 0, sound: tunemind::sound::encode(&s), lyrics: str_new() });
         }
         let t = monotonic_us();
         let x = Index::new(&songs);

@@ -7,6 +7,7 @@ struct Track { id: i64, album: i64, number: i64, disc: i64, title: String, artis
 struct Playlist { id: i64, title: String, count: i64, art: i64, cover: String }
 /// What smart views need of a track. `year` is 0 when unknown. `added` and `played` are in ms since 1970; `played` is 0 for never.
 /// `features` is a short text of the module that examines the sound, or empty.
-struct Detail { id: i64, genre: String, year: i64, added: i64, plays: i64, played: i64, features: String }
+/// `lyrics` are the words of the song as sung, without their times, cut to what the search keeps. Empty when there are none.
+struct Detail { id: i64, genre: String, year: i64, added: i64, plays: i64, played: i64, features: String, lyrics: String }
 /// Someone credited on tracks, and on how many.
 struct Artist { name: String, count: i64 }

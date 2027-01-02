@@ -650,6 +650,30 @@ fn words(db: Ptr, id: i64, online: bool) -> Result<String, String> {
     Result::Ok(lyrics_line(&found, found.synced == "" && found.plain == ""))
 }
 
+/// One step of the pass over the library: the next track after `after` that has no words is asked for, and what is found is
+/// kept. One line says how it went: the status the service answered with, the track, and how many are left to ask for.
+/// A 429 says to leave the service alone, and the one who calls waits before asking again.
+fn next_words(db: Ptr, after: i64) -> Result<String, String> {
+    let next = store::unworded(db, after, 1, lyrics::WEEK)?;
+    if next.is_empty() { return Result::Ok(f"done\t0\t{store::unworded_count(db, lyrics::WEEK)?}"); }
+    let track = next[0].clone();
+    let album = store::album_title(db, track.album)?;
+    let title = track.title.clone();
+    let artist = track.artist.clone();
+    let seconds = track.duration;
+    let asked = std::task::on_thread(|| -> lyrics::Asked { lyrics::ask(title, artist, album, seconds) }).await;
+    // 429: nothing is kept, so the track is asked for again another time.
+    if asked.status == 429 { return Result::Ok(format("429\t{}\t{}", [int_to_str(track.id), int_to_str(store::unworded_count(db, lyrics::WEEK)?)])); }
+    if let Maybe::Yes(words) = asked.found {
+        let found = store::Lyrics { synced: words.0, plain: words.1, source: str_from("lrclib"), tried: 0, skip: 0 };
+        store::save_lyrics(db, track.id, &found)?;
+        return Result::Ok(format("found\t{}\t{}", [int_to_str(track.id), int_to_str(store::unworded_count(db, lyrics::WEEK)?)]));
+    }
+    // It could not be reached, or had nothing: asked for again in a week. "none" is that the service had nothing for it.
+    store::mark_words_tried(db, track.id)?;
+    Result::Ok(format("{}\t{}\t{}", [str_from(if asked.status == 200 { "none" } else { "0" }), int_to_str(track.id), int_to_str(store::unworded_count(db, lyrics::WEEK)?)]))
+}
+
 /// The next fit that the network knows, when the words do not fit the recording. What there was stays when nothing comes.
 fn other_words(db: Ptr, id: i64, online: bool) -> Result<String, String> {
     let known = store::track_with_id(db, id)?;
@@ -740,6 +764,10 @@ fn library(db: Ptr, path: str, r: &Request, progress: &std::task::Shared<Progres
             }
             if !r.is_method("GET") { return method("GET, POST"); }
             reply(words(db, id, r.query("online").unwrap_or(str_new()) == "1"))
+        }
+        "/words/next" => {
+            if !r.is_method("GET") { return method("GET"); }
+            reply(next_words(db, query_id(r, "after")))
         }
         "/details" => {
             if !r.is_method("GET") { return method("GET"); }

@@ -6,7 +6,14 @@ use tunemind::{Index, Song};
 use tunemind::request::Level;
 
 fn song(id: i64, title: str, artist: str, album: str, genre: str, year: i64) -> Song {
-    Song { id: id, title: str_from(title), artist: str_from(artist), album: str_from(album), genre: str_from(genre), year: year, added: id * 1000, plays: 0, played: 0, sound: str_new() }
+    Song { id: id, title: str_from(title), artist: str_from(artist), album: str_from(album), genre: str_from(genre), year: year, added: id * 1000, plays: 0, played: 0, sound: str_new(), lyrics: str_new() }
+}
+
+/// The same song with the words it sings, for the search in what is sung.
+fn sung(id: i64, title: str, artist: str, album: str, genre: str, year: i64, lyrics: str) -> Song {
+    let mut s = song(id, title, artist, album, genre, year);
+    s.lyrics = str_from(lyrics);
+    s
 }
 
 fn heard(s: Song, loud: f64, bright: f64, beat: f64, tempo: f64) -> Song {
@@ -42,6 +49,53 @@ fn test_search_finds_as_one_types() {
     assert(x.search("", 5).is_empty() && x.search("  !? ", 5).is_empty() && x.search("zzzzqq", 5).is_empty(), "nothing asked or nothing there");
     assert(x.search("queen", 10).len() == 2 && x.search("queen", 1).len() == 1, "the artist before the title, and no more than asked for");
     assert(x.search("queen union", 5).is_empty(), "all words have to be there");
+}
+
+fn test_search_in_what_is_sung() {
+    // None of these words is in the name of any song.
+    let mut songs: Vec<Song> = Vec::new();
+    songs.push(song(1, "First Song", "A", "X", "pop", 2000));
+    songs.push(sung(2, "Second Song", "B", "X", "pop", 2000, "I let you push me past the breaking point, I stood for nothing"));
+    songs.push(sung(3, "Third Song", "C", "X", "pop", 2000, "Past the point of no return, push me, breaking point"));
+    songs.push(sung(4, "Fourth Song", "D", "X", "pop", 2000, "A song with Push in it, and a Breaking, but in no order"));
+    let x = Index::new(&songs);
+    // A line as sung, in order, is found, and the song that sings it as a line is before one with the same words apart.
+    assert(first(&x, "push me past the breaking point") == 2, "the line as sung is found, and as a line before the same words apart");
+    // The words one by one, all of them, wherever they are in the song.
+    assert(first(&x, "pushing breaking") == 0, "a word that is in no song is found nowhere");
+    assert(first(&x, "stood for nothing") == 2, "two words of one line");
+    // A word of a name is still found by name, and before any song that only sings it.
+    let mut named: Vec<Song> = Vec::new();
+    named.push(song(5, "Push", "E", "X", "pop", 2000));
+    named.push(sung(6, "Sixth Song", "F", "X", "pop", 2000, "push me again, push me away"));
+    let y = Index::new(&named);
+    assert(first(&y, "push") == 5, "the name before the words");
+    // One word that is in no name is found in the words.
+    assert(first(&x, "breaking") == 2, "one word that only the words have");
+}
+
+/// The line that is shown of a hit: as it is written, whole words only, and only a line with all of them.
+fn test_the_line_of_a_hit_is_as_written() {
+    let mut songs: Vec<Song> = Vec::new();
+    songs.push(sung(1, "Song", "A", "X", "pop", 2000, "I Let You Push me past the Breaking Point\nI stood for nothing, so I fell"));
+    let x = Index::new(&songs);
+    assert(x.line_of(1, "push me past") == "I Let You Push me past the Breaking Point", "as written, not folded");
+    // Whole words: "push" is not in "pushed".
+    assert(x.line_of(1, "pushed") == "", "a word that is only the start of another");
+    // All the words have to be on the one line: "push" and "fell" are on different lines.
+    assert(x.line_of(1, "push fell") == "", "words of different lines");
+    assert(x.line_of(1, "") == "" && x.line_of(99, "push") == "", "nothing asked or no such song");
+}
+
+/// A long text is cut short for the search, but never in the middle of a letter.
+fn test_a_long_text_is_cut_at_a_letter() {
+    // Each of these letters is three bytes.
+    let tamil = "அ".repeat(2000);
+    let cut = tunemind::text::kept(tamil, 4000);
+    assert(cut.len() == 3999 && cut.len() % 3 == 0, "4000 is in the middle of a letter, so one letter less is kept");
+    assert(tunemind::text::kept("short", 4000) == "short", "a short text is kept whole");
+    let ascii = "abcdefghij".repeat(500);
+    assert(tunemind::text::kept(ascii, 4000).len() == 4000, "ASCII is cut where it is told");
 }
 
 fn test_an_empty_library() {

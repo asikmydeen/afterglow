@@ -10,6 +10,15 @@ const UTF8: u32 = 0x08000100;
 /// Case (1), accents (128) and width (256).
 const FOLD: u64 = 385;
 
+/// The first `most` bytes of `s`, or a little less: never in the middle of a letter, so that Tamil and the like stay whole.
+fn kept(s: str, most: i64) -> String {
+    if s.len() <= most { return str_from(s); }
+    // A byte of a letter that is not its first is 10xxxxxx. The cut is moved back until the byte after it begins a letter.
+    let mut cut = most;
+    while cut > 0 && (s.byte(cut) & 0xc0) == 0x80 { cut -= 1; }
+    s.slice(0, cut)
+}
+
 /// Letters and digits stay, an apostrophe goes, and all else is a space: "AC/DC" is "ac dc", and "Don't" is "dont".
 fn fold(s: str) -> String {
     let mut plain = true;

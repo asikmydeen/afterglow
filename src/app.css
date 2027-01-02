@@ -61,6 +61,8 @@
 .song-copy { flex: 1; min-width: 0 }
 .song-name { font-size: 14px; font-weight: 650 }
 .song-artist { color: #bbadbf; font-size: 12px }
+/* The line of the words that a search found, in place of the artist. */
+.song-lyric { color: #9fb3c8; font-style: italic }
 .track-duration, .times, .level { font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: #c6b9c9 }
 .track-action { width: 27px; height: 27px; color: #d8c8d9; border-radius: 6px; justify-content: center; align-items: center }
 .track-action:hover { background: #514254; color: #fff }

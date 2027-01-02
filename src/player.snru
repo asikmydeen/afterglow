@@ -1,6 +1,7 @@
 use catalog::{Album, Artist, Playlist, Track};
 use client::Endpoint;
 use ribbon;
+use std::map::Map;
 use std::result::{Maybe, Result};
 use std::ui::{Inbox, Key, KeyCode, Ui};
 use std::vec::Vec;
@@ -22,6 +23,8 @@ struct Model {
     lyrics: lyrics::Words, online: bool, // the words of the current track, and whether the network may be asked for them
     outputs: Vec<audio::Output>, output: String, // the devices that sound can come out of, and the one chosen, or "" for the one of the system
     query: String, search_id: i64, searching: bool, results: Vec<Track>, search_error: String, show_queue: bool,
+    /// For each result found in the words of its song, the line that has what was asked for. Found in `update`, as the view only shows.
+    lines: Map<i64, String>,
     settings: Maybe<std::settings::Settings>, unsaved: bool, saving: bool, mind: smart::Mind,
     import_id: i64, // each import has its own, so a late answer about the last one changes nothing
     listening: String, // what the status bar says about the measuring of songs; empty when none runs
@@ -37,6 +40,10 @@ enum Msg {
     CycleRepeat, ShowQueue, Shuffle, Query(String), Indexed(Result<smart::Snapshot, String>), MakeMix, AskModel(i64), Thought(String), AnotherMix, SaveMix, OpenMix(String), Measured(i64, String, String),
     Lyrics(i64, Result<lyrics::Record, String>), LyricsScroll(std::ui::Scroll), LyricsBack, LyricsOther,
     Settle(i64), OnlineLyrics, Output(String), Outputs, SoundSettings,
+    /// One step of the pass that looks for the words of every song: how many are left, and how it went.
+    Words(String),
+    // Asks for the words of the next song that has none.
+    SeekWords,
     ChooseCover, PickedCover(i64, Maybe<String>), RenamePlaylist, DeletePlaylist, ConfirmDelete(i64),
     ImportReady(Result<ImportPage, String>), ClearNotice, BrowseArtist(String), Refresh, Rescanned(Result<client::Rescan, String>),
     PlayNext(Track), Enqueue(Track), Dequeue(i64), MoveInQueue(i64, i64), ClearQueue,
@@ -55,6 +62,7 @@ fn start(endpoint: &Endpoint, albums: Vec<Album>, playlists: Vec<Playlist>) -> M
         editor: str_from(""), name: str_from(""), add_track: 0, destination: 0,
         bands: [0; 12], ribbon: ribbon::resting(), repeat: Repeat::Off, lyrics: lyrics::nothing(), online: true, outputs: Vec::new(), output: str_new(),
         query: str_new(), search_id: 0, searching: false, results: Vec::new(), search_error: str_new(), show_queue: false,
+        lines: Map::new(),
         settings: Maybe::No, unsaved: false, saving: false, mind: smart::open(), import_id: 0, listening: str_new(),
     }
 }
@@ -168,6 +176,7 @@ fn reset_browse(m: &mut Model) {
     m.searching = false;
     m.search_error = str_new();
     m.results = Vec::new();
+    m.lines = Map::new();
     m.show_queue = false;
 }
 
@@ -363,6 +372,8 @@ fn handle(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
             deck::devices(m);
         }
         Msg::Outputs => { deck::devices(m); }
+        Msg::SeekWords => { smart::seek_words(m, inbox); }
+        Msg::Words(step) => { smart::worded(m, step, inbox); }
         Msg::SoundSettings => { desktop::sound_settings(); }
         Msg::CycleRepeat => {
             m.repeat = match m.repeat { Repeat::Off => Repeat::All, Repeat::All => Repeat::One, Repeat::One => Repeat::Off };
@@ -386,6 +397,7 @@ fn handle(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
             m.search_id += 1;
             m.query = query;
             m.results = Vec::new();
+            m.lines = Map::new();
             m.searching = false;
             m.mind.is_mix = false;
             m.mind.is_thinking = false;
@@ -848,7 +860,7 @@ fn track_browser(m: &Model, rows: &Vec<Track>) -> Ui<Msg> {
             }
             if !rows.is_empty() {
                 list(label = "Tracks", row_height = 55, class = "track-list") {
-                    for i in 0..rows.len() key rows[i].id { track_row(m, &rows[i], i, collection && m.library.kind == "playlist", queue) }
+                    for i in 0..rows.len() key rows[i].id { track_row(m, &rows[i], i, collection && m.library.kind == "playlist", queue, m.lines.try_get(rows[i].id).unwrap_or(str_new())) }
                 }
             } else {
                 column(class = "empty-library") {
@@ -908,8 +920,10 @@ fn transport(m: &Model, active: bool, available: bool, preview_duration: i64) ->
     }
 }
 
-fn track_row(m: &Model, t: &Track, i: i64, playlist: bool, queue: bool) -> Ui<Msg> {
+/// `line` is the line of the words that a search found, or empty when the hit is in a name or no search is on.
+fn track_row(m: &Model, t: &Track, i: i64, playlist: bool, queue: bool, line: String) -> Ui<Msg> {
     let selected = m.at >= 0 && m.queue[m.at].id == t.id;
+    let why = if line != "" { f"Lyrics: {line}" } else { t.artist };
     let is_album = m.library.kind == "album" && !queue && m.query == "";
     ui {
         row(class = if selected { "track selected-track" } else { "track" }) {
@@ -930,7 +944,7 @@ fn track_row(m: &Model, t: &Track, i: i64, playlist: bool, queue: bool) -> Ui<Ms
             button(label = format("{} {}", [str_from(if selected && (m.playing || m.pending) { "Pause" } else { "Play" }), t.title.clone()]), on_click = Msg::Choose(i), class = "song-button") {
                 row(class = "song-line") {
                     if selected && m.playing { icon("play", class = "track-number") } else { text(int_to_str(if is_album && t.number > 0 { t.number } else { i + 1 }), class = "track-number") }
-                    column(class = "song-copy") { text(t.title, class = "song-name", line_clamp = 1) text(t.artist, class = "song-artist", line_clamp = 1) }
+                    column(class = "song-copy") { text(t.title, class = "song-name", line_clamp = 1) text(why, class = if line != "" { "song-artist song-lyric" } else { "song-artist" }, line_clamp = 1) }
                 }
             }
             text(clock(t.duration), class = "track-duration")
@@ -980,6 +994,8 @@ fn listen(m: &mut Model, inbox: &Inbox<Msg>) {
     deck::connect(m, inbox);
     // AirPods and the like come and go on their own.
     inbox.every(2000, || -> Msg { Msg::Outputs });
+    // The words of the songs that have none are looked for in the background, a song at a time.
+    inbox.every(2000, || -> Msg { Msg::SeekWords });
     std::ui::app::on_open(inbox, |what: Vec<String>| -> Msg { Msg::Opened(what) });
 }
 

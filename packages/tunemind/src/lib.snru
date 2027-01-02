@@ -18,17 +18,21 @@ use std::map::Map;
 use std::result::Maybe;
 use std::vec::Vec;
 
-/// What is known of a song. Texts can be empty, and numbers 0. `sound` is what `sound::encode` gave, or empty.
-struct Song { id: i64, title: String, artist: String, album: String, genre: String, year: i64, added: i64, plays: i64, played: i64, sound: String }
+/// What is known of a song. Texts can be empty, and numbers 0. `sound` is what `sound::encode` gave, or empty. `lyrics` are the
+/// words as they are sung, without their times: only searched when the names of no song have what was asked for.
+struct Song { id: i64, title: String, artist: String, album: String, genre: String, year: i64, added: i64, plays: i64, played: i64, sound: String, lyrics: String }
 
 struct Hit { id: i64, score: i64 }
 
-/// A song's place in `words`, and what of it was found so far.
+/// A song's place in `text`, and what of it was found so far.
 const FIELDS: i64 = 4;
 const TITLE: i64 = 0;
 const ARTIST: i64 = 1;
 const ALBUM: i64 = 2;
 const GENRE: i64 = 3;
+/// What a word of the lyrics is worth beside a word of a name: less than the genre, which is chosen, not sung.
+const WORDS_WORTH: i64 = 25;
+const WORDS_LIMIT: i64 = 4000; // of characters of each song's words that are kept, so one long text does not slow all
 
 /// All texts are in one piece of memory, folded, each with a space before and after it. So one pass of `memmem` finds
 /// a word in the whole library, and the byte before it says whether it begins there.
@@ -36,6 +40,11 @@ struct Index {
     ids: Vec<i64>, places: Map<i64, i64>,
     text: Buffer<u8>, size: i64,
     starts: Buffer<i64>,                // of each field of each song, and the end
+    /// The words of each song that has them, folded, one after the other with `1` between them, and where each begins and ends.
+    /// Apart from `text`: a song's words are far longer than all its names, and are only looked at when no name has what was asked.
+    words: Buffer<u8>, word_starts: Buffer<i64>,
+    /// The same words as they are written, for what is shown of a hit.
+    sung: Vec<String>,
     artists: Vec<String>, genres: Vec<String>, albums: Vec<String>, // folded, for each song
     names: Vec<String>,                 // of the artists as they are written, the longest first
     kinds: Vec<String>,                 // the genres as they are written, those of the most songs first
@@ -85,6 +94,29 @@ impl Index {
         }
         buffer_set(starts, n * FIELDS, at + 1);
 
+        // The words go apart: each song a space, then its words and a `1` when it has them. So a song without them takes one byte.
+        let mut word_size = n;
+        for s in songs { if s.lyrics.len() > 0 { word_size += min(s.lyrics.len(), WORDS_LIMIT) + 2; } }
+        let mut words: Buffer<u8> = buffer_filled(word_size, 32);
+        let word_starts: Buffer<i64> = buffer_filled(n + 1, 0);
+        let mut word_at = 0;
+        for i in 0..n {
+            buffer_set(words, word_at, 32);
+            word_at += 1;
+            buffer_set(word_starts, i, word_at);
+            if songs[i].lyrics.len() > 0 {
+                let kept = text::fold(text::kept(songs[i].lyrics, WORDS_LIMIT));
+                put(&mut words, word_at, kept);
+                word_at += kept.len();
+                buffer_set(words, word_at, 1);
+                word_at += 1;
+            }
+        }
+        buffer_set(word_starts, n, word_at + 1);
+
+        let mut sung: Vec<String> = Vec::new();
+        for s in songs { sung.push(text::kept(s.lyrics, WORDS_LIMIT)); }
+
         let mut ids: Vec<i64> = Vec::new();
         let mut places: Map<i64, i64> = Map::new();
         let years: Buffer<i64> = buffer_filled(n, 0);
@@ -118,7 +150,7 @@ impl Index {
         for i in 0..vocabulary.len() { if vocabulary[i].len() <= 32 { by_length[vocabulary[i].len()].push(i); } }
         let kinds = kinds_of(songs);
         let kinds_folded = kinds.map(|k: &String| -> String { text::fold(k) });
-        Index { ids: ids, places: places, text: bytes, size: at, starts: starts, artists: artists, genres: genres, albums: albums,
+        Index { ids: ids, places: places, text: bytes, size: at, starts: starts, words: words, word_starts: word_starts, sung: sung, artists: artists, genres: genres, albums: albums,
             names: names_of(songs), kinds: kinds, kinds_folded: kinds_folded, years: years, added: added, plays: plays, played: played,
             has_sound: has_sound, energy: energy, tempo: tempo, tone: tone, vocabulary: vocabulary, by_length: by_length }
     }
@@ -144,12 +176,34 @@ impl Index {
 
     /// The songs with all these words in their title, artist, album or genre, the best first. Case and accents do not matter,
     /// a word can be the start of another, and one that is nowhere in the library is taken for the most similar ones.
+    /// What is in the name of no song is looked for in the words that are sung, which count for less than a name.
     fn search(&self, query: str, limit: i64) -> Vec<Hit> {
         let whole = text::fold(query);
         let words = text::words(whole);
         let n = self.ids.len();
         let mut found: Vec<Hit> = Vec::new();
         if words.is_empty() || n == 0 || limit <= 0 { return found; }
+        // The names first. The words that are sung are looked at only when a name has none of what was asked for.
+        if let Maybe::Yes(named) = self.searched_in_names(&words, limit) { return named; }
+        if let Maybe::Yes(sung) = self.searched_in_words(&words, limit) { return sung; }
+        // Each word sung anywhere in the song, and all of them, as with the names.
+        let mut hits: Buffer<i64> = buffer_filled(n, 0);
+        let mut sung_best: Buffer<i64> = buffer_filled(n, 0);
+        for w in 0..words.len() {
+            let mut one: Buffer<i64> = buffer_filled(n, 0);
+            self.mark_in_words(words[w], &mut one);
+            for i in 0..n { if buffer_get(one, i) > 0 { buffer_set(hits, i, buffer_get(hits, i) + 1); buffer_set(sung_best, i, buffer_get(sung_best, i) + buffer_get(one, i)); } }
+        }
+        let mut found_sung: Vec<Hit> = Vec::new();
+        for i in 0..n {
+            if buffer_get(hits, i) == words.len() { keep(&mut found_sung, Hit { id: self.ids[i], score: buffer_get(sung_best, i) * 16 + min(buffer_get(self.plays, i), 15) }, limit); }
+        }
+        found_sung
+    }
+
+    /// What the names have, as before the words were searched, or `Maybe::No` when they have none of it.
+    fn searched_in_names(&self, words: &Vec<String>, limit: i64) -> Maybe<Vec<Hit>> {
+        let n = self.ids.len();
         let mut total: Buffer<i64> = buffer_filled(n, 0);
         // The longest word is in the fewest songs, and then only these are looked at: "the" is in half of a library.
         let mut order = words.slice(0, words.len());
@@ -159,8 +213,8 @@ impl Index {
             let mut best: Buffer<i64> = buffer_filled(n, 0);
             let is_few = w > 0 && left.len() < n / 4;
             if !self.mark_in(order[w], &mut best, 0, is_few, &left) {
-                // For a word that is only not in these songs there is no guess.
-                if is_few && self.is_there(order[w]) { return found; }
+                // For a word that is only not in these songs there is no guess, and the words that are sung are not asked.
+                if is_few && self.is_there(order[w]) { return Maybe::Yes(Vec::new()); }
                 for similar in self.similar(order[w]) { self.mark_in(similar.0, &mut best, similar.1, is_few, &left); }
             }
             let mut next: Vec<i64> = Vec::new();
@@ -171,15 +225,70 @@ impl Index {
                 if score > 0 { next.push(i); buffer_set(total, i, buffer_get(total, i) + score); }
             }
             left = next;
-            if left.is_empty() { return found; }
+            if left.is_empty() { return Maybe::No; }
         }
         // The words in this order, as in a title, are better than the same ones here and there.
         if words.len() > 1 { let mut best: Buffer<i64> = buffer_filled(n, 0); self.mark_in(words.join(" "), &mut best, 0, left.len() < n / 4, &left); add(&mut total, &best, n); }
+        let mut found: Vec<Hit> = Vec::new();
         for i in left {
             let score = buffer_get(total, i) * 16 + min(buffer_get(self.plays, i), 15);
             keep(&mut found, Hit { id: self.ids[i], score: score }, limit);
         }
-        found
+        if found.is_empty() { Maybe::No } else { Maybe::Yes(found) }
+    }
+
+    /// The whole phrase as sung: all the words in order in the words of one song, which is what a line of a song is.
+    /// `Maybe::No` when no song sings them all in this order, and then the words are looked for in the names, one by one.
+    fn searched_in_words(&self, words: &Vec<String>, limit: i64) -> Maybe<Vec<Hit>> {
+        let phrase = words.join(" ");
+        if words.len() < 2 || phrase.len() < 8 { return Maybe::No; }
+        let n = self.ids.len();
+        let bytes = phrase.bytes();
+        let base = buffer_ptr(self.words);
+        let mut found: Vec<Hit> = Vec::new();
+        for i in 0..n {
+            let from = buffer_get(self.word_starts, i);
+            let to = buffer_get(self.word_starts, i + 1) - 2;
+            if to - from < phrase.len() { continue; }
+            let place = tunemind_find(base, from, to, buffer_ptr(bytes.buf), phrase.len());
+            if place >= 0 { keep(&mut found, Hit { id: self.ids[i], score: WORDS_WORTH * 4 + min(buffer_get(self.plays, i), 15) }, limit); }
+        }
+        if found.is_empty() { Maybe::No } else { Maybe::Yes(found) }
+    }
+
+    /// The songs that sing `part`, a word of the library that is in no name, each noted with what it is worth.
+    fn mark_in_words(&self, part: str, best: &mut Buffer<i64>) -> bool {
+        let n = self.ids.len();
+        let bytes = part.bytes();
+        let base = buffer_ptr(self.words);
+        let mut any = false;
+        for i in 0..n {
+            let from = buffer_get(self.word_starts, i);
+            let to = buffer_get(self.word_starts, i + 1) - 2;
+            if to - from < part.len() { continue; }
+            if tunemind_find(base, from, to, buffer_ptr(bytes.buf), part.len()) >= 0 {
+                let score = WORDS_WORTH + (if part.len() > 4 { 10 } else { 0 });
+                if score > buffer_get(best, i) { buffer_set(best, i, score); }
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// The first line of the words of the song `id` that has all the words of `query`, as it is written, or empty.
+    /// Only lines that have all the words, in any order, so that what is shown is a line that was really matched.
+    fn line_of(&self, id: i64, query: str) -> String {
+        let i = self.place(id);
+        if i < 0 { return str_new(); }
+        let words = text::words(text::fold(query));
+        if words.is_empty() { return str_new(); }
+        for line in self.sung[i].split("\n") {
+            let folded = text::fold(line);
+            let mut has = 0;
+            for w in &words { if text::has(&folded, w) { has += 1; } }
+            if has == words.len() { return line.trim(); }
+        }
+        str_new()
     }
 
     fn is_there(&self, part: str) -> bool {

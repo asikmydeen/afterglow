@@ -87,6 +87,17 @@ fn rescan(e: &Endpoint) -> Result<Rescan, String> {
 /// Genre, year and history of every track, in the order of their IDs.
 fn details(e: &Endpoint) -> Result<Vec<Detail>, String> { wire::details(call(e, "GET", "/details", "")?) }
 
+/// One step of the pass for the words of every song. The service may take a while to answer for one song, so this waits
+/// longer than most. One line: the status, the track, and how many are left. "err" when the service itself did not answer.
+fn next_words(e: &Endpoint, after: i64) -> String {
+    let url = format("{}{}", [e.url.clone(), str_from(format("/words/next?after={}", [int_to_str(after)]))]);
+    let ask = std::http::request("GET", url).with_header("Authorization", format("Bearer {}", [e.token.clone()])).timeout(60_000).follow(0);
+    match ask.send() {
+        Result::Ok(reply) => match response_text(&reply) { Result::Ok(text) => text, Result::Err(_) => str_from("err\t0\t0") },
+        Result::Err(_) => str_from("err\t0\t0"),
+    }
+}
+
 fn lyrics_record(body: str) -> Result<lyrics::Record, String> {
     let fields = body.split("\t");
     if fields.len() != 5 { return Result::Err(str_from("Invalid lyrics record")); }

@@ -342,6 +342,42 @@ fn fetch(title: str, artist: str, album: str, seconds: i64, skip: i64) -> Result
     if reached { Result::Ok(Maybe::No) } else { Result::Err(str_from("LRCLIB cannot be reached")) }
 }
 
+/// What one step of the background pass made of a track.
+struct Asked { status: i64, found: Maybe<(String, String)> }
+
+/// Asks LRCLIB for the words of a recording, as `fetch` does, and says with what status the service answered when it was
+/// not well: so a pass over the whole library can stop when it is asked to, instead of going on at once.
+fn ask(title: str, artist: str, album: str, seconds: i64) -> Asked {
+    let named = artist != "" && artist != "Various Artists" && artist != "Local files";
+    let collected = album != "" && album != "Local files";
+    let by_album = if collected { format("&album_name={}", [std::http::encode(album.clone())]) } else { str_new() };
+    let whole = format("track_name={}", [std::http::encode(title.clone())]);
+    let alone = format("track_name={}", [std::http::encode(bare(title))]);
+    let mut asks: Vec<String> = Vec::new();
+    if named {
+        asks.push(format("{}&artist_name={}{}", [whole.clone(), std::http::encode(artist.clone()), by_album.clone()]));
+        if bare(title) != title || first(artist) != artist { asks.push(format("{}&artist_name={}", [alone.clone(), std::http::encode(first(artist))])); }
+    } else if collected {
+        asks.push(format("{}{}", [whole.clone(), by_album.clone()]));
+        if bare(title) != title { asks.push(format("{}{}", [alone.clone(), by_album.clone()])); }
+    }
+    asks.push(alone);
+    let mut reached = false;
+    for query in asks {
+        let call = std::http::request("GET", format("https://lrclib.net/api/search?{}", [query]))
+            .with_header("User-Agent", "Afterglow/0.1 (macOS music player)").timeout(15000).max_body(8_000_000);
+        if let Result::Ok(reply) = call.send() {
+            // The service asks to be left alone for a while: that is for the one who called, not for the next form of the question.
+            if reply.status() == 429 { return Asked { status: 429, found: Maybe::No }; }
+            if !reply.is_ok() { continue; }
+            reached = true;
+            if let Maybe::Yes(words) = pick(reply.body(), seconds, 0) { return Asked { status: 200, found: Maybe::Yes(words) }; }
+        }
+    }
+    // 0 is that it could not be reached at all, 200 that it had nothing.
+    Asked { status: if reached { 200 } else { 0 }, found: Maybe::No }
+}
+
 /// Asks the service for the words of the current track, unless they are shown already.
 fn load(m: &mut Model, inbox: &Inbox<Msg>) {
     if m.at < 0 || m.queue[m.at].id <= 0 { m.lyrics = nothing(); return; }

@@ -36,12 +36,15 @@ struct Mind {
     is_apart: bool, // another process measures
     damaged: Map<i64, bool>, // tracks that no decoder should touch
     tried: Map<String, bool>, // each file once in a run, whatever became of it
+    is_words_busy: bool, // a step has been asked for and has not answered
+    after: i64, unworded: i64, worded: i64, paused_until: i64, // the pass for the words of every song: where it is, how many are left, how many it found, and when it may ask again
 }
 
 fn open() -> Mind {
     let none: Vec<Song> = Vec::new();
     Mind { index: Index::new(&none), tracks: Vec::new(), is_ready: false, is_loading: false, again: false, model: tunemind::ai::open(""), is_thinking: false,
-        plan: tunemind::request::nothing(), is_mix: false, seed: clock_ms() / DAY, cards: Vec::new(), silent: Vec::new(), running: 0, measured: 0, total: 0, fresh: 0, tried: Map::new(), started: 0, is_apart: false, damaged: Map::new() }
+        plan: tunemind::request::nothing(), is_mix: false, seed: clock_ms() / DAY, cards: Vec::new(), silent: Vec::new(), running: 0,
+        after: 0, unworded: 0, worded: 0, paused_until: 0, is_words_busy: false, measured: 0, total: 0, fresh: 0, tried: Map::new(), started: 0, is_apart: false, damaged: Map::new() }
 }
 
 /// Reads the library again, after each change of it.
@@ -63,11 +66,11 @@ fn read(e: &Endpoint) -> Result<Snapshot, String> {
     let mut damaged: Map<i64, bool> = Map::new();
     for t in &tracks {
         let known = details.try_get(t.id);
-        let d = match known { Maybe::Yes(x) => x, Maybe::No => Detail { id: t.id, genre: str_new(), year: 0, added: 0, plays: 0, played: 0, features: str_new() } };
+        let d = match known { Maybe::Yes(x) => x, Maybe::No => Detail { id: t.id, genre: str_new(), year: 0, added: 0, plays: 0, played: 0, features: str_new(), lyrics: str_new() } };
         if !tunemind::sound::is_current(d.features) { silent.push(t.clone()); }
         if d.features == tunemind::sound::damaged() { damaged.insert(t.id, true); }
         songs.push(Song { id: t.id, title: t.title.clone(), artist: t.artist.clone(), album: titles.try_get(t.album).unwrap_or(str_new()), genre: d.genre, year: d.year,
-            added: d.added, plays: d.plays, played: d.played, sound: d.features });
+            added: d.added, plays: d.plays, played: d.played, sound: d.features, lyrics: d.lyrics });
     }
     Result::Ok(Snapshot { index: Index::new(&songs), tracks: tracks, silent: silent, damaged: damaged })
 }
@@ -122,6 +125,12 @@ fn find(m: &mut Model, inbox: &Inbox<Msg>) {
     m.searching = false;
     let ids = m.mind.index.search(m.query, FOUND).map(|h: &tunemind::Hit| -> i64 { h.id });
     m.results = tracks_of(m, &ids);
+    // What was found in the words of a song is shown with the line that has it. The view only shows, so it is found here.
+    m.lines = Map::new();
+    for id in ids {
+        let line = m.mind.index.line_of(id, m.query);
+        if line != "" { m.lines.insert(id, line); }
+    }
     m.mind.plan = tunemind::request::understand(m.query, &m.mind.index);
     if m.results.is_empty() && (!m.mind.plan.is_empty() || m.query.trim().contains(" ")) { make(m, 600, inbox); }
 }
@@ -144,6 +153,7 @@ fn make(m: &mut Model, wait: i64, inbox: &Inbox<Msg>) {
     if fits.is_empty() && !m.results.is_empty() { return; }
     m.mind.is_mix = true;
     m.results = fits;
+    m.lines = Map::new();
 }
 
 fn ask(m: &mut Model, id: i64) {
@@ -208,6 +218,8 @@ fn again(m: &mut Model) {
     m.mind.seed += 1;
     let plan = plan_in_view(m);
     let tracks = picked(m, &plan);
+    // A mix has no line that was found: what was asked for was a mood, not words.
+    m.lines = Map::new();
     if m.query != "" { m.results = tracks; return; }
     let name = m.library.artist.clone();
     let i = card_of(m, name);
@@ -231,6 +243,36 @@ fn listen(m: &mut Model, inbox: &Inbox<Msg>) {
             async { Msg::Measured(id, path, task.await) }
         });
     }
+}
+
+/// Asks for the words of the next song that has none, unless the one who listens has said not to go online, the pass is
+/// waiting because the service asked to be left alone, or the last step has not answered yet.
+fn seek_words(m: &mut Model, inbox: &Inbox<Msg>) {
+    if !m.online || !m.mind.is_ready || m.mind.is_words_busy || clock_ms() < m.mind.paused_until { return; }
+    m.mind.is_words_busy = true;
+    let endpoint = m.endpoint.clone();
+    let after = m.mind.after;
+    inbox.send_later(async { Msg::Words(client::next_words(&endpoint, after)) });
+}
+
+/// One step has answered. The pass goes on from where it stopped, waits a while when the service asks to be left alone,
+/// and the library is read again now and then, so that what was found can be found.
+fn worded(m: &mut Model, step: String, inbox: &Inbox<Msg>) {
+    m.mind.is_words_busy = false;
+    let parts = step.trim().split("\t");
+    if parts.len() != 3 { return; }
+    m.mind.unworded = parts[2].to_int();
+    // The whole library has been asked. Begin again at the first track, for what was imported since, after a minute.
+    if parts[0] == "done" { m.mind.after = 0; m.mind.paused_until = clock_ms() + 60000; return; }
+    // The service of this app did not answer, or LRCLIB could not be reached: wait a minute before trying again.
+    if parts[0] == "err" || parts[0] == "0" { m.mind.paused_until = clock_ms() + 60000; return; }
+    // 429: the service asks to be left alone. Wait a quarter of an hour, and ask for the same song then.
+    if parts[0] == "429" { m.mind.paused_until = clock_ms() + 900000; return; }
+    let id = parts[1].to_int();
+    if id > m.mind.after { m.mind.after = id; }
+    if parts[0] == "found" { m.mind.worded += 1; }
+    // What was found is worth a new read of the library every so often, so the search knows it.
+    if m.mind.worded >= 25 { m.mind.worded = 0; load(m, inbox); }
 }
 
 /// SQLite can give the number of a removed track to another one.
@@ -277,7 +319,8 @@ fn heard(m: &mut Model, id: i64, path: String, features: String, inbox: &Inbox<M
     listen(m, inbox);
 }
 
-/// A window with this library, of which each line is title, artist, genre, year, loudness and tempo.
+/// A window with this library, of which each line is title, artist, genre, year, loudness and tempo, and then the words, if any,
+/// in which `\n` is a line break.
 fn sample(lines: str) -> std::ui::test::Window<Model, Msg> {
     let mut m = player::fixture(0);
     let mut songs: Vec<Song> = Vec::new();
@@ -286,8 +329,9 @@ fn sample(lines: str) -> std::ui::test::Window<Model, Msg> {
         let f = line.split("|");
         let id = tracks.len() + 1;
         let s = tunemind::sound::Sound { loudness: f[4].to_float(), brightness: 1000.0, beat: 0.5, tempo: f[5].to_float(), bass: 0.1 };
+        let words = if f.len() > 6 { f[6].replace("\\n", "\n") } else { str_new() };
         tracks.push(Track { id: id, album: 7, number: 0, disc: 0, title: f[0].clone(), artist: f[1].clone(), path: str_from("/nowhere.wav"), duration: 60000, art: 0, cover: str_new(), people: Vec::new() });
-        songs.push(Song { id: id, title: f[0].clone(), artist: f[1].clone(), album: str_from("Album"), genre: f[2].clone(), year: f[3].to_int(), added: id, plays: 0, played: 0, sound: tunemind::sound::encode(&s) });
+        songs.push(Song { id: id, title: f[0].clone(), artist: f[1].clone(), album: str_from("Album"), genre: f[2].clone(), year: f[3].to_int(), added: id, plays: 0, played: 0, sound: tunemind::sound::encode(&s), lyrics: words });
     }
     m.library.tracks = queue::copy(&tracks);
     let inbox = Inbox::new<Msg>();
@@ -347,6 +391,22 @@ fn test_search_and_mixes_in_the_window() {
     open_card(&mut w.model, name);
     w.refresh();
     assert(w.has_text("The 90s") && w.model.library.tracks.len() == 6, "its name stays when other cards move, and a removed song is out");
+}
+
+/// What is sung can be found, though no name has it, and the line that was found is shown in its place.
+fn test_a_line_that_is_sung_is_found() {
+    let library = f"{LIBRARY}\nTakedown|Huntrix|Pop|2025|-6|120|Takedown, takedown\\nHuntrix girls to the world\\nDown, down, down";
+    let mut w = sample(library);
+    // In the name of no song.
+    w.type_into("Search library", "girls to the world");
+    assert(w.model.results.len() == 1 && w.model.results[0].title == "Takedown", "found in the words");
+    assert(w.has_text("Lyrics: Huntrix girls to the world"), "and the line is shown");
+    // The name still comes first.
+    w.type_into("Search library", "takedown");
+    assert(w.model.results.len() == 1 && w.model.results[0].title == "Takedown" && !w.has_text("Lyrics:"), "a hit in a name shows the artist, as before");
+    // A word that is nowhere, in any name or any words.
+    w.type_into("Search library", "xylophone");
+    assert(w.model.results.is_empty() && w.has_text("No matching tracks"), "nothing there");
 }
 
 fn test_the_answer_of_the_model() {

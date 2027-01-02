@@ -1261,13 +1261,16 @@ fn remove_from_playlist(db: Ptr, playlist: i64, track: i64) -> Result<(), String
     Result::Ok(())
 }
 
-/// One for each track, in the order of their IDs.
+/// The most characters of a song's words that are kept for the search, so one long text does not slow all.
+const WORDS_LIMIT: i64 = 4000;
+
+/// One for each track, in the order of their IDs. The words are what is sung, which are searched when no name has them.
 fn details(db: Ptr) -> Result<Vec<Detail>, String> {
-    let q = prepare(db, "SELECT id,genre,year,added,plays,played,features FROM tracks ORDER BY id")?;
+    let q = prepare(db, "SELECT t.id,t.genre,t.year,t.added,t.plays,t.played,t.features,coalesce(substr(l.plain,1,4000),'') FROM tracks t LEFT JOIN lyrics l ON l.track=t.id ORDER BY t.id")?;
     let mut items: Vec<Detail> = Vec::new();
     while next_row(db, &q)? {
         items.push(Detail { id: sqlite3_column_int64(&q, 0), genre: column_text(db, &q, 1)?, year: sqlite3_column_int64(&q, 2), added: sqlite3_column_int64(&q, 3),
-            plays: sqlite3_column_int64(&q, 4), played: sqlite3_column_int64(&q, 5), features: column_text(db, &q, 6)? });
+            plays: sqlite3_column_int64(&q, 4), played: sqlite3_column_int64(&q, 5), features: column_text(db, &q, 6)?, lyrics: column_text(db, &q, 7)? });
     }
     Result::Ok(items)
 }
@@ -1321,7 +1324,35 @@ fn lyrics(db: Ptr, track: i64) -> Result<Maybe<Lyrics>, String> {
                               tried: sqlite3_column_int64(&q, 3), skip: sqlite3_column_int64(&q, 4) }))
 }
 
-/// Keeps what was found, or that there was nothing to be found for now.
+/// The tracks that have no words and were not asked for in a week, `after` their ID and in that order, at most `count`.
+/// So one pass can go through the whole library a song at a time, and begin again where it stopped.
+fn unworded(db: Ptr, after: i64, count: i64, week: i64) -> Result<Vec<Track>, String> {
+    let q = prepare(db, track_query("tracks t", "LEFT JOIN lyrics l ON l.track=t.id WHERE t.id > ? AND coalesce(l.synced,'')='' AND coalesce(l.plain,'')='' AND coalesce(l.tried,0) < ? ORDER BY t.id LIMIT ?"))?;
+    bind_int(db, &q, 1, after)?;
+    bind_int(db, &q, 2, clock_ms() - week)?;
+    bind_int(db, &q, 3, count)?;
+    let mut items: Vec<Track> = Vec::new();
+    while next_row(db, &q)? { items.push(track_row(db, &q)?); }
+    Result::Ok(items)
+}
+
+/// How many tracks have no words and are not waiting a week to be asked again. `week` is how long a miss is remembered.
+fn unworded_count(db: Ptr, week: i64) -> Result<i64, String> {
+    let q = prepare(db, "SELECT count(*) FROM tracks t LEFT JOIN lyrics l ON l.track=t.id WHERE coalesce(l.synced,'')='' AND coalesce(l.plain,'')='' AND coalesce(l.tried,0) < ?")?;
+    bind_int(db, &q, 1, clock_ms() - week)?;
+    let mut n = 0;
+    while next_row(db, &q)? { n = sqlite3_column_int64(&q, 0); }
+    Result::Ok(n)
+}
+
+/// Notes that the service had nothing for a track, for now. What words it may have stay.
+fn mark_words_tried(db: Ptr, track: i64) -> Result<(), String> {
+    let q = prepare(db, "INSERT INTO lyrics(track,synced,plain,source,tried,skip) VALUES(?,'','','',?,0) ON CONFLICT(track) DO UPDATE SET tried=excluded.tried")?;
+    bind_int(db, &q, 1, track)?;
+    bind_int(db, &q, 2, clock_ms())?;
+    finish(db, &q)
+}
+
 fn save_lyrics(db: Ptr, track: i64, found: &Lyrics) -> Result<(), String> {
     let q = prepare(db, "INSERT OR REPLACE INTO lyrics(track,synced,plain,source,tried,skip) VALUES(?,?,?,?,?,?)")?;
     bind_int(db, &q, 1, track)?;
@@ -1394,6 +1425,40 @@ fn test_music_library_and_playlist_order() {
     remove_from_playlist(db, p, two).unwrap();
     let left = tracks(db, "playlist", p).unwrap();
     assert(left.len() == 1 && left[0].id == one && tracks(db, "album", album).unwrap().len() == 2, "removal affects only playlist membership");
+    close(db);
+}
+
+/// The pass over the library for words: what is found is kept, a miss is remembered for a week without touching what is there,
+/// and both are left out until the week is over.
+fn test_words_are_found_in_the_background_a_song_at_a_time() {
+    let db = open(":memory:").unwrap();
+    begin(db).unwrap();
+    let album = add_album(db, "Film", "Composer", 0).unwrap();
+    let one = add_track(db, album, "One", "Composer", "audio/1.wav", 1000).unwrap();
+    let two = add_track(db, album, "Two", "Composer", "audio/2.wav", 1000).unwrap();
+    let three = add_track(db, album, "Three", "Composer", "audio/3.wav", 1000).unwrap();
+    commit(db).unwrap();
+
+    let week = 7 * 86400000;
+    let first = unworded(db, 0, 1, week).unwrap();
+    assert(first.len() == 1 && first[0].id == one && unworded_count(db, week).unwrap() == 3, "the first track without words, and three to do");
+    // What is found is kept, and the track is no longer one to ask for.
+    save_lyrics(db, one, &Lyrics { synced: str_from("[00:01.00] Sung"), plain: str_from("Sung"), source: str_from("lrclib"), tried: 0, skip: 0 }).unwrap();
+    // A miss is remembered, and what a track has stays: a second miss for the first track does not take its words.
+    mark_words_tried(db, two).unwrap();
+    mark_words_tried(db, one).unwrap();
+    let kept = lyrics(db, one).unwrap();
+    assert(kept.is_yes() && kept.unwrap().plain == "Sung", "a miss does not take the words a track has");
+    let next = unworded(db, one, 5, week).unwrap();
+    assert(next.len() == 1 && next[0].id == three && unworded_count(db, week).unwrap() == 1, "the one with words and the one just asked for are left out");
+    // A miss older than a week is asked for again: the miss is aged by eight days.
+    let q = prepare(db, "UPDATE lyrics SET tried=? WHERE track=?").unwrap();
+    bind_int(db, &q, 1, clock_ms() - 8 * 86400000).unwrap();
+    bind_int(db, &q, 2, two).unwrap();
+    finish(db, &q).unwrap();
+    // The third is still to do, so it is there too: the second is asked for again, and before it, by its ID.
+    let old = unworded(db, one, 5, week).unwrap();
+    assert(old.len() == 2 && old[0].id == two && old[1].id == three, "after a week the track is asked for again");
     close(db);
 }
 

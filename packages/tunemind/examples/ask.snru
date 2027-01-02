@@ -8,7 +8,7 @@ use tunemind::{Index, Song};
 fn main() {
     let mut songs: Vec<Song> = Vec::new();
     for g in "Rock,Pop,Jazz,Ambient,Hip Hop,Metal,Classical,Electronic,Soul,Indie Folk,Holiday".split(",") {
-        songs.push(Song { id: songs.len() + 1, title: str_from("Song"), artist: format("{} band", [g.clone()]), album: str_new(), genre: g.clone(), year: 1995, added: 0, plays: 0, played: 0, sound: str_new() });
+        songs.push(Song { id: songs.len() + 1, title: str_from("Song"), artist: format("{} band", [g.clone()]), album: str_new(), genre: g.clone(), year: 1995, added: 0, plays: 0, played: 0, sound: str_new(), lyrics: str_new() });
     }
     let index = Index::new(&songs);
     let model = tunemind::ai::open(arg(1));
