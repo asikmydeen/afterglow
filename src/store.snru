@@ -1345,6 +1345,14 @@ fn unworded_count(db: Ptr, week: i64) -> Result<i64, String> {
     Result::Ok(n)
 }
 
+/// How many tracks have words, timed or plain: what the pass for the words of every song has found so far.
+fn worded_count(db: Ptr) -> Result<i64, String> {
+    let q = prepare(db, "SELECT count(*) FROM tracks t JOIN lyrics l ON l.track=t.id WHERE coalesce(l.synced,'')<>'' OR coalesce(l.plain,'')<>''")?;
+    let mut n = 0;
+    while next_row(db, &q)? { n = sqlite3_column_int64(&q, 0); }
+    Result::Ok(n)
+}
+
 /// Notes that the service had nothing for a track, for now. What words it may have stay.
 fn mark_words_tried(db: Ptr, track: i64) -> Result<(), String> {
     let q = prepare(db, "INSERT INTO lyrics(track,synced,plain,source,tried,skip) VALUES(?,'','','',?,0) ON CONFLICT(track) DO UPDATE SET tried=excluded.tried")?;

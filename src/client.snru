@@ -93,8 +93,8 @@ fn next_words(e: &Endpoint, after: i64) -> String {
     let url = format("{}{}", [e.url.clone(), str_from(format("/words/next?after={}", [int_to_str(after)]))]);
     let ask = std::http::request("GET", url).with_header("Authorization", format("Bearer {}", [e.token.clone()])).timeout(60_000).follow(0);
     match ask.send() {
-        Result::Ok(reply) => match response_text(&reply) { Result::Ok(text) => text, Result::Err(_) => str_from("err\t0\t0") },
-        Result::Err(_) => str_from("err\t0\t0"),
+        Result::Ok(reply) => match response_text(&reply) { Result::Ok(text) => text, Result::Err(_) => str_from("err\t0\t0\t0") },
+        Result::Err(_) => str_from("err\t0\t0\t0"),
     }
 }
 

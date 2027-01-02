@@ -282,9 +282,28 @@ fn importing(p: &client::ImportProgress) -> String {
     parts.join(" · ")
 }
 
+/// What the window says while the words of the songs are found. One song is asked every two seconds, so the time left
+/// follows from how many are left; the elapsed time only says how it has gone so far.
+fn words_text(m: &Model) -> String {
+    let asked = m.mind.words_asked;
+    if asked == 0 || m.mind.unworded == 0 || m.mind.words_started == 0 { return str_new(); }
+    let mut parts: Vec<String> = Vec::new();
+    parts.push(format("Finding lyrics: {} songs with words, {} left to ask", [int_to_str(m.mind.worded), int_to_str(m.mind.unworded)]));
+    let elapsed = clock_ms() - m.mind.words_started;
+    if elapsed >= 2000 {
+        // One song is asked every two seconds. The time so far says how long a song takes with the misses and the waits.
+        let per_ask = if asked > 0 { elapsed / asked } else { 0 };
+        if per_ask > 0 { parts.push(format("{} left", [remaining(m.mind.unworded * per_ask / 1000)])); }
+    }
+    parts.join(" · ")
+}
+
 /// What the window says while songs are measured for the mixes. The clock is read here, in `update`, as the view only shows.
 fn listen_line(m: &mut Model) {
-    m.listening = if m.mind.running > 0 { listening_text(m) } else { str_new() };
+    let mut lines: Vec<String> = Vec::new();
+    if m.mind.running > 0 { lines.push(listening_text(m)); }
+    let w = words_text(m); if w != "" { lines.push(w); }
+    m.listening = lines.join("\n");
 }
 
 fn listening_text(m: &Model) -> String {
@@ -381,7 +400,7 @@ fn handle(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
         }
         Msg::Outputs => { deck::devices(m); }
         Msg::SeekWords => { smart::seek_words(m, inbox); }
-        Msg::Words(step) => { smart::worded(m, step, inbox); }
+        Msg::Words(step) => { smart::worded(m, step, inbox); listen_line(m); }
         Msg::SoundSettings => { desktop::sound_settings(); }
         Msg::CycleRepeat => {
             m.repeat = match m.repeat { Repeat::Off => Repeat::All, Repeat::All => Repeat::One, Repeat::One => Repeat::Off };
@@ -1194,6 +1213,21 @@ fn test_import_and_listening_progress() {
     w.model.mind.running = 0;
     listen_line(&mut w.model);
     assert(w.model.listening == "", "and gone when the last song is measured");
+}
+
+fn test_the_progress_of_finding_lyrics() {
+    let mut m = fixture(0);
+    m.mind.words_asked = 3496; m.mind.worded = 1750; m.mind.unworded = 22954; m.mind.words_started = clock_ms() - 6992000;
+    assert(words_text(&m) == "Finding lyrics: 1750 songs with words, 22954 left to ask · 12 h 45 min left", "how many have words, how many are left, and how long at the pace so far");
+    m.mind.words_started = clock_ms() - 500;
+    assert(words_text(&m) == "Finding lyrics: 1750 songs with words, 22954 left to ask", "no time from under two seconds");
+    m.mind.unworded = 0;
+    assert(words_text(&m) == "", "nothing when the whole library has been asked");
+    let mut w = window(fixture(0));
+    w.model.mind.words_asked = 3; w.model.mind.worded = 1; w.model.mind.unworded = 20; w.model.mind.words_started = clock_ms() - 6000;
+    listen_line(&mut w.model);
+    w.refresh();
+    assert(w.has_text("Finding lyrics: 1 songs with words, 20 left to ask · 40 s left"), "the line is in the window, on any tab");
 }
 
 fn test_picker_and_volume() {

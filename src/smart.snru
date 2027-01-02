@@ -41,6 +41,7 @@ struct Mind {
     is_asking: bool, // a service has been asked for this search and has not answered. Apart from `is_thinking`, which is
                      // the model of this Mac: its answer comes first, and must not end the wait for the service's.
     after: i64, unworded: i64, worded: i64, paused_until: i64, // the pass for the words of every song: where it is, how many are left, how many it found, and when it may ask again
+    words_started: i64, words_asked: i64, since_load: i64, // when this round of asking began, how many songs were asked, and finds since the library was read again
 }
 
 fn open() -> Mind {
@@ -48,7 +49,7 @@ fn open() -> Mind {
     Mind { index: Index::new(&none), tracks: Vec::new(), is_ready: false, is_loading: false, again: false, model: tunemind::ai::open(""), is_thinking: false,
         plan: tunemind::request::nothing(), is_mix: false, seed: clock_ms() / DAY, cards: Vec::new(), silent: Vec::new(), running: 0,
         offered: Vec::new(), is_asking: false,
-        after: 0, unworded: 0, worded: 0, paused_until: 0, is_words_busy: false, measured: 0, total: 0, fresh: 0, tried: Map::new(), started: 0, is_apart: false, damaged: Map::new() }
+        after: 0, unworded: 0, worded: 0, paused_until: 0, words_started: 0, words_asked: 0, since_load: 0, is_words_busy: false, measured: 0, total: 0, fresh: 0, tried: Map::new(), started: 0, is_apart: false, damaged: Map::new() }
 }
 
 /// Reads the library again, after each change of it.
@@ -348,8 +349,11 @@ fn seek_words(m: &mut Model, inbox: &Inbox<Msg>) {
 fn worded(m: &mut Model, step: String, inbox: &Inbox<Msg>) {
     m.mind.is_words_busy = false;
     let parts = step.trim().split("\t");
-    if parts.len() != 3 { return; }
+    if parts.len() != 4 { return; }
+    // How many songs have words and how many are left to ask are counted in the library, so they are true across launches.
     m.mind.unworded = parts[2].to_int();
+    m.mind.worded = parts[3].to_int();
+    if m.mind.words_started == 0 { m.mind.words_started = clock_ms(); }
     // The whole library has been asked. Begin again at the first track, for what was imported since, after a minute.
     if parts[0] == "done" { m.mind.after = 0; m.mind.paused_until = clock_ms() + 60000; return; }
     // The service of this app did not answer, or LRCLIB could not be reached: wait a minute before trying again.
@@ -358,9 +362,10 @@ fn worded(m: &mut Model, step: String, inbox: &Inbox<Msg>) {
     if parts[0] == "429" { m.mind.paused_until = clock_ms() + 900000; return; }
     let id = parts[1].to_int();
     if id > m.mind.after { m.mind.after = id; }
-    if parts[0] == "found" { m.mind.worded += 1; }
+    m.mind.words_asked += 1;
+    if parts[0] == "found" { m.mind.since_load += 1; }
     // What was found is worth a new read of the library every so often, so the search knows it.
-    if m.mind.worded >= 25 { m.mind.worded = 0; load(m, inbox); }
+    if m.mind.since_load >= 25 { m.mind.since_load = 0; load(m, inbox); }
 }
 
 /// SQLite can give the number of a removed track to another one.
