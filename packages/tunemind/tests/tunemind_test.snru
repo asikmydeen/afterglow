@@ -42,13 +42,16 @@ fn first(index: &Index, query: str) -> i64 { let hits = index.search(query, 10);
 
 fn test_search_finds_as_one_types() {
     let x = Index::new(&shelf());
-    for case in "thu|2,ac dc|2,acdc thunder|0,claire de lune|3,debusy|3,enter sadnman|4,deja vu|9,beyonce|9,BEYONCÉ déjà|9,dont stop|10,don't stop|10,группа|11,КИНО|11,queen|10,razors thunder|2,hip hop|5,8 mile|5,metalica|4".split(",") {
+    for case in "thu|2,ac dc|2,acdc thunder|2,claire de lune|3,debusy|3,enter sadnman|4,deja vu|9,beyonce|9,BEYONCÉ déjà|9,dont stop|10,don't stop|10,группа|11,КИНО|11,queen|10,razors thunder|2,hip hop|5,8 mile|5,metalica|4".split(",") {
         let c = case.split("|");
         assert(first(&x, c[0]) == c[1].to_int(), format("{}: {} instead of {}", [c[0].clone(), int_to_str(first(&x, c[0])), c[1].clone()]));
     }
     assert(x.search("", 5).is_empty() && x.search("  !? ", 5).is_empty() && x.search("zzzzqq", 5).is_empty(), "nothing asked or nothing there");
     assert(x.search("queen", 10).len() == 2 && x.search("queen", 1).len() == 1, "the artist before the title, and no more than asked for");
-    assert(x.search("queen union", 5).is_empty(), "all words have to be there");
+    // Not every song has every word: the ones with a word are shown, those with more of them first. So "christmas song"
+    // is the song of that name, then the other songs with Christmas in a name.
+    let some = x.search("queen union", 5);
+    assert(some.len() >= 2 && some[0].id == 10, "the songs with a word, and not nothing");
 }
 
 fn test_search_in_what_is_sung() {
