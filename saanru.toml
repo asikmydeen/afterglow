@@ -1,14 +1,14 @@
 [package]
 name = "afterglow"
 version = "0.1.0"
-entry = "src/main.kr"
+entry = "src/main.snru"
 
 [app]
 id = "app.afterglow.player"
 name = "Afterglow"
 icon = "macos/Afterglow.png"
 category = "music"
-# The formats of `extensions()` in src/sound.kr.
+# The formats of `extensions()` in src/sound.snru.
 opens = ["mp3", "m4a", "m4b", "mp4", "aac", "adts", "flac", "wav", "wave", "aif", "aiff", "aifc", "caf", "ogg", "oga", "opus", "wma", "wv", "ape", "mp2", "ac3", "au", "snd"]
 
 # Apple's on-device model for requests in plain words. build-app.sh makes it; without it all else works.
@@ -28,7 +28,7 @@ sources = ["macos/playback.m"]
 styles = ["src/app.css", "src/stage.css"]
 
 [dependencies]
-audio = "0.1.4"
-dsp = "0.1.0"
-media = "0.1.0"
+audio = "0.2.1"
+dsp = "0.2.0"
+media = "0.2.0"
 tunemind = "packages/tunemind"

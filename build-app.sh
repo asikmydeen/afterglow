@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds dist/Afterglow.app and prints its path. What is in it comes from [app] in krait.toml.
+# Builds dist/Afterglow.app and prints its path. What is in it comes from [app] in saanru.toml.
 set -eu
 
 usage() {
@@ -40,7 +40,7 @@ project_dir=$(CDPATH='' cd -P "$(dirname "$0")" && pwd)
 cd "$project_dir"
 
 # Only the path goes to stdout.
-krait install >&2
+saanru install >&2
 ARCHS="${universal:+arm64 x86_64}" SIGN="$identity" packages/tunemind/interop/build.sh resources/ai >&2
-krait bundle -o dist ${universal:+--universal} ${identity:+--sign "$identity"} ${profile:+--notarize "$profile"} >&2
+saanru bundle -o dist ${universal:+--universal} ${identity:+--sign "$identity"} ${profile:+--notarize "$profile"} >&2
 printf '%s\n' "$project_dir/dist/Afterglow.app"

@@ -5,8 +5,8 @@ description = "Finds and mixes music on this computer: typo-tolerant search, how
 license = "Apache-2.0"
 
 [dependencies]
-audio = "0.1.4"
-dsp = "0.1.0"
+audio = "0.2.1"
+dsp = "0.2.0"
 
 [link]
 sources = ["interop/ai.c"]

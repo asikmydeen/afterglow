@@ -3,7 +3,7 @@
 Finds and mixes music on this computer. Search with typing mistakes, how songs sound, and requests in plain words such as
 "calm 90s jazz, no vocals". Nothing is sent anywhere. It knows nothing of windows or databases, so any program can use it.
 
-```krait
+```saanru
 // fragment
 let index = tunemind::Index::new(&songs);                    // tunemind::Song: id, title, artist, album, genre, year, ...
 let hits = index.search("clare de lune", 50);                 // while one types
@@ -29,7 +29,7 @@ Apple offers its model to Swift only. `interop/ai.swift` is all of that. `intero
 
 ## Speed
 
-`examples/bench.kr`, on an Apple M5 Pro. The model takes about 1.5 s for each request, for any size of the library.
+`examples/bench.snru`, on an Apple M5 Pro. The model takes about 1.5 s for each request, for any size of the library.
 
 | | 10,000 songs | 100,000 songs |
 |---|---|---|
@@ -37,7 +37,7 @@ Apple offers its model to Swift only. `interop/ai.swift` is all of that. `intero
 | search | 0.6 to 1.6 ms | 6 to 22 ms |
 | pick a mix | 1.1 ms | 10 ms |
 
-The GPU is not used: Krait's maps for it take whole numbers only, and one search is done before a GPU would have started.
+The GPU is not used: Saanru's maps for it take whole numbers only, and one search is done before a GPU would have started.
 
 ## Not covered
 
@@ -47,4 +47,4 @@ The GPU is not used: Krait's maps for it take whole numbers only, and one search
 
 ## Tests
 
-`krait test tests/tunemind_test.kr`. `examples/ask.kr` asks the model.
+`saanru test tests/tunemind_test.snru`. `examples/ask.snru` asks the model.

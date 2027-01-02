@@ -290,7 +290,7 @@ static NSString *tagField(AVMetadataItem *item) {
     return fields[name];
 }
 
-// Krait copies the UTF-8 views inside this synchronous callback, which gets "" and 0 for what the file does not say.
+// Saanru copies the UTF-8 views inside this synchronous callback, which gets "" and 0 for what the file does not say.
 // Returns 0, or 1 without a call when no file can be opened, or 2 when its format needs FFmpeg and that could not read it.
 // Safe to call from several threads.
 int64_t afterglow_audio_tags(const char *path, TagReceiver receive) {
@@ -364,7 +364,7 @@ int64_t afterglow_audio_tags(const char *path, TagReceiver receive) {
 }
 
 // The words a file carries: an ID3 USLT frame, the iTunes lyrics tag, or a Vorbis comment. The synchronized frames of ID3
-// (SYLT) are not read. Krait copies the UTF-8 view inside this synchronous callback, which gets "" when there are none.
+// (SYLT) are not read. Saanru copies the UTF-8 view inside this synchronous callback, which gets "" when there are none.
 int64_t afterglow_lyrics(const char *path, void (*receive)(const char *)) {
     @autoreleasepool {
         struct stat st;

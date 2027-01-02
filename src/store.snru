@@ -1,4 +1,4 @@
-//! Local music library. Prepared statements release their SQLite handle when their Krait scope ends.
+//! Local music library. Prepared statements release their SQLite handle when their Saanru scope ends.
 use catalog::{Album, Artist, Detail, Playlist, Track};
 use std::map::Map;
 use std::result::{Maybe, Result};
@@ -251,7 +251,7 @@ fn prepare(db: Ptr, sql: str) -> Result<Statement, String> {
     Result::Ok(statement)
 }
 
-/// SQLITE_TRANSIENT (-1) tells SQLite to copy the Krait text before the call returns.
+/// SQLITE_TRANSIENT (-1) tells SQLite to copy the Saanru text before the call returns.
 fn bind_text(db: Ptr, statement: &Statement, index: i32, value: str) -> Result<(), String> {
     if sqlite3_bind_text64(statement, index, cstr_from(value), value.len() as u64, -1, 1) != 0 { return Result::Err(error(db)); }
     Result::Ok(())

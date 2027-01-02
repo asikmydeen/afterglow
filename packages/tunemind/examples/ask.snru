@@ -1,4 +1,4 @@
-// Has the model of the system read requests: `../interop/build.sh /tmp/ai && krait run ask.kr /tmp/ai/libtunemind-ai.dylib "rainy sunday"`.
+// Has the model of the system read requests: `../interop/build.sh /tmp/ai && saanru run ask.snru /tmp/ai/libtunemind-ai.dylib "rainy sunday"`.
 mod std;
 mod tunemind;
 use std::result::{Maybe, Result};

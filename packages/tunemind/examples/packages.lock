@@ -1,17 +1,17 @@
-# `krait install` writes this file. Commit it, and do not edit it.
-version = 1
+# `saanru install` writes this file. Commit it, and do not edit it.
+version = 2
 
 [[package]]
 name = "audio"
-version = "0.1.1"
-registry = "https://github.com/asikmydeen/krait#registry"
-sha256 = "aa1c964fa68bf80cce7d48c46bf712a87f97fa71f22602837185d81735e4b06e"
+version = "0.2.1"
+registry = "https://github.com/asikmydeen/saanru#registry-saanru"
+sha256 = "f568d3d902e3468fd542afe86282b182bfad4291efe3fd7a985622127eabd84f"
 
 [[package]]
 name = "dsp"
-version = "0.1.0"
-registry = "https://github.com/asikmydeen/krait#registry"
-sha256 = "d6a9e637303c4c7f70670136522bc07cea5b7b84db707f5e8bf32ab9bd3e6ae8"
+version = "0.2.0"
+registry = "https://github.com/asikmydeen/saanru#registry-saanru"
+sha256 = "9bb98615219d27ffe75152e5b4f3729cdb5ebbc8b2033a6057d48febb3d6baab"
 
 [[package]]
 name = "tunemind"

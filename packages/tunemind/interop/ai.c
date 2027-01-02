@@ -1,7 +1,7 @@
 #define _DARWIN_C_SOURCE
 /* Finds bytes, and brings requests to the library with the model of the system, which is written in Swift since Apple
    offers it only there. That library is loaded when it is there and the system can run it; without it all else works. */
-#include "krait_port.h"
+#include "saanru_port.h"
 #include <dlfcn.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -41,7 +41,7 @@ int64_t tunemind_ai_open(const char *path) {
 
 void tunemind_ai_warm(void) { if (ai_warm) ai_warm(); }
 
-typedef struct { krait_port *to; int64_t ticket; } waiting;
+typedef struct { saanru_port *to; int64_t ticket; } waiting;
 
 static void answered(void *with, const char *text) {
     waiting *w = with;
@@ -49,18 +49,18 @@ static void answered(void *with, const char *text) {
     char *line = malloc(size);
     if (line) {
         int n = snprintf(line, size, "%lld\t%s", (long long)w->ticket, text);
-        krait_port_send_text(w->to, line, n);
+        saanru_port_send_text(w->to, line, n);
         free(line);
     }
-    krait_port_drop(w->to);
+    saanru_port_drop(w->to);
     free(w);
 }
 
-bool tunemind_ai_ask(krait_port *to, int64_t ticket, const char *request, const char *genres) {
+bool tunemind_ai_ask(saanru_port *to, int64_t ticket, const char *request, const char *genres) {
     if (!ai_ask) return false;
     waiting *w = malloc(sizeof *w);
     if (!w) return false;
-    w->to = krait_port_keep(to);
+    w->to = saanru_port_keep(to);
     w->ticket = ticket;
     ai_ask(request, genres, w, answered);
     return true;

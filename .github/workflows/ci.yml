@@ -23,17 +23,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-krait
-      - run: krait check
+      - uses: ./.github/actions/setup-saanru
+      - run: saanru check
       - name: Test tunemind
         working-directory: packages/tunemind/tests
-        run: krait install && krait test tunemind_test.kr
+        run: saanru install && saanru test tunemind_test.snru
       # The test jobs come from this list, so a new module with tests gets a job of its own.
       - name: List the modules with tests
         id: modules
         run: |
           set -euo pipefail
-          krait test --list > "$RUNNER_TEMP/tests"
+          saanru test --list > "$RUNNER_TEMP/tests"
           modules=$(sed -n 's/::test_.*//p' "$RUNNER_TEMP/tests" | sort -u | jq -Rcn '[inputs]')
           [ "$modules" != "[]" ]
           echo "modules=$modules" | tee -a "$GITHUB_OUTPUT"
@@ -48,14 +48,14 @@ jobs:
       matrix:
         module: ${{ fromJSON(needs.check.outputs.modules) }}
     env:
-      # Packages of Krait play to nobody.
-      KRAIT_AUDIO: "-"
+      # Packages of Saanru play to nobody.
+      SAANRU_AUDIO: "-"
       HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-krait
+      - uses: ./.github/actions/setup-saanru
       # Without both programs the tests of the extended formats pass without testing anything.
       - name: Install FFmpeg
         run: |
@@ -65,7 +65,7 @@ jobs:
       - name: Test
         env:
           MODULE: ${{ matrix.module }}
-        run: krait test --filter "$MODULE::"
+        run: saanru test --filter "$MODULE::"
 
   bundle:
     runs-on: macos-26
@@ -74,7 +74,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-krait
+      - uses: ./.github/actions/setup-saanru
       - run: ./build-app.sh --universal
       - name: Try the bundle
         run: |

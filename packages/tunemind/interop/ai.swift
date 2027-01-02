@@ -1,4 +1,4 @@
-// The only part that is not Krait: Apple's on-device model can be asked from Swift alone. It turns a request into a few
+// The only part that is not Saanru: Apple's on-device model can be asked from Swift alone. It turns a request into a few
 // settings. The answer can only have the values listed here and genres of the library, whatever the request says.
 import Foundation
 import FoundationModels

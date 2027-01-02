@@ -21,9 +21,9 @@ def create_fixture(directory, count):
     with wave.open(str(signal), "wb") as wavefile:
         wavefile.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
         wavefile.writeframes(bytes(8000 * 2 * 40))
-    env = dict(os.environ, KRAIT_PATH=str(ROOT / "src"))
+    env = dict(os.environ, SAANRU_PATH=str(ROOT / "src"))
     exe = directory / "benchmark"
-    subprocess.run(["krait", "build", str(BENCH / "main.kr"), "-o", exe],
+    subprocess.run(["saanru", "build", str(BENCH / "main.snru"), "-o", exe],
                    cwd=ROOT, env=env, check=True)
     subprocess.run([exe, "create", str(count), directory], cwd=ROOT, check=True)
     database = directory / "library.sqlite3"
@@ -40,8 +40,8 @@ def native(directory, database, count, snapshot):
     subprocess.run(["xcrun", "clang", "-fobjc-arc", "-framework", "AppKit", "-framework",
                     "ApplicationServices", BENCH / "window_driver.m", "-o", driver], check=True)
     subprocess.run(["/usr/bin/codesign", "--verify", "--strict", ROOT / "dist/Afterglow.app"], check=True)
-    env = dict(os.environ, KRAIT_UI_TIMES="1")
-    env.pop("KRAIT_UI_PLAY", None)
+    env = dict(os.environ, SAANRU_UI_TIMES="1")
+    env.pop("SAANRU_UI_PLAY", None)
     log_path = directory / "native.log"
     with log_path.open("w") as log:
         process = subprocess.Popen([APP, "--db", database], cwd=ROOT, env=env,
@@ -116,8 +116,8 @@ def main():
     if not headless and not APP.is_file():
         parser.error("build Afterglow with ./build-app.sh first")
     count = 64 if args.smoke else 10000
-    if not shutil.which("krait"):
-        parser.error("krait is required to build the standalone benchmark fixture")
+    if not shutil.which("saanru"):
+        parser.error("saanru is required to build the standalone benchmark fixture")
     with tempfile.TemporaryDirectory(prefix="afterglow-bench-") as temporary:
         directory = Path(temporary).resolve()
         executable, database = create_fixture(directory, count)

@@ -1,4 +1,4 @@
-// How fast search and mixes are, and how long it takes to measure a file: `krait run bench.kr [song ...]`.
+// How fast search and mixes are, and how long it takes to measure a file: `saanru run bench.snru [song ...]`.
 mod std;
 mod tunemind;
 use std::vec::Vec;

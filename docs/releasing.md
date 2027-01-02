@@ -1,8 +1,8 @@
 # Releasing Afterglow
 
-`./build-app.sh` makes `dist/Afterglow.app` from the `[app]` tables of [krait.toml](../krait.toml). Without arguments it signs ad hoc, which needs no certificate. That app starts on the Mac that built it. A Mac that downloads it blocks it until `xattr -d com.apple.quarantine Afterglow.app`. For others, sign and notarize it.
+`./build-app.sh` makes `dist/Afterglow.app` from the `[app]` tables of [saanru.toml](../saanru.toml). Without arguments it signs ad hoc, which needs no certificate. That app starts on the Mac that built it. A Mac that downloads it blocks it until `xattr -d com.apple.quarantine Afterglow.app`. For others, sign and notarize it.
 
-The version comes from `[package]` in krait.toml. Raise it before a release.
+The version comes from `[package]` in saanru.toml. Raise it before a release.
 
 ## On your Mac
 
@@ -54,6 +54,6 @@ Afterglow has none. The hardened runtime restricts the memory, libraries and deb
 
 `base64 -i FILE | pbcopy` copies a file in base64. The workflow puts both credentials into a keychain that it deletes after the build.
 
-Both workflows install the Krait release named in [setup-krait](../.github/actions/setup-krait/action.yml) and compare its SHA-256. To move to another release, change the version and the sum there. Actions are pinned by commit.
+Both workflows install the Saanru release named in [setup-saanru](../.github/actions/setup-saanru/action.yml) and compare its SHA-256. To move to another release, change the version and the sum there. Actions are pinned by commit.
 
 Before the first run, create the GitHub environment `release`, restrict it to `main` and require a reviewer. GitHub creates a missing environment without any protection.

@@ -1,6 +1,6 @@
 # Afterglow
 
-Afterglow is a local macOS music player built with Krait 0.5.0. Your library starts empty. Choose **Import** to add your music, then select a track and press Play. You can browse another collection while the current track plays.
+Afterglow is a local macOS music player built with Saanru 0.7.1. Your library starts empty. Choose **Import** to add your music, then select a track and press Play. You can browse another collection while the current track plays.
 
 [Build the application](#build-and-test) · [Turntable](docs/player.jpg) · [Spectrum](docs/spectrum.jpg)
 
@@ -44,19 +44,19 @@ Library metadata and playlist membership live in `~/Library/Application Support/
 
 ## Build and test
 
-Use macOS 14 or later, Krait 0.5.0 and the Xcode command line tools. SQLite and the frameworks come with macOS. [krait.toml](krait.toml) names the packages, the native sources and what the app bundle contains, so no command needs compiler flags.
+Use macOS 14 or later, Saanru 0.7.1 and the Xcode command line tools. SQLite and the frameworks come with macOS. [saanru.toml](saanru.toml) names the packages, the native sources and what the app bundle contains, so no command needs compiler flags.
 
 ```sh
-krait install
-krait check
-KRAIT_AUDIO=- krait test
+saanru install
+saanru check
+SAANRU_AUDIO=- saanru test
 ./build-app.sh
 /usr/bin/open dist/Afterglow.app
 ```
 
-`krait install` fetches the packages in `packages.lock`. `KRAIT_AUDIO=-` silences the `audio` package. To test one module, add `--filter store::`. The tests of Ogg, Opus, WMA, WavPack and APE only run with FFmpeg and ffprobe installed. `krait run` starts the app from source.
+`saanru install` fetches the packages in `packages.lock`. `SAANRU_AUDIO=-` silences the `audio` package. To test one module, add `--filter store::`. The tests of Ogg, Opus, WMA, WavPack and APE only run with FFmpeg and ffprobe installed. `saanru run` starts the app from source.
 
-`build-app.sh` runs `krait bundle` and prints the path of the app. It signs ad hoc and needs no certificate. `--universal` builds for Apple silicon and Intel. `--sign` and `--notarize` prepare the app for other Macs. [Releasing](docs/releasing.md) explains both and the GitHub workflows.
+`build-app.sh` runs `saanru bundle` and prints the path of the app. It signs ad hoc and needs no certificate. `--universal` builds for Apple silicon and Intel. `--sign` and `--notarize` prepare the app for other Macs. [Releasing](docs/releasing.md) explains both and the GitHub workflows.
 
 ### Performance profiling
 
@@ -80,8 +80,8 @@ krait check repros/ui_list_start.kr --json
 
 An earlier macOS 0.3.2 build sometimes kept showing “Loading tracks…” after an asynchronous update had delivered two tracks. Krait commit `5ffd86a` fixed frame presentation. With the updated installed compiler, three separate window launches painted the delivered rows without a click or resize.
 
-The example opens a separate native window and logs the incoming update so the on-screen state can be compared with the model. Its header contains the build and run commands. [Startup frame reproduction](repros/native_startup_frame.kr)
+The example opens a separate native window and logs the incoming update so the on-screen state can be compared with the model. Its header contains the build and run commands. [Startup frame reproduction](repros/native_startup_frame.snru)
 
 ### Waiting for a native worker blocks the window thread
 
-Krait's `join` waits for the worker and suspends every task on the calling thread. In Krait 0.4.0, `worker.await` lets other tasks continue. Afterglow uses it while reading imported audio and artwork. The example starts a worker that sleeps for 350 ms and puts a second task on the ready queue. Replace `join(worker)` with `worker.await` to see the peer run before the worker finishes. [Runnable example](repros/join_blocks_scheduler.kr)
+Krait's `join` waits for the worker and suspends every task on the calling thread. In Krait 0.4.0, `worker.await` lets other tasks continue. Afterglow uses it while reading imported audio and artwork. The example starts a worker that sleeps for 350 ms and puts a second task on the ready queue. Replace `join(worker)` with `worker.await` to see the peer run before the worker finishes. [Runnable example](repros/join_blocks_scheduler.snru)

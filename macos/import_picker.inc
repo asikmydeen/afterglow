@@ -101,7 +101,7 @@ void *afterglow_import_begin(const char *extensions) {
     }
 }
 
-// Do not give Krait a borrowed Foundation pointer beyond the immediate callback.
+// Do not give Saanru a borrowed Foundation pointer beyond the immediate callback.
 // Negative means pending, zero means finished (including cancel).
 int64_t afterglow_import_poll(void *handle, void (*havePath)(const char *), void (*failed)(const char *)) {
     AGImportSelection *selection = handle;

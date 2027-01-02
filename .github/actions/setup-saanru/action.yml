@@ -1,0 +1,25 @@
+name: Set up Saanru
+description: Installs a pinned release of Saanru for Apple silicon and the packages in packages.lock
+
+runs:
+  using: composite
+  steps:
+    - name: Install Saanru
+      shell: bash
+      env:
+        # Change both together. The sum is in SHA256SUMS of the release.
+        SAANRU_VERSION: "0.7.1"
+        SAANRU_SHA256: 985d3faf312934cabc7c04357047bac774a0acba9c4b5b20ccae5a5b0e6336c3
+      run: |
+        set -euo pipefail
+        archive="$RUNNER_TEMP/saanru.tar.gz"
+        curl -fsSL --retry 3 -o "$archive" \
+          "https://github.com/asikmydeen/saanru/releases/download/v$SAANRU_VERSION/saanru-macos-arm64.tar.gz"
+        echo "$SAANRU_SHA256  $archive" | shasum -a 256 -c -
+        mkdir -p "$RUNNER_TEMP/saanru-bin"
+        tar -xzf "$archive" -C "$RUNNER_TEMP/saanru-bin" saanru
+        echo "$RUNNER_TEMP/saanru-bin" >> "$GITHUB_PATH"
+        "$RUNNER_TEMP/saanru-bin/saanru" version
+    - name: Install packages
+      shell: bash
+      run: saanru install
