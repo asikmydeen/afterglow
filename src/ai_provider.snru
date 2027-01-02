@@ -1,0 +1,167 @@
+// A model of a service, asked what the model of this Mac is asked: what a request for music comes to. The key of the
+// service is kept by the system. The request, the names of the library and the words of a few songs go to the service.
+use std::result::{Maybe, Result};
+use std::vec::Vec;
+use tunemind::Index;
+
+/// The services that can be asked, by the name the one who listens chooses.
+struct Provider { name: String, url: String, header: String }
+
+fn provider(name: str) -> Maybe<Provider> {
+    if name == "anthropic" {
+        return Maybe::Yes(Provider { name: str_from(name), url: str_from("https://api.anthropic.com/v1/messages"), header: str_from("x-api-key") });
+    }
+    if name == "openai" {
+        return Maybe::Yes(Provider { name: str_from(name), url: str_from("https://api.openai.com/v1/chat/completions"), header: str_from("Authorization") });
+    }
+    Maybe::No
+}
+
+/// The model of each service that is asked unless the one who listens names another.
+fn model(name: String) -> String {
+    if name == "anthropic" { str_from("claude-haiku-4-5") } else { str_from("gpt-4o-mini") }
+}
+
+/// The first string in the reply that is itself the object that was asked for, whatever the service put around it.
+fn content(reply: String) -> String {
+    let mut at = 0;
+    while at < reply.len() {
+        let start = reply.find("\"", at);
+        if start < 0 { return str_new(); }
+        let (text, next) = std::json::read_string(reply, start);
+        if std::json::parse_strict(text).is_ok() && text.contains("\"title\"") { return text; }
+        if next <= at { return str_new(); }
+        at = next;
+    }
+    str_new()
+}
+
+/// A song whose words have what was asked for, with the line that has it. These are shown to the service, and no more.
+struct Candidate { id: i64, title: String, artist: String, line: String }
+
+const MOST: i64 = 8;
+
+/// The songs that sing what was asked for, at most `MOST`, with the line that has it.
+fn candidates(index: &Index, request: String) -> Vec<Candidate> {
+    let mut out: Vec<Candidate> = Vec::new();
+    for hit in index.search(request, MOST * 4) {
+        let line = index.line_of(hit.id, request);
+        if line == "" { continue; }
+        let place = index.place(hit.id);
+        out.push(Candidate { id: hit.id, title: index.field(place, 0), artist: index.field(place, 1), line: line });
+        if out.len() >= MOST { break; }
+    }
+    out
+}
+
+/// What is sent: the rules the model of this Mac is given, in the same words, the kinds of the library, and the songs
+/// that sing what was asked for, so that they can be chosen by number.
+fn prompt(request: String, kinds: &Vec<String>, songs: &Vec<Candidate>) -> String {
+    let mut text = str_from("You turn a request for music into search settings. Use \"any\" for what the request neither says nor implies. ");
+    str_push(text, "Judge how the music should feel. Choose genres that fit the request, the best first. The title is a short, natural playlist name. ");
+    str_push(text, "Answer with one JSON object and nothing else, with these keys: title (a short playlist name), energy, tempo, tone ");
+    str_push(text, "(each one of any, low, medium, high; tone low is dark or sad, high is bright or happy), genres (at most 5 of the library's kinds, ");
+    str_push(text, "joined with |), and songs (the numbers of the candidates that are what was asked for, at most 8, joined with |; empty if none are). ");
+    str_push(text, "\n\nThe kinds of this library: ");
+    str_push(text, kinds.slice(0, min(kinds.len(), 40)).join(", "));
+    if !songs.is_empty() {
+        str_push(text, "\n\nCandidates, songs whose words have what was asked for:");
+        for i in 0..songs.len() {
+            let one = f"\n{i + 1}. {songs[i].title} by {songs[i].artist} — \"{songs[i].line}\"";
+            str_push(text, one);
+        }
+    }
+    str_push(text, "\n\nThe request: ");
+    str_push(text, request);
+    text
+}
+
+/// The body of the question for each service. Both take the same words; only the shape around them differs.
+fn body(p: &Provider, named: String, text: String) -> String {
+    let said = std::json::quote(text);
+    let which = if named == "" { model(p.name.clone()) } else { named };
+    if p.name == "anthropic" {
+        return f"{{\"model\":\"{which}\",\"max_tokens\":400,\"messages\":[{{\"role\":\"user\",\"content\":{said}}}]}}";
+    }
+    f"{{\"model\":\"{which}\",\"response_format\":{{\"type\":\"json_object\"}},\"messages\":[{{\"role\":\"user\",\"content\":{said}}}]}}"
+}
+
+/// Asks the service. One line comes back in the shape the model of this Mac gives: the title, energy, tempo, tone and
+/// genres with tabs between, then the numbers of the songs chosen; or "error" and why.
+fn ask(p: &Provider, key: String, named: String, text: String) -> String {
+    let secret = if p.name == "openai" { f"Bearer {key}" } else { key };
+    let call = std::http::request("POST", p.url.clone())
+        .with_header("Content-Type", "application/json")
+        .with_header("anthropic-version", "2023-06-01")
+        .with_header(p.header.clone(), secret)
+        .with_body(body(p, named, text)).timeout(45000).max_body(2_000_000);
+    let reply = match call.send() {
+        Result::Err(why) => return f"error\t{why}",
+        Result::Ok(r) => r,
+    };
+    if !reply.is_ok() { return f"error\tThe service answered {reply.status()}"; }
+    let answer = content(reply.body());
+    if answer == "" { return str_from("error\tThe service said nothing that could be read"); }
+    // The answer is a flat object, said as the model of this Mac would say it.
+    let object = std::json::parse_strict(answer);
+    if let Result::Err(why) = object { return f"error\t{why}"; }
+    let o = object.unwrap();
+    let genres = o.get("genres");
+    let songs = o.get("songs");
+    let title = o.get("title");
+    let energy = o.get("energy");
+    let tempo = o.get("tempo");
+    let tone = o.get("tone");
+    f"{title}\t{energy}\t{tempo}\t{tone}\t{genres}\t{songs}"
+}
+
+/// The service's line, as it comes back from `ask`, made into what it says, in the terms the model of this Mac uses,
+/// and the numbers of the songs it chose. `Maybe::No` when it is an error or unreadable.
+fn feeling(line: String, offered: i64) -> Maybe<(tunemind::request::Feeling, Vec<i64>)> {
+    let f = line.split("\t");
+    if f.len() != 6 || f[0] == "error" { return Maybe::No; }
+    let mut genres: Vec<String> = Vec::new();
+    for g in f[4].split("|") { if g != "" { genres.push(g); } }
+    let said = tunemind::request::Feeling { title: f[0].clone(), energy: tunemind::ai::level(f[1]), tempo: tunemind::ai::level(f[2]),
+        tone: tunemind::ai::level(f[3]), genres: genres };
+    Maybe::Yes((said, chosen(f[5].clone(), offered)))
+}
+
+/// The numbers of the songs the service chose, in order, without repeats and only those there are.
+fn chosen(line: String, most: i64) -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::new();
+    for word in line.split("|") {
+        let n = word.trim().try_to_int().unwrap_or(0);
+        if n >= 1 && n <= most && !out.contains(n) { out.push(n); }
+    }
+    out
+}
+
+/// The model's words are found in the reply, whatever the service put around them, and the answer is said as the model
+/// of this Mac says it.
+fn test_the_answer_is_found_in_the_reply_and_said_alike() {
+    // The envelopes are made as the services make them, by quoting the model's words.
+    let rain = std::json::quote(str_from("{\"title\":\"Rainy nights\",\"energy\":\"low\",\"tempo\":\"low\",\"tone\":\"low\",\"genres\":\"Ambient|Trip Hop\",\"songs\":\"2|1\"}"));
+    let gym = std::json::quote(str_from("{\"title\":\"Gym\",\"energy\":\"high\",\"tempo\":\"high\",\"tone\":\"any\",\"genres\":\"Rock\",\"songs\":\"\"}"));
+    let anthropic = f"{{\"id\":\"msg_1\",\"content\":[{{\"type\":\"text\",\"text\":{rain}}}]}}";
+    let openai = f"{{\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":{gym}}}}}]}}";
+    for reply in [str_from(anthropic), str_from(openai)] {
+        let answer = content(reply);
+        let o = std::json::parse_strict(answer).unwrap();
+        assert(o.contains("title") && o.contains("songs"), "the object the model wrote is found inside the envelope");
+    }
+    assert(content(str_from("{\"ok\":true}")) == "", "nothing that is the object, so nothing");
+    let picked = chosen(str_from("2|1|x|99|1"), 8);
+    assert(picked.len() == 2 && picked[0] == 2 && picked[1] == 1 && chosen(str_new(), 8).is_empty(), "only numbers of candidates, once each, in order");
+    // The question carries the words, quoted, so that quotes and newlines in a line of a song cannot break it.
+    let kinds: Vec<String> = Vec::new();
+    let mut songs: Vec<Candidate> = Vec::new();
+    songs.push(Candidate { id: 4, title: str_from("Takedown"), artist: str_from("Huntrix"), line: str_from("girls to the \"world\"") });
+    let p = provider("anthropic").unwrap();
+    let text = prompt(str_from("songs about \"strength\""), &kinds, &songs);
+    let sent = body(&p, str_new(), text.clone());
+    assert(sent.contains("Takedown by Huntrix") && sent.contains("\\\"strength\\\"") && sent.contains("girls to the \\\"world\\\""), "quoted, and with the candidate in it");
+    // The words come back whole from the body, quotes and all, so the service reads what was written.
+    let (back, _) = std::json::read_string(sent, sent.find("\"content\":", 0) + 10);
+    assert(back == text, "the words round-trip through the quoting");
+}

@@ -96,6 +96,7 @@
 .notice-text { flex: 1; min-width: 0 }
 .failure { background: #513037 }
 .error-copy { color: #ffd7c5; font-size: 13px; flex-shrink: 1 }
+.hint-copy { color: #bbadbf; font-size: 12px; line-height: 17px; flex-shrink: 1 }
 .scrim { background: #121018bc; align-items: center; justify-content: center }
 .editor { width: 375px; max-width: 90%; padding: 24px; gap: 11px; border: 1px solid #746076; border-radius: 15px; background: #302634; color: #fff0f5 }
 .field-label { font-weight: 600; font-size: 13px; color: #e3d4e1 }
@@ -116,3 +117,4 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
     .primary, .quiet-button, .queue-button, .new-playlist { transition: none }
 }
 .listening { padding: 4px 6px; font-size: 11px }
+.masthead-settings { height: 34px; padding: 0 12px; flex-shrink: 0 }

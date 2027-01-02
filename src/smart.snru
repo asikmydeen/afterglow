@@ -37,6 +37,9 @@ struct Mind {
     damaged: Map<i64, bool>, // tracks that no decoder should touch
     tried: Map<String, bool>, // each file once in a run, whatever became of it
     is_words_busy: bool, // a step has been asked for and has not answered
+    offered: Vec<i64>, // the songs shown to the service, by number, for the search that is on
+    is_asking: bool, // a service has been asked for this search and has not answered. Apart from `is_thinking`, which is
+                     // the model of this Mac: its answer comes first, and must not end the wait for the service's.
     after: i64, unworded: i64, worded: i64, paused_until: i64, // the pass for the words of every song: where it is, how many are left, how many it found, and when it may ask again
 }
 
@@ -44,6 +47,7 @@ fn open() -> Mind {
     let none: Vec<Song> = Vec::new();
     Mind { index: Index::new(&none), tracks: Vec::new(), is_ready: false, is_loading: false, again: false, model: tunemind::ai::open(""), is_thinking: false,
         plan: tunemind::request::nothing(), is_mix: false, seed: clock_ms() / DAY, cards: Vec::new(), silent: Vec::new(), running: 0,
+        offered: Vec::new(), is_asking: false,
         after: 0, unworded: 0, worded: 0, paused_until: 0, is_words_busy: false, measured: 0, total: 0, fresh: 0, tried: Map::new(), started: 0, is_apart: false, damaged: Map::new() }
 }
 
@@ -120,6 +124,7 @@ fn deal(m: &mut Model) {
 fn find(m: &mut Model, inbox: &Inbox<Msg>) {
     m.mind.is_mix = false;
     m.mind.is_thinking = false;
+    m.mind.is_asking = false;
     m.search_error = str_new();
     if !m.mind.is_ready { m.searching = true; load(m, inbox); return; }
     m.searching = false;
@@ -144,10 +149,12 @@ fn make(m: &mut Model, wait: i64, inbox: &Inbox<Msg>) {
     m.mind.plan = tunemind::request::understand(m.query, &m.mind.index);
     let plan = m.mind.plan.clone();
     let fits = if plan.is_empty() { Vec::new() } else { picked(m, &plan) };
-    if m.mind.model.is_ready() {
+    if m.mind.model.is_ready() || can_ask_service(m) {
         m.mind.is_thinking = true;
         let id = m.search_id;
-        inbox.send_later(async { sleep_ms(wait); Msg::AskModel(id) });
+        if m.mind.model.is_ready() { inbox.send_later(async { sleep_ms(wait); Msg::AskModel(id) }); }
+        // A service is asked after the model of this Mac has had its moment, so that its answer is the last word.
+        if can_ask_service(m) { m.mind.is_asking = true; inbox.send_later(async { sleep_ms(wait + 400); Msg::AiReady(id) }); }
     } else if fits.is_empty() { return; }
     // What was found as a text stays until there is something else to show.
     if fits.is_empty() && !m.results.is_empty() { return; }
@@ -166,6 +173,7 @@ fn thought(m: &mut Model, line: str) {
     let reply = tunemind::ai::answer(line);
     if reply.0 != m.search_id || !m.mind.is_thinking { return; }
     m.mind.is_thinking = false;
+    // The model of this Mac has answered. A service that was asked is still waited for: its answer is the last word.
     // Without an answer the songs that the rules found stay.
     if let Result::Ok(feeling) = reply.1 {
         let plan = tunemind::request::improve(&m.mind.plan, &feeling);
@@ -175,6 +183,61 @@ fn thought(m: &mut Model, line: str) {
         m.mind.is_mix = true;
         m.mind.plan = plan;
     }
+}
+
+/// Whether a service can be asked: one is chosen, it has a key, and the network is allowed.
+fn can_ask_service(m: &Model) -> bool { m.ai_service != "" && m.ai_has_key && m.online }
+
+/// Asks the service what the request comes to, with the songs that sing what was asked for. The key is read from the
+/// Keychain here, and given to the call and to nothing else.
+fn ask_service(m: &mut Model, id: i64, inbox: &Inbox<Msg>) {
+    if id != m.search_id || !m.mind.is_asking { return; }
+    let p = match ai_provider::provider(m.ai_service) { Maybe::Yes(p) => p, Maybe::No => { m.mind.is_asking = false; return; } };
+    // No key, or one the Keychain will not give: the answer of this Mac stands, and nothing is asked.
+    let key = match secrets::get(secrets::SERVICE) { Result::Ok(Maybe::Yes(k)) => k, _ => { m.ai_has_key = false; m.mind.is_asking = false; return; } };
+    let songs = ai_provider::candidates(&m.mind.index, m.query.clone());
+    let text = ai_provider::prompt(m.query.clone(), &m.mind.index.kinds, &songs);
+    let named = m.ai_model.clone();
+    // The numbers the service chooses are of these songs, and these alone, so they are kept with the ticket.
+    m.mind.offered = songs.map(|c: &ai_provider::Candidate| -> i64 { c.id });
+    let task = on_thread(|| -> String { ai_provider::ask(&p, key, named, text) });
+    inbox.send_later(async { Msg::AiSaid(id, task.await) });
+}
+
+/// The service has answered. Its settings improve the plan as the model of this Mac does, and the songs it chose from
+/// those that sing the words come first. An answer to an old search, or an error, changes nothing.
+fn service_said(m: &mut Model, id: i64, line: String) {
+    if id != m.search_id || !m.mind.is_asking { return; }
+    m.mind.is_asking = false;
+    // An error, or nothing that could be read: what the rules and the model of this Mac found stays, and nothing is said.
+    let (feeling, numbers) = match ai_provider::feeling(line, m.mind.offered.len()) { Maybe::Yes(f) => f, Maybe::No => return };
+    let plan = tunemind::request::improve(&m.mind.plan, &feeling);
+    let fits = picked(m, &plan);
+    if fits.is_empty() && !m.results.is_empty() { return; }
+    // The chosen songs first, in the order chosen, then what the settings found, each song once. The numbers are of the
+    // songs shown to the service, from 1.
+    let mut out: Vec<Track> = Vec::new();
+    for n in numbers {
+        if n - 1 < m.mind.offered.len() {
+            let id = m.mind.offered[n - 1];
+            let one = tracks_of(m, &vec_of(id));
+            if !one.is_empty() { out.push(one[0].clone()); }
+        }
+    }
+    for t in fits { if !has(&out, t.id) { out.push(t); } }
+    m.results = out;
+    m.lines = Map::new();
+    m.mind.is_mix = true;
+    m.mind.plan = plan;
+}
+
+/// One ID, as a list, for the lookups that take a list.
+fn vec_of(id: i64) -> Vec<i64> { let mut v: Vec<i64> = Vec::new(); v.push(id); v }
+
+/// Whether a track with this ID is in the list.
+fn has(list: &Vec<Track>, id: i64) -> bool {
+    for t in list { if t.id == id { return true; } }
+    false
 }
 
 /// The place of a card. Its name is what stays when the library changes, as other cards come and go.
@@ -407,6 +470,39 @@ fn test_a_line_that_is_sung_is_found() {
     // A word that is nowhere, in any name or any words.
     w.type_into("Search library", "xylophone");
     assert(w.model.results.is_empty() && w.has_text("No matching tracks"), "nothing there");
+}
+
+/// A service's answer puts the songs it chose first, then what its settings found; and an old answer or an error changes nothing.
+fn test_the_answer_of_a_service() {
+    let library = f"{LIBRARY}\nTakedown|Huntrix|Pop|2025|-6|120|Takedown, takedown\\nHuntrix girls to the world\\nDown, down, down\nKalinka|Ivan|Folk|2010|-20|90|Kalinka, my kalinka\\nMy garden has berries";
+    let mut w = sample(library);
+    // The rules and the model of this Mac found a mix for this; the service is still waited for.
+    w.type_into("Search library", "girls to the world and kalinka");
+    w.model.mind.is_asking = true;
+    w.model.mind.offered = vec_of(13);
+    w.model.mind.offered.push(14);
+    let id = w.model.search_id;
+    let inbox = w.inbox.clone();
+    // An old answer does not count.
+    player::update(&mut w.model, Msg::AiSaid(id - 1, f"{id}\tSung\tany\tany\tany\tPop|Folk\t2|1"), &inbox);
+    assert(w.model.mind.is_asking, "an answer to an earlier request does not count");
+    // The answer: the second song chosen, then the first, then what the settings found. Each once.
+    player::update(&mut w.model, Msg::AiSaid(id, str_from("Girls and Kalinka\tany\tany\thigh\tPop|Folk\t2|1")), &inbox);
+    assert(!w.model.mind.is_asking && w.model.mind.is_mix, "the answer ends the wait, and is a mix");
+    w.refresh();
+    let names = w.model.results.map(|t: &Track| -> String { t.title }).join(",");
+    assert(names.contains("Kalinka") && names.contains("Takedown"), "both chosen songs are there");
+    let first = w.model.results[0].title.clone();
+    let second = w.model.results[1].title.clone();
+    assert(first == "Kalinka" && second == "Takedown", "in the order chosen");
+    assert(w.has_text("Girls and Kalinka"), "and the mix has the name the service gave");
+    // An error after a new search changes nothing.
+    w.type_into("Search library", "girls to the world");
+    let before = w.model.results.len();
+    w.model.mind.is_asking = true;
+    let again = w.model.search_id;
+    player::update(&mut w.model, Msg::AiSaid(again, str_from("error\tThe service answered 500")), &inbox);
+    assert(!w.model.mind.is_asking && w.model.results.len() == before, "an error leaves what was found");
 }
 
 fn test_the_answer_of_the_model() {

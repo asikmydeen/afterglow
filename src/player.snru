@@ -23,6 +23,9 @@ struct Model {
     lyrics: lyrics::Words, online: bool, // the words of the current track, and whether the network may be asked for them
     outputs: Vec<audio::Output>, output: String, // the devices that sound can come out of, and the one chosen, or "" for the one of the system
     query: String, search_id: i64, searching: bool, results: Vec<Track>, search_error: String, show_queue: bool,
+    /// A model of a service that is asked what a request comes to, when one is chosen. The key is never kept here: it is
+    /// in the Keychain, and only whether there is one. `ai_key` is what was typed in the settings, and goes when they close.
+    ai_service: String, ai_model: String, ai_has_key: bool, ai_key: String,
     /// For each result found in the words of its song, the line that has what was asked for. Found in `update`, as the view only shows.
     lines: Map<i64, String>,
     settings: Maybe<std::settings::Settings>, unsaved: bool, saving: bool, mind: smart::Mind,
@@ -37,6 +40,10 @@ enum Msg {
     Choose(i64), Toggle, Skip(i64), Seek(i64), SeekTo(i64), Scrub(i64), Volume(i64), SetVolume(i64), Mute, Tick(i64),
     Sound(audio::Event), Decoded(i64, Result<String, String>), Pressed(media::Command),
     NewPlaylist, AddTo(i64), Name(String), Destination(i64), Commit, Dismiss, Remove(i64), ConfirmRemove(i64), Nothing,
+    /// The settings of the model of a service: which, which of its models, the key as typed, and saving.
+    AiSettings, AiService(String), AiModel(String), AiKey(String), AiSave, AiForget,
+    /// A service is asked what a request comes to: when it has answered, and with what, for the ticket of that search.
+    AiReady(i64), AiSaid(i64, String),
     CycleRepeat, ShowQueue, Shuffle, Query(String), Indexed(Result<smart::Snapshot, String>), MakeMix, AskModel(i64), Thought(String), AnotherMix, SaveMix, OpenMix(String), Measured(i64, String, String),
     Lyrics(i64, Result<lyrics::Record, String>), LyricsScroll(std::ui::Scroll), LyricsBack, LyricsOther,
     Settle(i64), OnlineLyrics, Output(String), Outputs, SoundSettings,
@@ -62,7 +69,7 @@ fn start(endpoint: &Endpoint, albums: Vec<Album>, playlists: Vec<Playlist>) -> M
         editor: str_from(""), name: str_from(""), add_track: 0, destination: 0,
         bands: [0; 12], ribbon: ribbon::resting(), repeat: Repeat::Off, lyrics: lyrics::nothing(), online: true, outputs: Vec::new(), output: str_new(),
         query: str_new(), search_id: 0, searching: false, results: Vec::new(), search_error: str_new(), show_queue: false,
-        lines: Map::new(),
+        lines: Map::new(), ai_service: str_new(), ai_model: str_new(), ai_has_key: false, ai_key: str_new(),
         settings: Maybe::No, unsaved: false, saving: false, mind: smart::open(), import_id: 0, listening: str_new(),
     }
 }
@@ -171,6 +178,7 @@ fn tracks_in_view(m: &Model) -> Vec<Track> {
 
 fn reset_browse(m: &mut Model) {
     m.mind.is_thinking = false;
+    m.mind.is_asking = false;
     m.query = str_new();
     m.search_id += 1;
     m.searching = false;
@@ -401,6 +409,7 @@ fn handle(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
             m.searching = false;
             m.mind.is_mix = false;
             m.mind.is_thinking = false;
+            m.mind.is_asking = false;
             if m.query.trim() == "" { m.query = str_new(); } else { smart::find(m, inbox); }
         }
         Msg::MakeMix => {
@@ -409,6 +418,8 @@ fn handle(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
             smart::make(m, 0, inbox);
         }
         Msg::AskModel(id) => { smart::ask(m, id); }
+        Msg::AiReady(id) => { smart::ask_service(m, id, inbox); }
+        Msg::AiSaid(id, line) => { smart::service_said(m, id, line); }
         Msg::Thought(line) => { smart::thought(m, line); }
         Msg::AnotherMix => { smart::again(m); }
         Msg::OpenMix(name) => {
@@ -562,8 +573,29 @@ fn handle(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
             m.destination = if m.library.playlists.len() > 0 { m.library.playlists[0].id } else { 0 };
         }
         Msg::Name(s) => { m.name = s; }
+        Msg::AiSettings => {
+            m.editor = str_from("settings"); m.ai_key = str_new(); m.error = str_new();
+        }
+        Msg::AiService(s) => { m.ai_service = s; m.unsaved = true; }
+        Msg::AiModel(s) => { m.ai_model = s; m.unsaved = true; }
+        Msg::AiKey(s) => { m.ai_key = s; }
+        Msg::AiSave => {
+            if m.ai_key.trim() != "" {
+                match secrets::set(secrets::SERVICE, m.ai_key.trim()) {
+                    Result::Err(why) => { m.error = why; }
+                    Result::Ok(()) => { m.ai_has_key = true; m.ai_key = str_new(); m.error = str_new(); m.editor = str_from(""); }
+                }
+            } else { m.editor = str_from(""); }
+            m.unsaved = true;
+        }
+        Msg::AiForget => {
+            match secrets::remove(secrets::SERVICE) {
+                Result::Err(why) => { m.error = why; }
+                Result::Ok(()) => { m.ai_has_key = false; m.ai_key = str_new(); m.error = str_new(); }
+            }
+        }
         Msg::Destination(id) => { m.destination = id; }
-        Msg::Dismiss => { if !m.busy { m.editor = str_from(""); m.error = str_from(""); } }
+        Msg::Dismiss => { if !m.busy { m.editor = str_from(""); m.error = str_from(""); m.ai_key = str_new(); } }
         Msg::Commit => {
             if m.busy || m.editor == "" || ((m.editor == "rename" || m.destination == 0) && m.name.trim() == "") { return; }
             begin(m, "Saving playlist…");
@@ -668,6 +700,7 @@ fn view(m: &Model) -> Ui<Msg> {
             item(if m.volume == 0 { "Unmute" } else { "Mute" }, shortcut = "cmd+shift+m", on_click = Msg::Mute)
             separator()
             item("Look Up Lyrics Online", checked = m.online, on_click = Msg::OnlineLyrics)
+            item("Settings…", shortcut = "cmd+,", disabled = blocked, on_click = Msg::AiSettings)
             item("Look for Other Lyrics", disabled = !m.lyrics.can_other || m.lyrics.looking, on_click = Msg::LyricsOther)
             separator()
             item("AirPlay or Another Output…", on_click = Msg::SoundSettings)
@@ -695,6 +728,8 @@ fn view(m: &Model) -> Ui<Msg> {
                     input(label = "Search library", placeholder = "Search, or say what you want to hear", class = "search-input", value = m.query, on_input = Msg::Query, on_submit = Msg::MakeMix, disabled = blocked)
                     if m.query != "" { button(label = "Clear search", class = "clear-search", on_click = Msg::Query(str_new())) { icon("x") } }
                 }
+                // The settings of the model of a service are the only way to give a key, so they are one click away.
+                button(label = "Settings", tip = "Settings (cmd+,)", on_click = Msg::AiSettings, disabled = blocked, class = "quiet-button masthead-settings") { text("Settings") }
                 button(label = "Import", on_click = Msg::Import, disabled = blocked, class = "primary") {
                     row(class = "inline") { icon("plus") text("Import") }
                 }
@@ -714,7 +749,7 @@ fn view(m: &Model) -> Ui<Msg> {
                 track_browser(m, &rows)
             }
             transport(m, active, !rows.is_empty(), featured.duration)
-            if m.editor != "" { playlist_editor(m) }
+            if m.editor == "settings" { ai_settings(m) } else if m.editor != "" { playlist_editor(m) }
         }
     }
 }
@@ -962,6 +997,40 @@ fn track_row(m: &Model, t: &Track, i: i64, playlist: bool, queue: bool, line: St
     }
 }
 
+/// The settings of the model of a service. The key is written to the Keychain and never kept in a file of ours, nor in
+/// the model once this is closed.
+fn ai_settings(m: &Model) -> Ui<Msg> {
+    let service = m.ai_service.clone();
+    ui {
+        dialog(label = "Settings", on_close = Msg::Dismiss, class = "scrim") {
+            column(class = "editor") {
+                text("Settings", class = "dialog-title")
+                text("Understand requests with", class = "field-label")
+                select(label = "Model service", disabled = m.busy, class = "input") {
+                    item("This Mac only (private, no key)", checked = service == "", on_click = Msg::AiService(str_new()))
+                    item("Anthropic", checked = service == "anthropic", on_click = Msg::AiService(str_from("anthropic")))
+                    item("OpenAI", checked = service == "openai", on_click = Msg::AiService(str_from("openai")))
+                }
+                if service != "" {
+                    text("Model (leave empty for the default)", class = "field-label")
+                    input(label = "Model name", placeholder = if service == "anthropic" { "claude-haiku-4-5" } else { "gpt-4o-mini" }, value = m.ai_model, on_input = Msg::AiModel, disabled = m.busy, class = "input")
+                    text(f"API key ({secrets::shown(if m.ai_has_key { Maybe::Yes(str_from("set")) } else { Maybe::No })})", class = "field-label")
+                    input(label = "API key", placeholder = if m.ai_has_key { "A key is kept. Type another to replace it." } else { "Paste your key" }, value = m.ai_key, on_input = Msg::AiKey, on_submit = Msg::AiSave, disabled = m.busy, class = "input")
+                    if m.ai_has_key { button(label = "Forget the key", on_click = Msg::AiForget, disabled = m.busy, class = "quiet-button") { text("Forget the key") } }
+                    text("What you type, the names of your songs, artists, albums and genres, and the words of a few songs that match go to that service. File paths never do. Without a key, or offline, only this Mac is asked.", class = "hint-copy", line_clamp = 6)
+                } else {
+                    text("A request is understood on this Mac: by rules, and by Apple's model where it is there. Nothing leaves this Mac.", class = "hint-copy", line_clamp = 4)
+                }
+                if m.error != "" { text(m.error, class = "error-copy", line_clamp = 3) }
+                row(class = "editor-actions") {
+                    button(on_click = Msg::Dismiss, disabled = m.busy, class = "quiet-button") { text("Cancel") }
+                    button(label = "Save settings", on_click = Msg::AiSave, disabled = m.busy || (service != "" && m.ai_key.trim() == "" && !m.ai_has_key), class = "primary") { text("Save") }
+                }
+            }
+        }
+    }
+}
+
 fn playlist_editor(m: &Model) -> Ui<Msg> {
     ui {
         dialog(label = "Playlist editor", on_close = Msg::Dismiss, class = "scrim") {
@@ -988,6 +1057,35 @@ fn playlist_editor(m: &Model) -> Ui<Msg> {
             }
         }
     }
+}
+
+/// The settings of the model of a service: choosing one asks for a key, saving puts it in the Keychain and nowhere in the
+/// model, and forgetting takes it away.
+fn test_the_settings_keep_a_key_in_the_keychain_alone() {
+    let mut w = window(fixture(0));
+    w.click("Settings");
+    assert(w.has_text("A request is understood on this Mac: by rules, and by Apple's model where it is there. Nothing leaves this Mac."), "the Mac alone, until a service is chosen");
+    w.choose("Model service", "Anthropic");
+    w.refresh();
+    assert(w.has_text("API key (not set)") && w.has_text("What you type, the names of your songs, artists, albums and genres, and the words of a few songs that match go to that service. File paths never do. Without a key, or offline, only this Mac is asked."), "a key is asked for, and what goes is said");
+    let inbox = w.inbox.clone();
+    player::update(&mut w.model, Msg::AiKey(str_from("sk-test-secret-0001")), &inbox);
+    player::update(&mut w.model, Msg::AiSave, &inbox);
+    let kept = secrets::get(secrets::SERVICE).unwrap();
+    assert(kept.is_yes() && kept.unwrap() == "sk-test-secret-0001", "the key is in the Keychain");
+    assert(w.model.ai_key == "" && w.model.ai_has_key && w.model.editor == "", "and nowhere in the model, and the settings are closed");
+    // Reopen: only the last letters are said to be there, never the key.
+    player::update(&mut w.model, Msg::AiSettings, &inbox);
+    w.refresh();
+    assert(w.has_text("Forget the key") && !w.has_text("sk-test-secret-0001"), "shown as kept, without being shown");
+    // Cancel with a key typed leaves nothing typed behind.
+    player::update(&mut w.model, Msg::AiKey(str_from("another")), &inbox);
+    player::update(&mut w.model, Msg::Dismiss, &inbox);
+    assert(w.model.ai_key == "" && secrets::get(secrets::SERVICE).unwrap().unwrap() == "sk-test-secret-0001", "a cancelled key is dropped, and the kept one stays");
+    // Forget.
+    player::update(&mut w.model, Msg::AiSettings, &inbox);
+    player::update(&mut w.model, Msg::AiForget, &inbox);
+    assert(!w.model.ai_has_key && secrets::get(secrets::SERVICE).unwrap().is_no(), "forgotten");
 }
 
 fn listen(m: &mut Model, inbox: &Inbox<Msg>) {

@@ -31,6 +31,9 @@ fn write(s: &mut Settings, m: &Model) {
     s.set("repeat", match m.repeat { Repeat::Off => "off", Repeat::All => "all", Repeat::One => "one" });
     s.set_bool("lyrics_online", m.online);
     s.set("output", m.output);
+    // Which model of a service is asked, and which of its models. Its key is in the Keychain, and never here.
+    s.set("ai_service", m.ai_service);
+    s.set("ai_model", m.ai_model);
 }
 
 /// Tracks that are no longer in the library are left out. Nothing plays until the user wants it.
@@ -40,6 +43,10 @@ fn restore(m: &mut Model, s: &Settings, tracks: &Vec<Track>) {
     m.previous_volume = m.volume;
     m.online = s.get_bool("lyrics_online").unwrap_or(true);
     m.output = s.get("output").unwrap_or(str_new());
+    m.ai_service = s.get("ai_service").unwrap_or(str_new());
+    m.ai_model = s.get("ai_model").unwrap_or(str_new());
+    // Only whether there is a key is kept in the model. The key itself is read when a service is asked.
+    m.ai_has_key = secrets::get(secrets::SERVICE).map(|k: Maybe<String>| -> bool { k.is_yes() }).unwrap_or(false);
     m.repeat = match s.get("repeat").unwrap_or(str_new()) { "all" => Repeat::All, "one" => Repeat::One, _ => Repeat::Off };
     let mut places: Map<i64, i64> = Map::new();
     for i in 0..tracks.len() { places.insert(tracks[i].id, i); }
