@@ -12,18 +12,19 @@ enum Order { Fitting, Newest, MostPlayed, LeastPlayed, Forgotten }
 struct Plan {
     title: String, energy: Level, tempo: Level, tone: Level,
     genres: Vec<String>, avoid: Vec<String>, by: String, like: String, without: Vec<String>, // artists
+    album: String,                      // as written: the songs of that album, alone or with the rest of what was asked
     from: i64, to: i64, order: Order,
 }
 
 fn nothing() -> Plan {
     Plan { title: str_new(), energy: Level::Any, tempo: Level::Any, tone: Level::Any, genres: Vec::new(), avoid: Vec::new(),
-        by: str_new(), like: str_new(), without: Vec::new(), from: 0, to: 0, order: Order::Fitting }
+        by: str_new(), like: str_new(), without: Vec::new(), album: str_new(), from: 0, to: 0, order: Order::Fitting }
 }
 
 impl Plan {
     fn is_empty(&self) -> bool {
         is_any(&self.energy) && is_any(&self.tempo) && is_any(&self.tone) && self.genres.is_empty() && self.avoid.is_empty() &&
-            self.by == "" && self.like == "" && self.without.is_empty() && self.from == 0 && self.to == 0 && if let Order::Fitting = self.order { true } else { false }
+            self.by == "" && self.like == "" && self.without.is_empty() && self.album == "" && self.from == 0 && self.to == 0 && if let Order::Fitting = self.order { true } else { false }
     }
 }
 
@@ -84,11 +85,30 @@ fn understand(text: str, index: &Index) -> Plan {
         }
         if is_out { p.without.push(name.clone()); continue; }
         if p.by != "" || p.like != "" { continue; }
+        // "The Metallica album" asks for the album of that name, which the pass below hears.
+        if rest.contains(f" {f} album ") { continue; }
         let is_like = rest.contains(f" like {f} ") || rest.contains(f" similar to {f} ") || rest.contains(f" as {f} ");
         // A name that is also a usual word, such as "Rain" or "Love", needs "by" or "like" before it.
         if !is_like && !rest.contains(f" by {f} ") && !rest.contains(f" from {f} ") && is_usual(f) { continue; }
         if is_like { p.like = name.clone(); } else { p.by = name.clone(); }
         rest = rest.replace(f" {f} ", " ");
+    }
+    // An album is heard the same way: "from KPop Demon Hunters", or bare when its name is no usual word. The longest come
+    // first, so a soundtrack's name wins over an album whose name is one word of it.
+    if p.album == "" {
+        // "K pop" and "KPop" are the same name: the request and the album are both taken with their spaces out.
+        let tight = tight_of(rest);
+        for name in &index.album_names {
+            let f = text::fold(name);
+            let t = tight_of(f);
+            if f.len() < 3 || !tight.contains(t) { continue; }
+            let is_from = rest.contains(f" from {f} ") || rest.contains(f" the {f} ") || rest.contains(f" {f} soundtrack ") || rest.contains(f" {f} album ") || tight.contains(f"{t}soundtrack") || tight.contains(f"{t}album");
+            // One usual word, such as an album called "Golden", is only an album when asked for as one.
+            if !is_from && !f.contains(" ") && is_usual(f) { continue; }
+            p.album = name.clone();
+            rest = rest.replace(f" from {f} ", " ").replace(f" {f} ", " ");
+            break;
+        }
     }
     years(&mut p, rest);
     let words = text::words(rest);
@@ -121,6 +141,9 @@ fn title_of(text: str) -> String {
 }
 
 fn add(to: &mut Vec<String>, x: String) { if !to.contains(x) { to.push(x); } }
+
+/// The text with every space out, so that names are heard however they are spaced.
+fn tight_of(s: str) -> String { s.replace(" ", "") }
 
 fn is_usual(word: str) -> bool {
     for line in FEELINGS.lines() { if text::has(line.split("|")[0], word) { return true; } }
@@ -210,7 +233,7 @@ struct Feeling { title: String, energy: Level, tempo: Level, tone: Level, genres
 fn improve(plan: &Plan, f: &Feeling) -> Plan {
     let mut p = Plan { title: if is_name(f.title, plan.title) { f.title.clone() } else { plan.title.clone() }, energy: better(&f.energy, &plan.energy), tempo: better(&f.tempo, &plan.tempo),
         tone: better(&f.tone, &plan.tone), genres: plan.genres.slice(0, plan.genres.len()), avoid: plan.avoid.slice(0, plan.avoid.len()), by: plan.by.clone(), like: plan.like.clone(), without: plan.without.slice(0, plan.without.len()),
-        from: plan.from, to: plan.to, order: plan.order };
+        album: plan.album.clone(), from: plan.from, to: plan.to, order: plan.order };
     // An artist says more about what is wanted than a guess at the genre.
     if p.genres.is_empty() && p.by == "" && p.like == "" { for g in &f.genres { if !p.avoid.contains(g) { add(&mut p.genres, g.clone()); } } }
     p

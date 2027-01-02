@@ -439,7 +439,8 @@ Lose Yourself|Eminem|Hip Hop|2002|-9|171
 Wonderwall|Oasis|Rock|1995|-10|87
 Airbag|Radiohead|Rock|1997|-11|88
 Smells Like Teen Spirit|Nirvana|Rock|1991|-8|117
-Glory Box|Portishead|Trip Hop|1994|-17|60";
+Glory Box|Portishead|Trip Hop|1994|-17|60
+Rain|Teardrop|Electronic|2020|-20|100";
 
 fn test_search_and_mixes_in_the_window() {
     let mut w = sample(LIBRARY);
@@ -493,6 +494,9 @@ fn test_a_line_that_is_sung_is_found() {
     // The name still comes first.
     w.type_into("Search library", "takedown");
     assert(w.model.results.len() == 1 && w.model.results[0].title == "Takedown" && !w.has_text("Lyrics:"), "a hit in a name shows the artist, as before");
+    // A word that is a song's name, and also an artist's: the song is what is shown, not a mix of that artist.
+    w.type_into("Search library", "teardrop");
+    assert(!w.model.mind.is_mix && w.model.results[0].title == "Teardrop", "the song of that name comes first");
     // A word that is nowhere, in any name or any words.
     w.type_into("Search library", "xylophone");
     assert(w.model.results.is_empty() && w.has_text("No matching tracks"), "nothing there");
@@ -505,8 +509,9 @@ fn test_the_answer_of_a_service() {
     // The rules and the model of this Mac found a mix for this; the service is still waited for.
     w.type_into("Search library", "girls to the world and kalinka");
     w.model.mind.is_asking = true;
-    w.model.mind.offered = vec_of(13);
-    w.model.mind.offered.push(14);
+    // The two sung songs, by their place in the library.
+    w.model.mind.offered = vec_of(14);
+    w.model.mind.offered.push(15);
     let id = w.model.search_id;
     let inbox = w.inbox.clone();
     // An old answer does not count.

@@ -49,6 +49,7 @@ struct Index {
     sung: Vec<String>,
     artists: Vec<String>, genres: Vec<String>, albums: Vec<String>, // folded, for each song
     names: Vec<String>,                 // of the artists as they are written, the longest first
+    album_names: Vec<String>,           // of the albums as they are written, the longest first
     kinds: Vec<String>,                 // the genres as they are written, those of the most songs first
     kinds_folded: Vec<String>,          // in the same order
     years: Buffer<i64>, added: Buffer<i64>, plays: Buffer<i64>, played: Buffer<i64>,
@@ -153,7 +154,8 @@ impl Index {
         let kinds = kinds_of(songs);
         let kinds_folded = kinds.map(|k: &String| -> String { text::fold(k) });
         Index { ids: ids, places: places, text: bytes, size: at, starts: starts, words: words, word_starts: word_starts, sung: sung, artists: artists, genres: genres, albums: albums,
-            names: names_of(songs), kinds: kinds, kinds_folded: kinds_folded, years: years, added: added, plays: plays, played: played,
+            names: artist_names_of(songs), album_names: album_names_of(songs),
+            kinds: kinds, kinds_folded: kinds_folded, years: years, added: added, plays: plays, played: played,
             has_sound: has_sound, energy: energy, tempo: tempo, tone: tone, vocabulary: vocabulary, by_length: by_length }
     }
 
@@ -427,10 +429,18 @@ fn words_of(texts: &Vec<String>) -> Vec<String> {
     out
 }
 
-fn names_of(songs: &Vec<Song>) -> Vec<String> {
+fn artist_names_of(songs: &Vec<Song>) -> Vec<String> {
     let mut seen: Map<String, bool> = Map::new();
     let mut out: Vec<String> = Vec::new();
-    for s in songs { if s.artist != "" && !seen.contains(s.artist) { seen.insert(s.artist, true); out.push(s.artist.clone()); } }
+    for s in songs { if s.artist != "" && !seen.contains(s.artist.clone()) { seen.insert(s.artist.clone(), true); out.push(s.artist.clone()); } }
+    out.sort_by(|a: &String, b: &String| -> bool { a.len() > b.len() });
+    out
+}
+
+fn album_names_of(songs: &Vec<Song>) -> Vec<String> {
+    let mut seen: Map<String, bool> = Map::new();
+    let mut out: Vec<String> = Vec::new();
+    for s in songs { if s.album != "" && !seen.contains(s.album.clone()) { seen.insert(s.album.clone(), true); out.push(s.album.clone()); } }
     out.sort_by(|a: &String, b: &String| -> bool { a.len() > b.len() });
     out
 }

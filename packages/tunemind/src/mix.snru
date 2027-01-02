@@ -12,6 +12,7 @@ fn pick(index: &Index, plan: &Plan, count: i64, seed: i64, now: i64) -> Vec<i64>
     let mut found: Vec<Hit> = Vec::new();
     let n = index.len();
     let by = text::fold(plan.by);
+    let album = text::fold(plan.album);
     let example = Example::of(index, text::fold(plan.like));
     let wanted = plan.genres.map(|g: &String| -> String { text::fold(g) });
     let avoid = plan.avoid.map(|g: &String| -> String { text::fold(g) });
@@ -20,6 +21,7 @@ fn pick(index: &Index, plan: &Plan, count: i64, seed: i64, now: i64) -> Vec<i64>
     let mut best = 0;
     for i in 0..n {
         if by != "" && index.artists[i] != by && !text::has(index.artists[i], by) { continue; }
+        if album != "" && index.albums[i] != album { continue; }
         let mut is_out = false;
         for a in &without { if text::has(index.artists[i], a) { is_out = true; } }
         if is_out { continue; }
@@ -158,6 +160,7 @@ fn ready(index: &Index) -> Vec<Ready> {
         // Only the feeling and the history: a genre with such a name would narrow it.
         plan.genres = Vec::new();
         plan.by = str_new();
+        plan.album = str_new();
         plan.title = p[0].clone();
         out.push(Ready { name: p[0].clone(), about: p[1].replace("; in", ", in"), plan: plan });
     }

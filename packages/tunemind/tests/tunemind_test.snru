@@ -127,6 +127,27 @@ fn test_requests() {
     assert(tunemind::request::understand("xyzzy", &x).is_empty(), "nothing understood");
 }
 
+fn test_an_album_is_heard() {
+    let x = Index::new(&shelf());
+    // An album is heard bare, with "from", and with "the": the songs are then those of that album.
+    assert(tunemind::request::understand("the razors edge", &x).album == "The Razors Edge", "bare, two words that are no usual phrase");
+    assert(tunemind::request::understand("songs from The Razors Edge", &x).album == "The Razors Edge", "with from");
+    assert(!tunemind::request::understand("The Razors Edge soundtrack", &x).is_empty(), "a soundtrack of it");
+    // "Enter Sandman" is on "Metallica" by Metallica: the album is heard bare, and only its song is taken.
+    assert(tunemind::request::understand("the metallica album", &x).album == "Metallica", "an album named after its artist");
+    assert(mix(&x, "The Razors Edge") == "2" && mix(&x, "from Metallica") == "4", "only the songs of that album");
+    // The rest of what was asked still narrows it.
+    assert(mix(&x, "The Razors Edge, no hard rock") == "", "a kind that is not wanted leaves nothing of the album");
+    // A one-word album whose word is usual is not taken for an album by accident.
+    assert(tunemind::request::understand("calm metal", &x).album == "", "one usual word alone is no album");
+    // A name is heard however it is spaced: "k pop" is "KPop".
+    let mut s: Vec<Song> = shelf();
+    s.push(song(40, "Golden", "HUNTR X", "KPop Demon Hunters", "K-Pop", 2025));
+    let k = Index::new(&s);
+    assert(tunemind::request::understand("k pop demon hunters", &k).album == "KPop Demon Hunters", "spaced as typed");
+    assert(mix(&k, "KPop Demon Hunters") == "40", "and only its song");
+}
+
 fn mix(x: &Index, text: str) -> String { tunemind::mix::pick(x, &tunemind::request::understand(text, x), 4, 7, 0).map(|i: i64| -> String { int_to_str(i) }).join(",") }
 
 fn test_mixes() {
