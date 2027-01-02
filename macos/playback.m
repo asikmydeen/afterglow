@@ -265,7 +265,7 @@ static NSString *shortText(NSString *text, NSUInteger most) {
 static NSString *shortTag(NSString *text) { return shortText(text, 1024); }
 
 typedef void (*TagReceiver)(const char *title, const char *artist, const char *album, const char *albumArtist, const char *genre,
-                            int64_t track, int64_t disc, int64_t year, bool compilation);
+                            const char *composer, int64_t track, int64_t disc, int64_t year, bool compilation);
 
 // Core Audio normalizes the common Vorbis fields. These are the ones that it leaves out, and those of the other containers.
 // A TXXX frame, which FFmpeg writes for a compilation, has its name in the attributes.
@@ -278,6 +278,7 @@ static NSString *tagField(AVMetadataItem *item) {
                     @"itsk/aart": @"albumArtist", @"id3/tpe2": @"albumArtist", @"id3/tp2": @"albumArtist", @"vorb/albumartist": @"albumArtist",
                     @"vorb/album_artist": @"albumArtist", @"vorb/album%20artist": @"albumArtist",
                     @"itsk/%a9gen": @"genre", @"id3/tcon": @"genre", @"id3/tco": @"genre", @"vorb/genre": @"genre",
+                    @"itsk/%a9wrt": @"composer", @"id3/tcom": @"composer", @"id3/tcm": @"composer", @"vorb/composer": @"composer",
                     @"itsk/%a9day": @"date", @"id3/tdrc": @"date", @"id3/tyer": @"date", @"id3/tye": @"date", @"vorb/date": @"date", @"vorb/year": @"date",
                     @"id3/tdrl": @"released", @"itsk/cpil": @"compilation", @"id3/tcmp": @"compilation", @"id3/tcp": @"compilation",
                     @"vorb/compilation": @"compilation"} copy];
@@ -307,7 +308,8 @@ int64_t afterglow_audio_tags(const char *path, TagReceiver receive) {
         NSString *title = tagValue(common, AVMetadataCommonIdentifierTitle);
         NSString *artist = tagValue(common, AVMetadataCommonIdentifierArtist);
         NSString *album = tagValue(common, AVMetadataCommonIdentifierAlbumName);
-        NSString *albumArtist = nil, *genre = nil;
+        // There is no common identifier for the composer: it comes from the keys of each container, and the fallbacks below.
+        NSString *albumArtist = nil, *genre = nil, *composer = nil;
         int64_t track = 0, disc = 0, year = 0, released = 0;
         bool compilation = false;
         for (AVMetadataItem *item in asset.metadata) {
@@ -318,6 +320,7 @@ int64_t afterglow_audio_tags(const char *path, TagReceiver receive) {
             else if ([field isEqual:@"disc"] && !disc) disc = itemNumber(item);
             else if ([field isEqual:@"albumArtist"] && !albumArtist.length) albumArtist = text;
             else if ([field isEqual:@"genre"] && !genre.length) genre = text;
+            else if ([field isEqual:@"composer"] && !composer.length) composer = text;
             else if ([field isEqual:@"date"] && !year) year = yearOf(text);
             else if ([field isEqual:@"released"] && !released) released = yearOf(text);
             else if ([field isEqual:@"compilation"] && itemIsYes(item)) compilation = true;
@@ -329,6 +332,7 @@ int64_t afterglow_audio_tags(const char *path, TagReceiver receive) {
             if (!artist.length) artist = info[@"artist"];
             if (!album.length) album = info[@"album"];
             if (!genre.length) genre = info[@"genre"];
+            if (!composer.length) composer = info[@"composer"];
             if (!track) track = leadingNumber(info[@"track"]);
             if (!year) year = yearOf(info[@"date"]);
         }
@@ -339,6 +343,7 @@ int64_t afterglow_audio_tags(const char *path, TagReceiver receive) {
             if (!album.length) album = infoTag(info, @"album");
             if (!albumArtist.length) albumArtist = infoTag(info, @"album artist") ?: infoTag(info, @"albumartist") ?: infoTag(info, @"album_artist");
             if (!genre.length) genre = infoTag(info, @"genre"); // also the numbered genres of iTunes
+            if (!composer.length) composer = infoTag(info, @"composer");
             if (!year) year = yearOf(info[@"year"]) ?: yearOf(info[@"recorded date"]);
         }
         bool complete = true;
@@ -351,6 +356,7 @@ int64_t afterglow_audio_tags(const char *path, TagReceiver receive) {
             if (!album.length) album = info[@"album"];
             if (!albumArtist.length) albumArtist = info[@"album_artist"];
             if (!genre.length) genre = info[@"genre"];
+            if (!composer.length) composer = info[@"composer"];
             if (!track) track = leadingNumber(info[@"track"]);
             if (!disc) disc = leadingNumber(info[@"disc"]);
             if (!year) year = yearOf(info[@"date"]);
@@ -358,7 +364,8 @@ int64_t afterglow_audio_tags(const char *path, TagReceiver receive) {
         }
         if (!complete) return 2;
         receive(shortTag(title).UTF8String ?: "", shortTag(artist).UTF8String ?: "", shortTag(album).UTF8String ?: "",
-                shortTag(albumArtist).UTF8String ?: "", shortText(genre, 100).UTF8String ?: "", track, disc, year, compilation);
+                shortTag(albumArtist).UTF8String ?: "", shortText(genre, 100).UTF8String ?: "", shortTag(composer).UTF8String ?: "",
+                track, disc, year, compilation);
         return 0;
     }
 }

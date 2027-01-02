@@ -100,7 +100,7 @@ INSERT INTO library_migrations(name) VALUES('retire_factory_samples_v1');";
 
 // `tags_read` is the TAGS_VERSION that last read this file. Tracks from earlier releases have a lower one,
 // and a rescan fills them in. Reading further fields later needs only a higher TAGS_VERSION.
-const TAGS_VERSION: i64 = 2;
+const TAGS_VERSION: i64 = 3;
 const NUMBER_TRACKS: str = "ALTER TABLE tracks ADD COLUMN number INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE tracks ADD COLUMN disc INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE tracks ADD COLUMN tags_read INTEGER NOT NULL DEFAULT 0;
@@ -122,6 +122,10 @@ fn has_migrated(db: Ptr, name: str) -> Result<bool, String> {
 const SHORTEN_TAGS: str = "UPDATE albums SET title=substr(title,1,1024), artist=substr(artist,1,1024) WHERE length(title)>1024 OR length(artist)>1024;
 UPDATE tracks SET title=substr(title,1,1024), artist=substr(artist,1,1024) WHERE length(title)>1024 OR length(artist)>1024;
 INSERT INTO library_migrations(name) VALUES('shorten_tags_v1');";
+
+/// The composer, as the file says it. Files read before this are read again, by `TAGS_VERSION`.
+const COMPOSER_V1: str = "ALTER TABLE tracks ADD COLUMN composer TEXT NOT NULL DEFAULT '';
+INSERT INTO library_migrations(name) VALUES('composer_v1');";
 
 // What a file says about its album is kept beside the track, so that grouping depends on the tracks alone and not on their order:
 // `album_title` and `credit` as written, `album_key`, `credit_key` as `name_key` has them. `credit` is the album artist when
@@ -180,7 +184,7 @@ fn identify_albums(db: Ptr) -> Result<(), String> {
         let q = prepare(db, "SELECT a.id,a.title,a.artist,EXISTS(SELECT 1 FROM folder_albums f WHERE f.album=a.id) FROM albums a ORDER BY a.id")?;
         while next_row(db, &q)? {
             found.push(Album { id: sqlite3_column_int64(&q, 0), title: column_text(db, &q, 1)?, artist: column_text(db, &q, 2)?,
-                art: 0, count: sqlite3_column_int64(&q, 3), cover: str_new() });
+                art: 0, count: sqlite3_column_int64(&q, 3), cover: str_new(), composer: str_new() });
         }
     }
     for album in found {
@@ -211,6 +215,7 @@ fn migrate_library(db: Ptr) -> Result<(),String> {
     migrate(db, "describe_tracks_v1", DESCRIBE_TRACKS)?;
     migrate(db, "lyrics_v1", LYRICS)?;
     migrate(db, "lyrics_v2", LYRICS_SKIP)?;
+    migrate(db, "composer_v1", COMPOSER_V1)?;
     identify_albums(db)?;
     commit(db)
 }
@@ -286,12 +291,29 @@ fn column_text(db: Ptr, statement: &Statement, column: i32) -> Result<String, St
     Result::Ok(value)
 }
 
+/// Whether the tracks table has its column for the composer. It is not there in a library whose upgrade did not finish.
+fn has_composer(db: Ptr) -> bool {
+    let q = prepare(db, "SELECT count(*) FROM pragma_table_info('tracks') WHERE name='composer'").unwrap();
+    if !next_row(db, &q).unwrap() { return false; }
+    sqlite3_column_int64(&q, 0) > 0
+}
+
 fn albums(db: Ptr) -> Result<Vec<Album>, String> {
-    let q = prepare(db, "SELECT a.id,a.title,a.artist,a.art,(SELECT count(*) FROM tracks t WHERE t.album=a.id),coalesce(c.path,'') FROM albums a LEFT JOIN album_covers c ON c.album=a.id ORDER BY a.id")?;
+    // The composer of an album is the one most of its tracks name. A library whose upgrade failed is still read with
+    // the columns it has, so the composer is only asked for when its column is there.
+    let sql = if has_composer(db) {
+        "SELECT a.id,a.title,a.artist,a.art,(SELECT count(*) FROM tracks t WHERE t.album=a.id),coalesce(c.path,''),
+        coalesce((SELECT t.composer FROM tracks t WHERE t.album=a.id AND t.composer<>'' GROUP BY t.composer ORDER BY count(*) DESC, t.composer LIMIT 1), '')
+        FROM albums a LEFT JOIN album_covers c ON c.album=a.id ORDER BY a.id"
+    } else {
+        "SELECT a.id,a.title,a.artist,a.art,(SELECT count(*) FROM tracks t WHERE t.album=a.id),coalesce(c.path,''),''
+        FROM albums a LEFT JOIN album_covers c ON c.album=a.id ORDER BY a.id"
+    };
+    let q = prepare(db, sql)?;
     let mut items: Vec<Album> = Vec::new();
     while next_row(db, &q)? {
         items.push(Album { id: sqlite3_column_int64(&q, 0), title: column_text(db, &q, 1)?, artist: column_text(db, &q, 2)?,
-            art: sqlite3_column_int64(&q, 3), count: sqlite3_column_int64(&q, 4), cover: column_text(db, &q, 5)? });
+            art: sqlite3_column_int64(&q, 3), count: sqlite3_column_int64(&q, 4), cover: column_text(db, &q, 5)?, composer: column_text(db, &q, 6)? });
     }
     Result::Ok(items)
 }
@@ -423,6 +445,45 @@ fn artist_tracks(db: Ptr, name: str) -> Result<Vec<Track>, String> {
         }
     }
     if items.is_empty() { return Result::Err(str_from("Artist not found")); }
+    Result::Ok(items)
+}
+
+/// The tracks with music by one person, alone or with others. A name without case or accents still finds them.
+fn composer_tracks(db: Ptr, name: str) -> Result<Vec<Track>, String> {
+    if !has_composer(db) { return Result::Err(str_from("Composer not found")); }
+    let wanted = name_key(name)?;
+    // The composer is not a field of `Track`, so the ids are found first, and the tracks then read in the order of the albums.
+    let credits = prepare(db, "SELECT id,composer FROM tracks WHERE composer<>''")?;
+    let mut ids: Vec<i64> = Vec::new();
+    while next_row(db, &credits)? {
+        let id = sqlite3_column_int64(&credits, 0);
+        for person in people(column_text(db, &credits, 1)?)? {
+            if name_key(person)? == wanted { ids.push(id); break; }
+        }
+    }
+    if ids.is_empty() { return Result::Err(str_from("Composer not found")); }
+    let q = prepare(db, track_query("tracks t", format("WHERE t.id IN ({}) ORDER BY t.album, {}", [ids.map(|i: i64| -> String { int_to_str(i) }).join(","), str_from(ALBUM_ORDER)])))?;
+    track_rows(db, &q)
+}
+
+/// The people whose music the library holds, each with the tracks they are on. Sorted as `artists` is.
+fn composers(db: Ptr) -> Result<Vec<Artist>, String> {
+    if !has_composer(db) { return Result::Ok(Vec::new()); }
+    let q = prepare(db, "SELECT composer FROM tracks WHERE composer<>''")?;
+    let mut found: Vec<Named> = Vec::new();
+    let mut counts: Map<String, i64> = Map::new();
+    let mut names: Map<String, String> = Map::new();
+    while next_row(db, &q)? {
+        for person in people(column_text(db, &q, 0)?)? {
+            let key = name_key(&person)?;
+            if !counts.contains(&key) { names.insert(&key, person); }
+            counts.insert(&key, counts.get_or(&key, 0) + 1);
+        }
+    }
+    for key in counts.keys() { found.push(Named { key: key.clone(), artist: Artist { name: names.get(&key), count: counts.get(&key) } }); }
+    found.sort_by(|a: &Named, b: &Named| -> bool { a.key < b.key || a.key == b.key && a.artist.name < b.artist.name });
+    let mut items: Vec<Artist> = Vec::new();
+    for entry in found { items.push(entry.artist); }
     Result::Ok(items)
 }
 
@@ -965,7 +1026,7 @@ fn set_facts(db: Ptr, track: i64, path: str, artist: str, tags: &sound::Tags, st
     let album_artist = name_key(tags.album_artist)?;
     let credit = if album_artist != "" { tags.album_artist.clone() } else if artist == NO_ARTIST { str_new() } else { lead_artist(artist) };
     let q = prepare(db, "UPDATE tracks SET number=?2,disc=?3,genre=?4,year=?5,compilation=?6,album_title=?7,album_key=?8,folder=?9,
-        by_album_artist=?10,credit=?11,credit_key=?12,modified=?13,size=?14,tags_read=?15,place='' WHERE id=?1")?;
+        by_album_artist=?10,credit=?11,credit_key=?12,modified=?13,size=?14,tags_read=?15,composer=?16,place='' WHERE id=?1")?;
     bind_int(db, &q, 1, track)?;
     bind_int(db, &q, 2, tags.track)?;
     bind_int(db, &q, 3, tags.disc)?;
@@ -981,6 +1042,7 @@ fn set_facts(db: Ptr, track: i64, path: str, artist: str, tags: &sound::Tags, st
     bind_int(db, &q, 13, stamp.modified)?;
     bind_int(db, &q, 14, stamp.size)?;
     bind_int(db, &q, 15, TAGS_VERSION)?;
+    bind_text(db, &q, 16, tags.composer)?;
     finish(db, &q)?;
     Result::Ok(Share { key: key, folder: folder })
 }
@@ -1733,7 +1795,9 @@ fn test_number_migration_keeps_an_existing_library() {
         assert(mine.len() == 2 && mine[0].id == 9 && mine[1].id == 4, "the playlist keeps its members and their order");
         assert(folder_album(db, "/Music/Folder", "Folder", "Local files").unwrap() == 5, "the folder keeps its album");
         assert(unread(db) == 3, "every earlier import awaits a rescan");
-        assert(count_rows(db, "SELECT count(*) FROM library_migrations") == 7, "each migration ran once");
+        assert(count_rows(db, "SELECT count(*) FROM library_migrations") == 8, "each migration ran once");
+        // The composer came last: its column is there, and blank until a rescan reads the files again.
+        assert(count_rows(db, "SELECT count(*) FROM tracks WHERE composer<>''") == 0 && count_rows(db, "SELECT count(*) FROM pragma_table_info('tracks')") == 26, "the column for the composer is added, and nothing is in it yet");
         close(db);
     }
     let db = open(path).unwrap();
@@ -1801,6 +1865,36 @@ fn test_artists_are_people() {
     assert(artist_tracks(db, "a.r. rahman").unwrap().len() == 3 && artist_tracks(db, "Nobody").is_err(), "a name matches without case, and an unknown one is not found");
     let _ = (together, alone, guest);
     close(db);
+}
+
+fn test_composers_are_people_too() {
+    let db = open(":memory:").unwrap();
+    let film = add_album(db, "Film", "Singers", -1).unwrap();
+    let one = numbered(db, film, "One", "Singer A", 0, 1);
+    let two = numbered(db, film, "Two", "Singer B", 0, 2);
+    let three = numbered(db, film, "Three", "Singer C", 0, 3);
+    let other = add_album(db, "Other", "Singers", -1).unwrap();
+    let four = numbered(db, other, "Four", "Singer D", 0, 1);
+    let ids = [one, two, three, four];
+    let writers = ["Ilaiyaraaja", "Ilaiyaraaja", "Sean Roldan, Ilaiyaraaja", "Sean Roldan"];
+    for i in 0..len(ids) { composed(db, ids[i], writers[i]); }
+    let names = composers(db).unwrap();
+    let mut joined: Vec<String> = Vec::new();
+    for a in names { joined.push(format("{}:{}", [a.name.clone(), int_to_str(a.count)])); }
+    assert(joined.join(" ") == "Ilaiyaraaja:3 Sean Roldan:2", "each composer counts every track they are on, alone or with another");
+    assert(titles(composer_tracks(db, "ilaiyaraaja").unwrap()) == "One Two Three", "one composer has the tracks they share, found without case");
+    assert(composer_tracks(db, "Nobody").is_err(), "an unknown one is not found");
+    let shelf = albums(db).unwrap();
+    assert(shelf[0].composer == "Ilaiyaraaja" && shelf[1].composer == "Sean Roldan", "an album takes the composer most of its tracks name");
+    close(db);
+}
+
+/// Notes who wrote a track, as a rescan would.
+fn composed(db: Ptr, track: i64, composer: str) {
+    let q = prepare(db, "UPDATE tracks SET composer=?2 WHERE id=?1").unwrap();
+    bind_int(db, &q, 1, track).unwrap();
+    bind_text(db, &q, 2, str_from(composer)).unwrap();
+    finish(db, &q).unwrap();
 }
 
 fn test_album_order_and_browsing() {

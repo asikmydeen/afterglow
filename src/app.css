@@ -47,6 +47,10 @@
 .collection-title, .dialog-title { font-family: 'Bricolage Grotesque', sans-serif; font-size: 23px; font-weight: 700; letter-spacing: -0.6px }
 .collection-meta { gap: 10px; align-items: center }
 .artist-meta { color: #ddd0db; font-size: 12px; min-width: 0 }
+/* A quiet link in the album heading, such as who wrote the music: it shows that it can be pressed when the pointer is over it. */
+.as-link { transition: opacity 140ms }
+.as-link:hover { opacity: 0.82; text-decoration: underline }
+.as-link:active { opacity: 0.6 }
 .collection-select, .output-select, .input { border: 1px solid #554656; border-radius: 7px; color: #f4eaf1; background: #312a35; font-size: 12px; padding: 6px 8px }
 .collection-select { max-width: 157px }
 .output-select { max-width: 178px; margin-left: 12px; padding-left: 9px; border-left: 1px solid #504454; border-radius: 0 }

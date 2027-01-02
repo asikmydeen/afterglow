@@ -150,7 +150,9 @@ fn load(m: &mut Model, file: String) {
 
 fn pause(m: &mut Model) {
     m.deck.player.pause();
-    if m.loaded { m.elapsed = m.deck.player.position(); }
+    // While the player is on the track the model shows, where it is is where the model is. If it has moved on, the
+    // place belongs to the next song, and the message that moves the model on will say where that is.
+    if m.loaded && on_the_shown_track(m) { m.elapsed = m.deck.player.position(); }
     m.deck.wanted = false;
     m.pending = false;
     m.playing = false;
@@ -184,9 +186,21 @@ fn let_down(m: &mut Model, inbox: &Inbox<Msg>) {
     inbox.send_later(async { sleep_ms(33); Msg::Settle(generation) });
 }
 
+/// Whether the player is still on the track the model shows. In the moment between the player moving on to the next
+/// track and the message saying so, the two disagree: the model is a step behind. A seek or a pause then is for the
+/// track that is heard, and must not reopen the one before it.
+fn on_the_shown_track(m: &Model) -> bool {
+    if m.deck.now <= 0 || m.deck.ended { return false; }
+    let heard = m.deck.player.track();
+    heard == m.deck.now
+}
+
 /// Before a track has started this is where it will.
 fn seek(m: &mut Model, ms: i64) {
     if m.at < 0 { return; }
+    // The player has moved on and the message has not come: the place asked for belongs to a song that is over.
+    let heard = m.deck.player.track();
+    if heard > 0 && heard != m.deck.now { return; }
     m.elapsed = max(0, min(ms, m.duration));
     quiet(m);
     // The reader asked to be elsewhere in the song, so the words go with them, to the line there.

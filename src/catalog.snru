@@ -1,6 +1,6 @@
 use std::vec::Vec;
 
-struct Album { id: i64, title: String, artist: String, art: i64, count: i64, cover: String }
+struct Album { id: i64, title: String, artist: String, art: i64, count: i64, cover: String, composer: String }
 /// `number` and `disc` are 0 when the recording does not say them.
 /// `people` names each person of a credit with several, and is empty for one artist or none known.
 struct Track { id: i64, album: i64, number: i64, disc: i64, title: String, artist: String, path: String, duration: i64, art: i64, cover: String, people: Vec<String> }

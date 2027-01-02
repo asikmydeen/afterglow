@@ -10,6 +10,7 @@ use std::vec::Vec;
 struct Library {
     albums: Vec<Album>, artists: Vec<Artist>, playlists: Vec<Playlist>, tracks: Vec<Track>,
     kind: String, id: i64, artist: String,
+    is_composers: bool, // the names in `artists` are composers, not performers: the Composers tab
 }
 
 struct ImportPage { library: Library, summary: String, play: String }
@@ -52,7 +53,7 @@ enum Msg {
     // Asks for the words of the next song that has none.
     SeekWords,
     ChooseCover, PickedCover(i64, Maybe<String>), RenamePlaylist, DeletePlaylist, ConfirmDelete(i64),
-    ImportReady(Result<ImportPage, String>), ClearNotice, BrowseArtist(String), Refresh, Rescanned(Result<client::Rescan, String>),
+    ImportReady(Result<ImportPage, String>), ClearNotice, BrowseArtist(String), BrowseComposer(String), Refresh, Rescanned(Result<client::Rescan, String>),
     PlayNext(Track), Enqueue(Track), Dequeue(i64), MoveInQueue(i64, i64), ClearQueue,
     RemoveTrack(Track), ConfirmRemoveTrack(i64), RemoveAlbum(i64), ConfirmRemoveAlbum(i64), Removed(i64, i64, Result<Library, String>),
     Dropped(Vec<String>), Opened(Vec<String>), Save, Poll(i64), Polled(i64, Result<client::ImportProgress, String>),
@@ -62,7 +63,7 @@ fn start(endpoint: &Endpoint, albums: Vec<Album>, playlists: Vec<Playlist>) -> M
     let id = if albums.len() > 0 { albums[0].id } else { 0 };
     Model {
         library: Library { albums: albums, artists: Vec::new(), playlists: playlists, tracks: Vec::new(),
-                           kind: str_from("album"), id: id, artist: str_new() },
+                           kind: str_from("album"), id: id, artist: str_new(), is_composers: false },
         endpoint: endpoint.clone(), choose_import: import_picker::choose, choosing: false,
         queue: Vec::new(), at: -1, elapsed: 0, scrub: -1, duration: 0,
         volume: 65, previous_volume: 65, loaded: false, playing: false, pending: false, generation: 0, deck: deck::open(), busy: false, error: str_from(""), notice: str_from(""),
@@ -81,8 +82,11 @@ fn shelf_page(endpoint: &Endpoint, kind: str, id: i64, artist: str) -> Result<Li
     let playlists = client::playlists(endpoint)?;
     let mut artists: Vec<Artist> = Vec::new();
     let mut name = str_from(artist);
+    // The Composers tab is the artist page, with the people whose music it is in place of the performers.
+    let composers = kind == "composer";
+    let kind = if composers { str_from("artist") } else { str_from(kind) };
     if kind == "artist" {
-        artists = client::artists(endpoint)?;
+        artists = if composers { client::composers(endpoint)? } else { client::artists(endpoint)? };
         // The last track of an artist can be gone by now.
         let mut is_there = false;
         for a in &artists { if a.name == name { is_there = true; } }
@@ -94,10 +98,10 @@ fn shelf_page(endpoint: &Endpoint, kind: str, id: i64, artist: str) -> Result<Li
     // A mix is no collection of the service: `smart::open_card` has its tracks.
     if kind == "song" { rows = client::all_tracks(endpoint)?; }
     else if kind == "mix" {}
-    else if kind == "artist" { if name != "" { rows = client::artist_tracks(endpoint, name)?; } }
+    else if kind == "artist" { if name != "" { rows = if composers { client::composer_tracks(endpoint, name)? } else { client::artist_tracks(endpoint, name)? }; } }
     else if first != 0 { rows = client::tracks(endpoint, kind, first)?; }
     Result::Ok(Library { albums: albums, artists: artists, playlists: playlists, tracks: rows,
-                         kind: str_from(kind), id: first, artist: name })
+                         kind: str_from(kind), id: first, artist: name, is_composers: composers })
 }
 
 /// `opens` when the user opened these files with Afterglow, and wants to hear them.
@@ -327,6 +331,14 @@ fn handle(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
             begin(m, "Loading tracks…");
             let endpoint = m.endpoint.clone();
             inbox.send_later(async { Msg::Ready(shelf_page(&endpoint, "artist", 0, name)) });
+        }
+        // The Composers tab is the artist page with the people whose music it is.
+        Msg::BrowseComposer(name) => {
+            if m.busy || m.editor != "" { return; }
+            reset_browse(m);
+            begin(m, "Loading tracks…");
+            let endpoint = m.endpoint.clone();
+            inbox.send_later(async { Msg::Ready(shelf_page(&endpoint, "composer", 0, name)) });
         }
         Msg::Refresh => {
             if m.busy || m.editor != "" { return; }
@@ -640,13 +652,24 @@ fn handle(m: &mut Model, msg: Msg, inbox: &Inbox<Msg>) {
 fn collection_title(library: &Library) -> String {
     if library.kind == "song" { return str_from("Songs"); }
     if library.kind == "mix" { return str_from("Mixes"); }
-    if library.kind == "artist" { return if library.artist == "" { str_from("Artists") } else { library.artist.clone() }; }
+    if library.kind == "artist" {
+        if library.artist != "" { return library.artist.clone(); }
+        return if library.is_composers { str_from("Composers") } else { str_from("Artists") };
+    }
     if library.kind == "album" {
         for a in library.albums { if a.id == library.id { return a.title.clone(); } }
     } else {
         for p in library.playlists { if p.id == library.id { return p.title.clone(); } }
     }
     str_from(if library.kind == "album" { "Albums" } else { "Playlists" })
+}
+
+/// The composer of the album in view, as most of its tracks name them.
+fn collection_composer(library: &Library) -> String {
+    if library.kind == "album" {
+        for a in library.albums { if a.id == library.id { return a.composer.clone(); } }
+    }
+    str_new()
 }
 
 fn collection_artist(library: &Library) -> String {
@@ -769,7 +792,8 @@ fn view(m: &Model) -> Ui<Msg> {
 fn shelf_tab(m: &Model, name: str, kind: str, blocked: bool) -> Ui<Msg> {
     ui {
         button(label = format("Browse {}", [str_from(name).to_lower()]), class = if m.library.kind == kind { "tab chosen" } else { "tab" },
-               disabled = blocked, on_click = if kind == "artist" { Msg::BrowseArtist(str_new()) } else if kind == "mix" { Msg::OpenMix(str_new()) } else { Msg::Browse(str_from(kind), 0) }) { text(name) }
+               disabled = blocked,
+               on_click = if kind == "artist" { Msg::BrowseArtist(str_new()) } else if kind == "composer" { Msg::BrowseComposer(str_new()) } else if kind == "mix" { Msg::OpenMix(str_new()) } else { Msg::Browse(str_from(kind), 0) }) { text(name) }
     }
 }
 
@@ -789,9 +813,10 @@ fn album_card(a: &Album, is_open: bool, blocked: bool) -> Ui<Msg> {
     }
 }
 
-fn artist_card(a: &Artist, is_open: bool, blocked: bool) -> Ui<Msg> {
+fn artist_card(a: &Artist, is_open: bool, blocked: bool, is_composer: bool) -> Ui<Msg> {
     ui {
-        button(label = format("Open {}", [a.name.clone()]), disabled = blocked, on_click = Msg::BrowseArtist(a.name.clone()),
+        button(label = format("Open {}", [a.name.clone()]), disabled = blocked,
+               on_click = if is_composer { Msg::BrowseComposer(a.name.clone()) } else { Msg::BrowseArtist(a.name.clone()) },
                class = if is_open { "shelf-card selected-art" } else { "shelf-card" }) {
             row(class = "shelf-entry") {
                 row(class = "playlist-tile") { icon("user") }
@@ -842,16 +867,17 @@ fn shelf(m: &Model, blocked: bool) -> Ui<Msg> {
                 row(class = "tab-row") {
                     shelf_tab(m, "Albums", "album", blocked)
                     shelf_tab(m, "Artists", "artist", blocked)
-                    shelf_tab(m, "Songs", "song", blocked)
+                    shelf_tab(m, "Composers", "composer", blocked)
                 }
                 row(class = "tab-row") {
+                    shelf_tab(m, "Songs", "song", blocked)
                     shelf_tab(m, "Playlists", "playlist", blocked)
                     shelf_tab(m, "Mixes", "mix", blocked)
                 }
             }
             if m.library.kind == "artist" {
-                list(label = "Artists", row_height = 50, class = "shelf-scroll") {
-                    for i in 0..m.library.artists.len() key m.library.artists[i].name { artist_card(&m.library.artists[i], here && m.library.artists[i].name == m.library.artist, blocked) }
+                list(label = if m.library.is_composers { str_from("Composers") } else { str_from("Artists") }, row_height = 50, class = "shelf-scroll") {
+                    for i in 0..m.library.artists.len() key m.library.artists[i].name { artist_card(&m.library.artists[i], here && m.library.artists[i].name == m.library.artist, blocked, m.library.is_composers) }
                 }
             } else if m.library.kind == "playlist" {
                 list(label = "Playlists", row_height = 50, class = "shelf-scroll") {
@@ -887,6 +913,11 @@ fn track_browser(m: &Model, rows: &Vec<Track>) -> Ui<Msg> {
                     text(title, class = "collection-title", line_clamp = 1)
                     row(class = "collection-meta") {
                         if collection && collection_artist(&m.library) != "" { text(collection_artist(&m.library), class = "artist-meta", line_clamp = 1) }
+                        // Who wrote the music, when the files say: a link to everything they wrote.
+                        if collection && collection_composer(&m.library) != "" {
+                            button(label = format("Music by {}", [collection_composer(&m.library)]), class = "artist-meta as-link",
+                                   on_click = Msg::BrowseComposer(collection_composer(&m.library))) { text(format("Music by {}", [collection_composer(&m.library)])) }
+                        }
                         if !m.searching && m.search_error == "" {
                             text(if search && !is_mix && rows.len() == smart::FOUND { format("First {} matches", [int_to_str(rows.len())]) } else { track_count(rows.len()) }, class = "muted")
                             if search && m.mind.is_thinking { text("Finding the mood…", class = "artist-meta") }
@@ -1157,7 +1188,7 @@ fn window(m: Model) -> std::ui::test::Window<Model, Msg> {
 fn fixture(count: i64) -> Model {
     let endpoint = Endpoint { url: str_from("http://127.0.0.1:0"), token: str_from("ui-test") };
     let mut albums: Vec<Album> = Vec::new();
-    albums.push(Album { id: 7, title: str_from("UI test album"), artist: str_from("Test artist"), art: 0, count: count, cover: str_new() });
+    albums.push(Album { id: 7, title: str_from("UI test album"), artist: str_from("Test artist"), art: 0, count: count, cover: str_new(), composer: str_new() });
     let mut playlists: Vec<Playlist> = Vec::new();
     playlists.push(Playlist { id: 5, title: str_from("Favourites"), count: 0, art: -1, cover: str_new() });
     let mut m = start(&endpoint, albums, playlists);
@@ -1166,6 +1197,23 @@ fn fixture(count: i64) -> Model {
                                       path: str_from("/afterglow-missing-test-song.wav"), duration: 92000, art: 0, cover: str_new(), people: Vec::new() });
     }
     m
+}
+
+fn test_the_album_page_names_who_wrote_the_music() {
+    let mut m = fixture(2);
+    m.library.albums[0].composer = str_from("Ilaiyaraaja");
+    let mut w = window(m);
+    w.refresh();
+    assert(w.has_text("Music by Ilaiyaraaja"), "the album heading says who wrote the music");
+    // Pressing it opens the list of that composer's tracks.
+    w.click("Music by Ilaiyaraaja");
+    // There is no service behind the fixture, so the load fails: the failure says the composer's page was asked for.
+    assert(w.model.error != "" && !w.model.busy, "and it asks for the composer");
+    // An album whose files say nothing has no line.
+    w.model.busy = false;
+    w.model.library.albums[0].composer = str_new();
+    w.refresh();
+    assert(!w.has_text("Music by Ilaiyaraaja"), "and no line when nobody is named");
 }
 
 fn test_virtual_track_library() {

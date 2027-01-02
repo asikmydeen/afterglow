@@ -46,6 +46,12 @@ fn tracks(e: &Endpoint, kind: str, id: i64) -> Result<Vec<Track>, String> {
 /// Track artists, sorted without regard to case.
 fn artists(e: &Endpoint) -> Result<Vec<Artist>, String> { wire::artists(call(e, "GET", "/artists", "")?) }
 
+fn composers(e: &Endpoint) -> Result<Vec<Artist>, String> { wire::artists(call(e, "GET", "/composers", "")?) }
+
+fn composer_tracks(e: &Endpoint, name: str) -> Result<Vec<Track>, String> {
+    wire::tracks(call(e, "GET", format("/tracks?kind=composer&name={}", [std::http::encode(name)]), "")?)
+}
+
 fn artist_tracks(e: &Endpoint, name: str) -> Result<Vec<Track>, String> {
     wire::tracks(call(e, "GET", format("/tracks?kind=artist&name={}", [std::http::encode(name)]), "")?)
 }

@@ -14,9 +14,10 @@ fn optional_cover(fields: &Vec<String>, column: i64) -> String {
     str_new()
 }
 
+/// The composer is the sixth field, and the cover, when there is one, the seventh.
 fn album(a: &Album) -> String {
-    with_cover(format("{}\t{}\t{}\t{}\t{}", [int_to_str(a.id), std::http::encode(a.title), std::http::encode(a.artist),
-        int_to_str(a.art), int_to_str(a.count)]), a.cover)
+    with_cover(format("{}\t{}\t{}\t{}\t{}\t{}", [int_to_str(a.id), std::http::encode(a.title), std::http::encode(a.artist),
+        int_to_str(a.art), int_to_str(a.count), std::http::encode(a.composer)]), a.cover)
 }
 
 fn playlist(p: &Playlist) -> String {
@@ -52,9 +53,10 @@ fn albums(body: str) -> Result<Vec<Album>, String> {
     let mut out: Vec<Album> = Vec::new();
     for line in body.lines() {
         let f = line.split("\t");
-        if f.len() < 5 || f.len() > 6 { return Result::Err(str_from("Invalid album record.")); }
+        // Five fields is a record from before the composer was sent; then the cover is not there either.
+        if f.len() < 5 || f.len() > 7 { return Result::Err(str_from("Invalid album record.")); }
         out.push(Album { id: number(f[0])?, title: std::http::decode(f[1]), artist: std::http::decode(f[2]),
-            art: number(f[3])?, count: number(f[4])?, cover: optional_cover(&f, 5) });
+            art: number(f[3])?, count: number(f[4])?, composer: if f.len() >= 6 { std::http::decode(f[5]) } else { str_new() }, cover: optional_cover(&f, 6) });
     }
     Result::Ok(out)
 }
@@ -160,4 +162,11 @@ fn test_legacy_wire_records_keep_art_palette() {
     let p = playlists("5\tPlaylist\t1").unwrap();
     assert(a[0].cover == "" && a[0].art == 4 && t[0].cover == "" && t[0].art == 4, "existing album and track records keep their sleeve colors");
     assert(p[0].cover == "" && p[0].art == -1 && p[0].count == 1, "an older playlist has no preview artwork");
+    // The composer is the sixth field, before the cover: it comes through with a cover and without one.
+    let written = album(&Album { id: 2, title: str_from("Film"), artist: str_from("Singers"), art: 1, count: 3, cover: str_new(), composer: str_from("Ilaiyaraaja") });
+    let read = albums(written).unwrap();
+    assert(read[0].composer == "Ilaiyaraaja" && read[0].cover == "", "the composer, with no cover");
+    let with_cover = album(&Album { id: 2, title: str_from("Film"), artist: str_from("Singers"), art: 1, count: 3, cover: str_from("/c.jpg"), composer: str_from("Ilaiyaraaja") });
+    let again = albums(with_cover).unwrap();
+    assert(again[0].composer == "Ilaiyaraaja" && again[0].cover == "/c.jpg", "the composer, before the cover");
 }

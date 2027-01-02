@@ -14,7 +14,7 @@ fn playlist_extensions() -> str { "m3u,m3u8" }
 fn is_playlist(path: str) -> bool { playlist_extensions().split(",").contains(std::path::extension(path).to_lower()) }
 
 extern fn afterglow_audio_duration(path: CStr, error: Ptr, capacity: i64) -> i64;
-extern fn afterglow_audio_tags(path: CStr, receive: fn(Ptr, Ptr, Ptr, Ptr, Ptr, i64, i64, i64, bool)) -> i64;
+extern fn afterglow_audio_tags(path: CStr, receive: fn(Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, i64, i64, i64, bool)) -> i64;
 extern fn afterglow_file_stamp(path: CStr, stamp: Ptr) -> bool;
 extern fn afterglow_audio_cover(path: CStr, embedded: bool, directory: CStr, receive: fn(Ptr, Ptr));
 extern fn afterglow_decode(path: CStr, ticket: i64, receive: fn(Ptr, Ptr));
@@ -33,10 +33,10 @@ fn duration(path: str) -> Result<i64, String> {
 }
 
 /// Texts are empty and numbers 0 when the file does not say them. `genre` is as the file has it.
-struct Tags { title: String, artist: String, album: String, album_artist: String, genre: String, track: i64, disc: i64, year: i64, compilation: bool }
+struct Tags { title: String, artist: String, album: String, album_artist: String, genre: String, composer: String, track: i64, disc: i64, year: i64, compilation: bool }
 
 fn no_tags() -> Tags {
-    Tags { title: str_new(), artist: str_new(), album: str_new(), album_artist: str_new(), genre: str_new(), track: 0, disc: 0, year: 0, compilation: false }
+    Tags { title: str_new(), artist: str_new(), album: str_new(), album_artist: str_new(), genre: str_new(), composer: str_new(), track: 0, disc: 0, year: 0, compilation: false }
 }
 
 enum Reading {
@@ -50,12 +50,13 @@ fn read_tags(path: str) -> Reading {
     let mut tags = no_tags();
     let status = {
         let result = &mut tags;
-        afterglow_audio_tags(cstr_from(path), |title: Ptr, artist: Ptr, album: Ptr, album_artist: Ptr, genre: Ptr, track: i64, disc: i64, year: i64, compilation: bool| {
+        afterglow_audio_tags(cstr_from(path), |title: Ptr, artist: Ptr, album: Ptr, album_artist: Ptr, genre: Ptr, composer: Ptr, track: i64, disc: i64, year: i64, compilation: bool| {
             result.title = str_from(ptr_read_str(title));
             result.artist = str_from(ptr_read_str(artist));
             result.album = str_from(ptr_read_str(album));
             result.album_artist = str_from(ptr_read_str(album_artist));
             result.genre = str_from(ptr_read_str(genre));
+            result.composer = str_from(ptr_read_str(composer));
             result.track = track;
             result.disc = disc;
             result.year = year;

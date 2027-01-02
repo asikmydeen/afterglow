@@ -47,6 +47,13 @@ fn artists(db: Ptr) -> Result<String, String> {
     Result::Ok(body)
 }
 
+fn composers(db: Ptr) -> Result<String, String> {
+    let rows = store::composers(db)?;
+    let mut body = str_new();
+    for i in 0..rows.len() { line(&mut body, wire::artist(&rows[i])); }
+    Result::Ok(body)
+}
+
 fn details(db: Ptr) -> Result<String, String> {
     let rows = store::details(db)?;
     let mut body = str_new();
@@ -747,6 +754,11 @@ fn library(db: Ptr, path: str, r: &Request, progress: &std::task::Shared<Progres
                 if name == "" || !text_ok(name) { return problem(400, "Provide an artist name as valid UTF-8 without NUL"); }
                 return track_reply(store::artist_tracks(db, name));
             }
+            if kind == "composer" {
+                let name = r.query("name").unwrap_or(str_new());
+                if name == "" || !text_ok(name) { return problem(400, "Provide a composer name as valid UTF-8 without NUL"); }
+                return track_reply(store::composer_tracks(db, name));
+            }
             let id = query_id(r, "id");
             if id <= 0 || (kind != "album" && kind != "playlist") { return problem(400, "Provide a collection kind and positive ID"); }
             track_reply(store::tracks(db, kind, id))
@@ -754,6 +766,10 @@ fn library(db: Ptr, path: str, r: &Request, progress: &std::task::Shared<Progres
         "/artists" => {
             if !r.is_method("GET") { return method("GET"); }
             reply(artists(db))
+        }
+        "/composers" => {
+            if !r.is_method("GET") { return method("GET"); }
+            reply(composers(db))
         }
         "/lyrics" => {
             let id = query_id(r, "id");
